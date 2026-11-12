@@ -440,7 +440,9 @@ SSH session — the deploy steps execute server-side via the forced-command wrap
 (idempotent) **before** rebuilding — expand-phase
 migrations are additive, so the running containers ignore them while the new code may
 require the new columns; applying first avoids a window where authenticated traffic hits
-`column ... does not exist` errors. It also exports `GIT_COMMIT`/`BUILD_TIME` before
+`column ... does not exist` errors. Authoring rules for schema changes and backfills
+(idempotency, expand-contract, preserving `updated_at` in content-neutral backfills —
+ADR 0009) live in `docs/db-migrations.md`. It also exports `GIT_COMMIT`/`BUILD_TIME` before
 building, so `/healthz` reports the deployed commit. Manual equivalent (run as the
 `deploy` user — it owns `/opt/thingery` — e.g. `sudo -u deploy bash -c '…'` over the
 operator SSH session):
