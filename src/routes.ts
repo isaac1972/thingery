@@ -1963,6 +1963,7 @@ type ItemModerationCoreResult =
 async function takedownItemCore(itemId: string, reason: string): Promise<ItemModerationCoreResult> {
   const client = await pool.connect();
   let reportsResolved = 0;
+  let resolvedReportIds: string[] = [];
   let taken: { seller_id: string; title: string } | undefined;
   try {
     await client.query("BEGIN");
@@ -1980,6 +1981,7 @@ async function takedownItemCore(itemId: string, reason: string): Promise<ItemMod
           RETURNING id`,
         [itemId],
       );
+      resolvedReportIds = resolved.rows.map((r) => String(r.id));
       reportsResolved = resolved.rowCount ?? resolved.rows.length;
     }
     await client.query("COMMIT");
@@ -1991,6 +1993,17 @@ async function takedownItemCore(itemId: string, reason: string): Promise<ItemMod
   }
   if (!taken) {
     return { kind: "not_found" };
+  }
+  // Security-event line per resolved report (spec PR-5, ids only — the
+  // reason never reaches the log); zero open reports still logs one
+  // item-only line so a direct takedown is never invisible to incident
+  // response. Fired right after COMMIT, before the email side effects.
+  if (resolvedReportIds.length > 0) {
+    for (const reportId of resolvedReportIds) {
+      logSecurityEvent({ type: "moderation_action", action: "takedown", report_id: reportId, item_id: itemId });
+    }
+  } else {
+    logSecurityEvent({ type: "moderation_action", action: "takedown", item_id: itemId });
   }
   const seller = await pool.query<{ email: string | null }>(
     "SELECT email FROM sellers WHERE id = $1", [taken.seller_id],
@@ -2015,6 +2028,7 @@ async function takedownItemCore(itemId: string, reason: string): Promise<ItemMod
 async function suspendItemCore(itemId: string, reason: string): Promise<ItemModerationCoreResult> {
   const client = await pool.connect();
   let reportsResolved = 0;
+  let resolvedReportIds: string[] = [];
   let suspended: { seller_id: string; title: string } | undefined;
   try {
     await client.query("BEGIN");
@@ -2032,6 +2046,7 @@ async function suspendItemCore(itemId: string, reason: string): Promise<ItemMode
           RETURNING id`,
         [itemId],
       );
+      resolvedReportIds = resolved.rows.map((r) => String(r.id));
       reportsResolved = resolved.rowCount ?? resolved.rows.length;
     }
     await client.query("COMMIT");
@@ -2043,6 +2058,17 @@ async function suspendItemCore(itemId: string, reason: string): Promise<ItemMode
   }
   if (!suspended) {
     return { kind: "not_found" };
+  }
+  // Security-event line per resolved report (spec PR-5, ids only — the
+  // reason never reaches the log); zero open reports still logs one
+  // item-only line so a direct suspend is never invisible to incident
+  // response. Fired right after COMMIT, before the email side effects.
+  if (resolvedReportIds.length > 0) {
+    for (const reportId of resolvedReportIds) {
+      logSecurityEvent({ type: "moderation_action", action: "suspend", report_id: reportId, item_id: itemId });
+    }
+  } else {
+    logSecurityEvent({ type: "moderation_action", action: "suspend", item_id: itemId });
   }
   const seller = await pool.query<{ email: string | null }>(
     "SELECT email FROM sellers WHERE id = $1", [suspended.seller_id],
@@ -2070,7 +2096,13 @@ async function dismissReportCore(reportId: string, note: string): Promise<{ kind
       RETURNING id`,
     [reportId, note],
   );
-  return dismissed.rows[0] ? { kind: "ok" } : { kind: "not_found" };
+  if (!dismissed.rows[0]) {
+    return { kind: "not_found" };
+  }
+  // Spec PR-5: report id + action only — the note never reaches the
+  // security log (no-payload rule, docs/security.md §6).
+  logSecurityEvent({ type: "moderation_action", action: "dismiss", report_id: dismissed.rows[0].id });
+  return { kind: "ok" };
 }
 
 // THI-780 PR 3 (plan §5): moderation takedown — Bearer ADMIN_API_KEY like
@@ -3113,7 +3145,11 @@ const REPORT_ACTION_VERBS: Record<string, string> = {
 function reportActionNote(req: Request): string {
   const raw = typeof req.query.done === "string" ? req.query.done : "";
   const action = typeof req.query.action === "string" ? req.query.action : "";
-  return raw && ADMIN_UUID_RE.test(raw) && action in REPORT_ACTION_VERBS
+  // Object.hasOwn, not `in`: an `in` check walks the prototype chain, so
+  // `?action=toString` would pass the gate and render escaped function
+  // source (escaped output, no injection — but garbage in the confirmation
+  // line; security-review nit, fixed on this touch).
+  return raw && ADMIN_UUID_RE.test(raw) && Object.hasOwn(REPORT_ACTION_VERBS, action)
     ? `<p class="meta">Report ${escapeHtml(raw.slice(0, 8))}… — ${escapeHtml(REPORT_ACTION_VERBS[action])}. It has left the queue.</p>`
     : "";
 }
