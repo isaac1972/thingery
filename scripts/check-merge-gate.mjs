@@ -247,14 +247,20 @@ export function validApprovals(pr, mergedMs, reviews) {
  * counts only when its body pins the merged head (pinnedHeadShas), keeping
  * the valid-approval stat in agreement with head coverage. Non-bot reviewers
  * and pre-effective approvals keep the legacy rule: counts when attached to
- * the merged head commit (or when commit_id/head is unknown). */
+ * the merged head commit (or when commit_id/head is unknown). A bot review
+ * whose submitted_at is unparsable counts never (THI-2003, fail-closed):
+ * pre-effective grandfathering cannot be proven, so it must not fall through
+ * to the legacy commit_id rule — the last commit_id read on the bot path. */
 function approvalCounts(review, pr, mergedMs) {
   if (review.state !== "APPROVED") return false;
   const isBot = BOT_REVIEWER_LOGINS.has(review.user?.login ?? "");
   const submittedMs = Date.parse(review.submitted_at ?? "");
-  if (isBot && !Number.isNaN(submittedMs) && submittedMs >= HEAD_COVERAGE_EFFECTIVE_MS) {
-    const head = pr.head?.sha?.toLowerCase();
-    return !!head && pinnedHeadShas(review.body ?? "").has(head);
+  if (isBot) {
+    if (Number.isNaN(submittedMs)) return false; // THI-2003: fail closed, never commit_id
+    if (submittedMs >= HEAD_COVERAGE_EFFECTIVE_MS) {
+      const head = pr.head?.sha?.toLowerCase();
+      return !!head && pinnedHeadShas(review.body ?? "").has(head);
+    }
   }
   return !review.commit_id || !pr.head?.sha || review.commit_id === pr.head.sha;
 }
