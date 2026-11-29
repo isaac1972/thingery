@@ -1,8 +1,8 @@
 # ADR 0007: Second reviewer identity (`thingery-review-bot`) and the 1-review merge gate
 
-- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted.
+- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage.
 - **Date:** 2026-10
-- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule; this amendment)
+- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR)
 
 ## Context
 
@@ -221,6 +221,54 @@ merge without waiting for a human).
      the observed race: the racing PR #401 approval body contained no review-issue reference
      at all.
 
+   *Amendment (2026-11-29, THI-1989; Security review THI-1991, R1–R3 incorporated;
+   implementation THI-1997): submission-integrity mandates, effective at the submission
+   helper's merge date* (`review-submit.mjs`). Motivating defects, all proven live on
+   2026-11-28 (THI-1988 audit): PR #453's approval cited a forward-dated time matching no
+   verdict record; PR #446's re-approval dropped the citation line; PR #450 submitted two
+   byte-identical approvals 7 s apart. The rules below already existed in prose (the bullets
+   above, THI-1646 F2, THI-1653) — the same-day failures prove prose discipline is not
+   self-enforcing, so each mandate is an explicit rule here, enforced mechanically by the
+   helper or detected by the head-coverage control (Detection control, below).
+
+  - **Read-back citations.** The citation timestamp must be the verdict record's actual
+    `createdAt` **read back from the Paperclip tracker at submission time**; a projected or
+    scheduled timestamp is a Decision 7 violation (motivating case: PR #453's approval cited
+    a forward-dated time matching no record — the actual verdict comment landed ~30 s
+    *after* the approval). The timestamp is never caller-supplied: the helper reads the
+    tracker record and copies its `createdAt` verbatim.
+  - **Unconditional citation.** The `Verdict: THI-<n> @ <ISO-8601 UTC>` line is
+    **unconditional** on every mechanical approval, including re-approvals — THI-1646 F2
+    restated as absolute (motivating case: PR #446's re-approval carried prose attribution
+    only, while the verdict it relied on existed and predates it). Fresh reviews, mechanical
+    re-approvals, heal-sweep re-queues, and Decision 6 check-4 re-approvals are all subject;
+    no approval type is exempt.
+  - **Pre-submit dedupe.** Before submitting, the reviewer must check the PR's existing
+    reviews and abort if a bot APPROVED review already pins the same head; submitting a
+    second identical approval at an already-approved head is a **gate violation, not a
+    re-verification** (motivating case: PR #450's duplicate reviews 6099604191/6099604580,
+    7 s apart).
+  - **Helper-mandatory submissions.** Bot approvals must be submitted via the
+    `review-submit.mjs` helper; direct REST/curl submission is a violation. The helper is
+    the mechanical choke point for the mandates above — head verification, verdict
+    read-back, dedupe, and final-body assembly all run inside it, and none of the inputs is
+    caller-trusted.
+  - **Live-head rule (Security R1).** A submission must pin the PR's **live head at
+    submission time**: the helper verifies `--head` against the PR's current `head.sha`
+    (fetched read-only at submission) and aborts on mismatch. Pinning any other SHA —
+    stale, projected, or copied from elsewhere — is a Decision 7 violation. The residual
+    check-then-POST race is caught by the detector's head-coverage check (Detection
+    control, below; defense in depth, accepted by Security).
+  - **Citation-copy binding (Security R2).** A citation copied from a prior review is valid
+    only from a review of the **same PR, same head, APPROVED state, bot author**
+    (`thingery-review-bot`); the helper verifies this binding before copying the `Verdict:`
+    line byte-exact (THI-1653). A cross-head or cross-PR copy is the #450
+    subject-mismatch laundering class and is mechanically impossible through the helper.
+  - **Verdict-record format.** Verdict records must carry a **head pin** (the THI-1949
+    record shape), so the helper's verdict-subject check (R3) is always evaluable; until
+    the runbook mandate lands, a pin-less record degrades that check to advisory and the
+    helper prints an explicit `no head pin in record` notice.
+
 ## Alternatives considered
 
 - **Do nothing (0 reviews, rely on CI + gitleaks):** rejected — automated-only gating for code
@@ -372,3 +420,21 @@ body with the cited timestamp not postdating the approval; violations are report
 tracking issue alongside zero-valid-approval merges, deduplicated by their own marker. The
 tracker-side half of the check (the cited verdict existing, at or before the approval) is
 not automatable GitHub-side and stays an agent-audit control.
+
+Since 2026-11-29 (THI-1989, head-coverage control) the detector also checks **head coverage
+from body-pinned SHAs**: coverage of a merged head is computed from the SHAs pinned in
+pre-merge decisional bot-review **bodies**, not from review `commit_id` — GitHub repaints
+`commit_id` to the current head on branch update (proven on PR #450, where both reviews'
+REST `commit_id` read a head authored 42 minutes after submission), so it is not forensic
+evidence. Pin extraction anchors on the exact canonical `Head <sha> pinned.` line, with
+loose 7–40-hex extraction as fallback for legacy bodies (THI-957 pin discipline); loose
+extraction widens an echoed-content spoofing surface — review bodies are claims, the same
+trust model as the THI-957 head pin, so the detector is monitoring, not prevention. An
+`uncovered` finding (approvals exist, none pins the merged head — the #450 signature) names
+the pinned SHAs vs the merged head, notes **GitHub's staleness blind spot on base-sync
+pushes** — `dismiss_stale_reviews`/`require_last_push_approval` key on PR-diff change, not
+raw head movement, so a content-neutral base sync fires neither (observed: PR #446's
+dismissal 11 s after a content push vs PR #450's un-dismissed main-side-only sync) — and
+carries the THI-1065 remediation (retroactive review of the merged diff, incident record).
+A post-effective bot approval with no parsable pin at all is `unpinned` (fail-closed:
+evidence chain broken, suspect per the Decision 7 validity rule).
