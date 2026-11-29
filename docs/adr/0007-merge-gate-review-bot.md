@@ -232,7 +232,7 @@ merge without waiting for a human).
    helper or detected by the head-coverage control (Detection control, below).
 
   - **Read-back citations.** The citation timestamp must be the verdict record's actual
-    `createdAt` **read back from the Paperclip tracker at submission time**; a projected or
+    `createdAt` **read back from the tracker at submission time**; a projected or
     scheduled timestamp is a Decision 7 violation (motivating case: PR #453's approval cited
     a forward-dated time matching no record — the actual verdict comment landed ~30 s
     *after* the approval). The timestamp is never caller-supplied: the helper reads the
