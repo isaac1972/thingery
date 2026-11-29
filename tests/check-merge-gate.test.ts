@@ -11,6 +11,10 @@
 // machinery keys on PR-diff change, so a base-sync push can move the merged
 // head past every approved commit without a dismissal (the #450 blind spot).
 //
+// THI-2003 NaN hardening — a bot review whose submitted_at parses to NaN must
+// fail closed (non-counting), never fall through to the legacy `commit_id`
+// rule (follow-up from the THI-1999 security verdict).
+//
 // Pure function tests: no GitHub access, no DB.
 
 import { describe, expect, it } from "vitest";
@@ -244,6 +248,53 @@ describe("validApprovals — head-pin attachment rule (THI-1989)", () => {
     };
     const later = { ...earlier, submitted_at: postEffectiveIso(20), commit_id: "0000000" };
     expect(validApprovals(pr, Date.parse(pr.merged_at), [earlier, later])).toEqual([]);
+  });
+});
+
+describe("validApprovals + headCoverageViolation — unparsable submitted_at fails closed (THI-2003)", () => {
+  // Defense-in-depth follow-up from the THI-1999 verdict on THI-1989 PR B:
+  // a bot review whose submitted_at parses to NaN must never fall through to
+  // the legacy commit_id rule — pre-effective grandfathering cannot be proven
+  // from an unparsable timestamp, so the review is non-counting, full stop.
+  // GitHub-side this is unreachable today (ISO-8601 always), but the
+  // detector must not depend on that.
+
+  it("does not count a bot review with a NaN submitted_at, even with a matching commit_id (the THI-1999 finding)", () => {
+    const pr = mergedPr();
+    const review = botReview({ body: "LGTM", commit_id: "902b191", submitted_at: "not-a-timestamp" });
+    expect(validApprovals(pr, Date.parse(pr.merged_at), [review])).toEqual([]);
+  });
+
+  it("does not count a NaN-timestamp bot review even when its body pins the merged head", () => {
+    // No parsable timestamp: neither rule applies, because neither the
+    // grandfathering nor the post-effective branch can be established.
+    const pr = mergedPr();
+    const review = botReview({ body: "Head 902b191 pinned.", commit_id: "0000000", submitted_at: "not-a-timestamp" });
+    expect(validApprovals(pr, Date.parse(pr.merged_at), [review])).toEqual([]);
+  });
+
+  it("a NaN-timestamp review does not supersede the reviewer's counted approval", () => {
+    const pr = mergedPr();
+    const counted = botReview({ body: "Head 902b191 pinned." });
+    const nan = { ...botReview({ body: "LGTM", commit_id: "0000000" }), submitted_at: "not-a-timestamp" };
+    expect(validApprovals(pr, Date.parse(pr.merged_at), [counted, nan])).toHaveLength(1);
+  });
+
+  it("a lone NaN-timestamp bot review is outside the coverage check's scope — the zero-valid-approval detector owns the PR", () => {
+    const pr = mergedPr();
+    const nan = botReview({ body: "LGTM", commit_id: "902b191", submitted_at: "not-a-timestamp" });
+    // Not counted as a valid approval...
+    expect(validApprovals(pr, Date.parse(pr.merged_at), [nan])).toEqual([]);
+    // ...and excluded from the coverage union (unparsable time): no
+    // qualifying approvals, so headCoverageViolation does not apply.
+    expect(headCoverageViolation(pr, [nan])).toBeNull();
+  });
+
+  it("a NaN-timestamp review neither provides nor rescues head coverage: an unattested approval still fails (unpinned)", () => {
+    const pr = mergedPr();
+    const nan = botReview({ body: "LGTM", commit_id: "902b191", submitted_at: "not-a-timestamp" });
+    const attestedUnattested = botReview({ body: "Looks good to me.", submitted_at: postEffectiveIso(30) });
+    expect(headCoverageViolation(pr, [nan, attestedUnattested])?.kind).toBe("unpinned");
   });
 });
 
