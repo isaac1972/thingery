@@ -11,7 +11,9 @@
  *      successful run of this workflow (state fallback: last 24h).
  *   2. Counts approvals that were valid at merge time per PR: state APPROVED,
  *      submitted at or before merge time, not superseded by that reviewer's
- *      later review, and attached to the merged head commit.
+ *      later review, and attached to the merged head commit (bot approvals
+ *      submitted after HEAD_COVERAGE_EFFECTIVE_MS instead require a
+ *      body-pinned merged head — see 6).
  *   3. Reads branch protection on `main` and compares it to the ADR 0007
  *      baseline: required_approving_review_count = 1, dismiss_stale_reviews,
  *      require_last_push_approval, enforce_admins — all enabled.
@@ -28,6 +30,22 @@
  *      dedup marker. GitHub-side only: whether the cited verdict actually
  *      exists on the review tracker is an agent-audit control (Decision 7),
  *      not a check this script can make.
+ *   6. Since THI-1989 (head coverage, ADR 0007 Decision 7, effective
+ *      HEAD_COVERAGE_EFFECTIVE_MS): a post-effective bot approval counts
+ *      only when its body pins the merged head (`Head <sha> pinned.`) —
+ *      GitHub's `commit_id` is re-anchored on head movement and the
+ *      staleness machinery keys on PR-diff change, so a base-sync push can
+ *      move the merged head past every approved commit without a dismissal
+ *      (the #450 blind spot; commit_id cannot prove which commit was
+ *      approved). Independently, the merged head must be covered by the
+ *      union of body-pinned SHAs over ALL pre-merge decisional bot reviews
+ *      (existential, not latest-per-reviewer); otherwise a finding is
+ *      reported — `uncovered` (approvals pin other SHAs) or `unpinned`
+ *      (a post-effective bot approval with no parsable pin; fail-closed).
+ *      Head-coverage findings get their own alert section and dedup marker
+ *      (`gate-head-coverage pr=<n>`), and a flagged PR is suppressed from
+ *      the zero-valid-approval table (one alert per PR — Security-confirmed;
+ *      PRs with no bot reviews at all still land in that table).
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs.
  *
@@ -61,6 +79,25 @@ const BOT_LOGINS = new Set(["github-actions[bot]"]);
 const VERDICT_CITATION_EFFECTIVE_MS = Date.parse("2026-11-27T00:00:00Z");
 const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-bot[bot]"]);
 const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/gi;
+
+// ADR 0007, Decision 7 (THI-1989, head coverage): bot approvals submitted at
+// or after this time are valid only when their body pins the merged head, and
+// merged heads must be covered by approval body pins. Earlier approvals are
+// grandfathered (THI-1646 F3 pattern: inclusive UTC-midnight boundary on the
+// ship day; the constant is the head-coverage PR's merge time rounded to that
+// boundary — nothing merges to main between it and the actual merge).
+export const HEAD_COVERAGE_EFFECTIVE_MS = Date.parse("2026-11-29T00:00:00Z");
+
+// THI-1989 B1 pin extraction. Canonical form first: the review helper emits
+// exactly one `Head <sha> pinned.` line (kept in sync with that emission).
+// Loose fallback covers legacy THI-957-style bodies: a case-insensitive
+// `head` token, optional backticks/punctuation (bounded gap), then a 7–40
+// LOWERCASE-hex SHA. Boundaries reject word look-alikes (`ahead`, `header`)
+// and hex runs longer than 40 chars (no partial match); the lowercase class
+// rejects uppercase look-alikes. `[Hh][Ee][Aa][Dd]` keeps the SHA class
+// case-sensitive despite the case-insensitive token.
+const CANONICAL_PIN_RE = /^Head ([0-9a-f]{7,40}) pinned\.$/gm;
+const LOOSE_PIN_RE = /(?<![A-Za-z0-9])[Hh][Ee][Aa][Dd](?![A-Za-z])[^A-Za-z0-9]{1,8}([0-9a-f]{7,40})(?![0-9a-f])/g;
 
 // ADR 0007, Decision 2 + unchanged strict settings.
 const BASELINE = {
@@ -180,10 +217,17 @@ async function listMergedPRs(fromMs, toMs) {
 }
 
 /** Approvals valid at merge time: per reviewer, their latest pre-merge
- * decisional review (COMMENTED/PENDING are transparent) counts only if it is
- * APPROVED and attached to the merged head commit (or has no commit_id). */
+ * decisional review (COMMENTED/PENDING are transparent) counts only if it
+ * satisfies the attachment rule — see validApprovals/approvalCounts. */
 async function countValidApprovals(pr, mergedMs) {
   const reviews = await paged(`/repos/${REPO}/pulls/${pr.number}/reviews`, (j) => j);
+  return validApprovals(pr, mergedMs, reviews);
+}
+
+/** Pure core of countValidApprovals (testability, verdictCitationViolation
+ * pattern): the latest-per-reviewer selection over an already-fetched review
+ * list, filtered by the attachment rule. */
+export function validApprovals(pr, mergedMs, reviews) {
   const latest = new Map();
   for (const r of reviews) {
     if (!r.user?.login || !r.submitted_at) continue;
@@ -193,9 +237,81 @@ async function countValidApprovals(pr, mergedMs) {
     const prev = latest.get(r.user.login);
     if (!prev || Date.parse(prev.submitted_at) <= t) latest.set(r.user.login, r);
   }
-  return [...latest.values()].filter(
-    (r) => r.state === "APPROVED" && (!r.commit_id || !pr.head?.sha || r.commit_id === pr.head.sha),
-  );
+  return [...latest.values()].filter((r) => approvalCounts(r, pr, mergedMs));
+}
+
+/** Attachment rule for a latest-per-reviewer approval. Bot approvals
+ * submitted at or after HEAD_COVERAGE_EFFECTIVE_MS (THI-1989): GitHub's
+ * `commit_id` is no longer consulted — it is re-anchored by GitHub on head
+ * movement, so it cannot prove which commit was approved; the approval
+ * counts only when its body pins the merged head (pinnedHeadShas), keeping
+ * the valid-approval stat in agreement with head coverage. Non-bot reviewers
+ * and pre-effective approvals keep the legacy rule: counts when attached to
+ * the merged head commit (or when commit_id/head is unknown). */
+function approvalCounts(review, pr, mergedMs) {
+  if (review.state !== "APPROVED") return false;
+  const isBot = BOT_REVIEWER_LOGINS.has(review.user?.login ?? "");
+  const submittedMs = Date.parse(review.submitted_at ?? "");
+  if (isBot && !Number.isNaN(submittedMs) && submittedMs >= HEAD_COVERAGE_EFFECTIVE_MS) {
+    const head = pr.head?.sha?.toLowerCase();
+    return !!head && pinnedHeadShas(review.body ?? "").has(head);
+  }
+  return !review.commit_id || !pr.head?.sha || review.commit_id === pr.head.sha;
+}
+
+/** THI-1989 B1: pinned head SHAs declared by a review body. Anchored first on
+ * the exact canonical `Head <sha> pinned.` line — helper emission is
+ * canonical (exactly one such line), so canonical hits are authoritative and
+ * the rest of the body is not scanned. Loose fallback: legacy THI-957-style
+ * bodies (see LOOSE_PIN_RE). Returns the normalized set: lowercase, deduped;
+ * empty for bodies with no parsable pin. */
+export function pinnedHeadShas(body) {
+  const text = body ?? "";
+  const out = new Set();
+  const canonical = [...text.matchAll(CANONICAL_PIN_RE)];
+  if (canonical.length) {
+    for (const m of canonical) out.add(m[1].toLowerCase());
+    return out;
+  }
+  for (const m of text.matchAll(LOOSE_PIN_RE)) out.add(m[1].toLowerCase());
+  return out;
+}
+
+/** THI-1989 B2: head-coverage check for a merged PR. Applicable to merged PRs
+ * with merged_at >= HEAD_COVERAGE_EFFECTIVE_MS (inclusive; earlier merges are
+ * grandfathered → null). Coverage is existential over ALL pre-merge decisional
+ * bot reviews (state APPROVED, submitted_at <= merged_at) in `botReviews` —
+ * not just each reviewer's latest: covered iff pr.head.sha ∈ ∪ pinnedHeadShas
+ * of those bodies → null. Otherwise a finding: kind `uncovered` (approvals
+ * exist and pin other SHAs — the #450 signature) or `unpinned` (no approved
+ * body has a parsable pin at all — fail-closed, evidence chain broken).
+ * Returns null when the check does not apply: not merged, pre-effective, no
+ * merged head SHA, or no qualifying bot approvals (PRs with no bot reviews
+ * are the zero-valid-approval detector's job, not this one). Non-bot reviews
+ * never provide coverage even when passed in. */
+export function headCoverageViolation(pr, botReviews) {
+  const mergedMs = Date.parse(pr?.merged_at ?? "");
+  if (Number.isNaN(mergedMs) || mergedMs < HEAD_COVERAGE_EFFECTIVE_MS) return null;
+  const head = pr.head?.sha?.toLowerCase();
+  if (!head) return null;
+  const approved = (botReviews ?? []).filter((r) => {
+    if (!r || !BOT_REVIEWER_LOGINS.has(r.user?.login ?? "")) return false;
+    if (r.state !== "APPROVED") return false;
+    const t = Date.parse(r.submitted_at ?? "");
+    return !Number.isNaN(t) && t <= mergedMs;
+  });
+  if (!approved.length) return null;
+  const pinned = new Set();
+  for (const r of approved) {
+    for (const sha of pinnedHeadShas(r.body ?? "")) pinned.add(sha);
+  }
+  if (pinned.has(head)) return null;
+  return {
+    kind: pinned.size ? "uncovered" : "unpinned",
+    number: pr.number,
+    head,
+    pinned: [...pinned].sort(),
+  };
 }
 
 /** ADR 0007, Decision 7 (THI-1641): a counted bot approval is valid only if it
@@ -285,7 +401,7 @@ const fingerprint = (drift) =>
 
 // ---------------------------------------------------------------- reporting
 
-function printReport(window_, prs, violations, details, protection, drift, args, citations) {
+function printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage) {
   const lines = [];
   lines.push(`gate-integrity: window ${window_.from} → ${window_.to} (${window_.source})`);
   lines.push(`gate-integrity: scanned ${prs.length} merged PRs on ${BASE_BRANCH}`);
@@ -307,6 +423,11 @@ function printReport(window_, prs, violations, details, protection, drift, args,
       ? `gate-integrity: FLAGGED ${citations.length} bot approval(s) without valid verdict citation (ADR 0007 Decision 7): ${citations.map((c) => `#${c.number}`).join(", ")}`
       : "gate-integrity: no verdict-citation violations",
   );
+  lines.push(
+    headCoverage.length
+      ? `gate-integrity: FLAGGED ${headCoverage.length} merge(s) whose merged head is not covered by an approval body pin (ADR 0007 Decision 7): ${headCoverage.map((h) => `#${h.number}`).join(", ")}`
+      : "gate-integrity: no head-coverage violations",
+  );
   if (protection.state === "read") {
     lines.push(drift.length ? `gate-integrity: branch protection DRIFTED from ADR 0007 baseline` : "gate-integrity: branch protection matches ADR 0007 baseline");
   } else if (protection.state === "unprotected") {
@@ -326,7 +447,7 @@ function printReport(window_, prs, violations, details, protection, drift, args,
   }
 }
 
-function alertBody(window_, prs, violations, details, protection, drift, fp, citations) {
+function alertBody(window_, prs, violations, details, protection, drift, fp, citations, headCoverage) {
   const runLink =
     process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID
       ? `${process.env.GITHUB_SERVER_URL}/${REPO}/actions/runs/${process.env.GITHUB_RUN_ID}`
@@ -338,6 +459,7 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
   out.push(`- **Window:** ${window_.from} → ${window_.to}`);
   out.push(`- **Merges to \`${BASE_BRANCH}\` scanned:** ${prs.length}`);
   out.push(`- **Merged with zero valid approvals:** ${violations.length}`);
+  out.push(`- **Merged head not covered by a body-pinned SHA:** ${headCoverage?.length ?? 0}`);
   out.push(
     `- **Branch protection on \`${BASE_BRANCH}\`:** ${
       protection.state === "read"
@@ -367,6 +489,32 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
         " requirement was bypassed, removed, or relaxed for the window. Owners can always do this; this alert makes it" +
         " visible. Remediation per ADR 0007: retroactive review of the merged diffs (protected paths first) and an" +
         " incident record of the flip window (who, why, exact times, PRs merged under it).",
+    );
+  }
+  if (headCoverage?.length) {
+    out.push("");
+    out.push("### Merged head not covered by an approval's body-pinned SHA (ADR 0007 Decision 7)");
+    out.push("");
+    out.push("| PR | Merged (UTC) | Pinned SHAs | Merged head | Kind |");
+    out.push("|---|---|---|---|---|");
+    for (const h of headCoverage) {
+      const pins = h.pinned.length ? h.pinned.map((s) => `\`${s}\``).join(", ") : "—";
+      out.push(`| #${h.number} | ${h.merged_at} | ${pins} | \`${h.head}\` | \`${h.kind}\` |`);
+      out.push(`<!-- gate-head-coverage pr=${h.number} -->`);
+    }
+    out.push("");
+    out.push(
+      "A counted bot approval must pin the merged head in its body (`Head <sha> pinned.`): `commit_id` is no longer " +
+        "consulted for bot reviews, because GitHub re-anchors it on head movement and the staleness machinery has a " +
+        "**base-sync blind spot** — `dismiss_stale_reviews` and `require_last_push_approval` re-key when the PR **diff** " +
+        "changes, not on raw head movement, so a base-branch sync push can move the merged head past every approved " +
+        "commit without dismissing the approval (#450 signature). An `uncovered` row's approvals pin the SHAs in the " +
+        "pinned column, all different from the merged head in the head column — formally, the merged head carried " +
+        "**no approval**. An `unpinned` row is a post-effective bot approval with no parsable body pin: fail-closed, " +
+        "evidence chain broken — suspect per the Decision 7 validity rule (investigate, never auto-trusted). " +
+        "Remediation per THI-1065: retroactive review of the merged diff and an incident record. Alerts deduplicate " +
+        "per PR marker (`gate-head-coverage pr=<n>`, one alert per PR); PRs flagged here are suppressed from the " +
+        "zero-valid-approval table — PRs with no bot reviews at all still land there.",
     );
   }
   if (citations.length) {
@@ -432,38 +580,61 @@ async function findTrackingIssue() {
   return candidates.sort((a, b) => b.number - a.number)[0] ?? null;
 }
 
+/** Pure marker extraction (testability): one Set per marker family from the
+ * given texts. `gate-head-coverage pr=<n>` (THI-1989) both dedupes
+ * head-coverage alerts and suppresses the same PR from the zero-valid-approval
+ * table (one alert per PR — Security-confirmed). */
+export function collectMarkers(texts) {
+  const markers = { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set() };
+  for (const text of texts) {
+    for (const m of text.matchAll(/gate-violation pr=(\d+)/g)) markers.prs.add(Number(m[1]));
+    for (const m of text.matchAll(/gate-config-drift fingerprint=([0-9a-f]+)/g)) markers.fingerprints.add(m[1]);
+    for (const m of text.matchAll(/gate-verdict-citation pr=(\d+)/g)) markers.citations.add(Number(m[1]));
+    for (const m of text.matchAll(/gate-head-coverage pr=(\d+)/g)) markers.headCoverage.add(Number(m[1]));
+  }
+  return markers;
+}
+
 /** Markers already reported on the tracking issue — comments AND the issue
  * body itself: the create path writes the first findings batch into the
  * body, so a comment-only scan would re-report it once as a duplicate
  * comment on the next overlapping run. */
 async function reportedMarkers(issue) {
   const comments = await paged(`/repos/${REPO}/issues/${issue.number}/comments`, (j) => j);
-  const prs = new Set();
-  const fingerprints = new Set();
-  const citations = new Set();
-  for (const text of [issue.body ?? "", ...comments.map((c) => c.body ?? "")]) {
-    for (const m of text.matchAll(/gate-violation pr=(\d+)/g)) prs.add(Number(m[1]));
-    for (const m of text.matchAll(/gate-config-drift fingerprint=([0-9a-f]+)/g)) fingerprints.add(m[1]);
-    for (const m of text.matchAll(/gate-verdict-citation pr=(\d+)/g)) citations.add(Number(m[1]));
-  }
-  return { prs, fingerprints, citations };
+  return collectMarkers([issue.body ?? "", ...comments.map((c) => c.body ?? "")]);
 }
 
-async function deliver(window_, prs, violations, details, protection, drift, fp, citations, dryRun) {
+/** Pure dedupe + one-alert-per-PR selection (testability): filters each
+ * findings list against the reported markers. A PR with a head-coverage
+ * finding — flagged in this run or already reported — is dropped from the
+ * zero-valid-approval list (THI-1989: one alert per PR; the coverage alert is
+ * strictly more informative). Drift is filtered by the caller (fingerprint). */
+export function selectNewFindings(markers, violations, citations, headCoverage) {
+  const flaggedNow = new Set(headCoverage.map((h) => h.number));
+  return {
+    violations: violations.filter((n) => !markers.prs.has(n) && !markers.headCoverage.has(n) && !flaggedNow.has(n)),
+    citations: citations.filter((c) => !markers.citations.has(c.number)),
+    headCoverage: headCoverage.filter((h) => !markers.headCoverage.has(h.number)),
+  };
+}
+
+async function deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, dryRun) {
   if (dryRun) {
     console.log("gate-integrity: dry run — no issue writes");
     return { reported: false };
   }
   const issue = await findTrackingIssue();
-  const markers = issue ? await reportedMarkers(issue) : { prs: new Set(), fingerprints: new Set(), citations: new Set() };
-  const newViolations = violations.filter((n) => !markers.prs.has(n));
-  const newCitations = citations.filter((c) => !markers.citations.has(c.number));
+  const markers = issue
+    ? await reportedMarkers(issue)
+    : { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set() };
+  const { violations: newViolations, citations: newCitations, headCoverage: newHeadCoverage } =
+    selectNewFindings(markers, violations, citations, headCoverage);
   const newDrift = drift.length && !markers.fingerprints.has(fp) ? drift : [];
-  if (!newViolations.length && !newDrift.length && !newCitations.length) {
+  if (!newViolations.length && !newDrift.length && !newCitations.length && !newHeadCoverage.length) {
     console.log(issue ? `gate-integrity: findings already reported on #${issue.number} — nothing to do` : "gate-integrity: nothing to report");
     return { reported: false };
   }
-  const body = alertBody(window_, prs, newViolations, details, protection, newDrift, fp, newCitations);
+  const body = alertBody(window_, prs, newViolations, details, protection, newDrift, fp, newCitations, newHeadCoverage);
   if (!issue) {
     const res = await fetch(`${API}/repos/${REPO}/issues`, {
       method: "POST",
@@ -507,10 +678,15 @@ export async function main(argv = process.argv.slice(2)) {
     const prs = await listMergedPRs(fromMs, toMs);
     const violations = [];
     const citations = [];
+    const headCoverage = [];
     const details = [];
     for (const pr of prs) {
       const mergedMs = Date.parse(pr.merged_at);
-      const valid = await countValidApprovals(pr, mergedMs);
+      const reviews = await paged(`/repos/${REPO}/pulls/${pr.number}/reviews`, (j) => j);
+      const valid = validApprovals(pr, mergedMs, reviews);
+      const botReviews = reviews.filter((r) => BOT_REVIEWER_LOGINS.has(r.user?.login ?? ""));
+      const coverage = headCoverageViolation(pr, botReviews);
+      if (coverage) headCoverage.push({ number: pr.number, merged_at: pr.merged_at, ...coverage });
       const citeFindings = valid.map((r) => verdictCitationViolation(r)).filter(Boolean);
       if (citeFindings.length) citations.push({ number: pr.number, findings: citeFindings });
       details.push({
@@ -530,16 +706,21 @@ export async function main(argv = process.argv.slice(2)) {
     details.sort((a, b) => a.number - b.number);
     violations.sort((a, b) => a - b);
     citations.sort((a, b) => a.number - b.number);
+    headCoverage.sort((a, b) => a.number - b.number);
 
     const protection = await readProtection();
     const drift = driftEntries(protection);
     const fp = drift.length ? fingerprint(drift) : "";
 
-    printReport(window_, prs, violations, details, protection, drift, args, citations);
+    printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage);
 
-    await deliver(window_, prs, violations, details, protection, drift, fp, citations, args.dryRun);
+    await deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, args.dryRun);
 
-    if (args.failOnFindings && (violations.length || drift.length || citations.length || protection.state !== "read")) return 1;
+    if (
+      args.failOnFindings &&
+      (violations.length || drift.length || citations.length || headCoverage.length || protection.state !== "read")
+    )
+      return 1;
     return 0;
   } catch (err) {
     console.error(`gate-integrity: operational error: ${err.message}`);
@@ -549,6 +730,10 @@ export async function main(argv = process.argv.slice(2)) {
 
 // ---------------------------------------------------------------- exports
 // Named exports keep the helpers unit-testable; nothing here is imported by app code.
+// validApprovals, pinnedHeadShas, headCoverageViolation, collectMarkers,
+// selectNewFindings and HEAD_COVERAGE_EFFECTIVE_MS are exported at their
+// declarations (verdictCitationViolation pattern: pure helpers exported where
+// they are defined).
 export { parseArgs, resolveWindow, listMergedPRs, countValidApprovals, readProtection, driftEntries, fingerprint, alertBody, reportedMarkers };
 
 const isDirectRun = process.argv[1]?.endsWith("check-merge-gate.mjs");
