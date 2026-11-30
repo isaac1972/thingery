@@ -256,7 +256,15 @@ carrier substring preference) is provider-independent and becomes a shared pure 
     `sha256(carrier + "|" + tracking_number)` — identical at registration and at webhook
     ingest, so `orders.tracker_id` resolution (F4) keeps working without EasyPost-style
     tracker objects; the `shippo:` prefix prevents collision with `trk_…` ids under the
-    UNIQUE constraint.
+    UNIQUE constraint. Throw taxonomy (THI-1756): an HTTP-level failure maps to `ShippoError`;
+    a `/transactions` answer with status `ERROR` — a synchronous refusal where the request
+    itself succeeded and NOTHING was bought — maps to a plain `ProviderError` (code
+    `transaction_error`, message preserved verbatim; never `ShippoError`, whose template
+    would fabricate an "HTTP {status}" prefix) so the §5.3 snapshot re-quote fallback in
+    `buyQuoteModeLabel` engages; `QUEUED`/unrecognized statuses and malformed `SUCCESS`
+    payloads (missing label_url or tracking_number, non-https label_url) stay plain
+    terminal Errors with NO re-quote — outcome unknown or money possibly spent, and a
+    second buy risks a double purchase.
   - `registerTracker` → `POST /tracks {carrier, tracking_number, metadata}` where
     `metadata = "thingery:{order_id}"` (provider-native correlation echo; set by the caller
     through an optional `metadata` argument on the interface method so fulfillment passes it).
