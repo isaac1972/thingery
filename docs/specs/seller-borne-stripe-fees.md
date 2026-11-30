@@ -1,5 +1,7 @@
 # Spec: Sellers bear Stripe processing fees
 
+> **SUPERSEDED (2026-11-30, THI-2130).** The fee model flipped back: the platform now covers the Stripe processing fee and the seller receives the full payout. See `docs/specs/platform-covered-stripe-fees.md` and ADR 0003 amendment 2. This document is kept as the decision record of the 2026-10-27 model (shipped, live until the THI-2130 deploy).
+
 - **Status:** Accepted design, pending Security review → implementation
 - **Date:** 2026-10-27
 - **Author:** Architect

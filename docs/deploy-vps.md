@@ -955,19 +955,21 @@ becomes payout-ready. Confirm one seller onboarding (flag flips in `sellers`)
 before declaring live mode operational; the test-mode rehearsal step with its
 evidence checklist is `stripe-live-rehearsal.md` in thingery/platform (THI-571).
 
-**Payout verification (seller-borne fees).** Sellers bear the Stripe processing
-fee (ADR 0003 amendment): the seller transfer is **gross − fee**
-(`src/stripe.ts` `sellerNetTransferCents`), with the fee read at payout time
-from the PaymentIntent's latest-charge **balance transaction** (settlement
-source of truth). Expected €1 verification order: buyer pays €1.00, seller
-receives ~€0.73 (~€0.27 standard EEA fee) — that is correct behavior under the
-model, not a bug; platform net cost per completed order is €0. When verifying a
-payout (read-only, e.g. Stripe CLI `payment_intents retrieve … --expand
-latest_charge.balance_transaction`): the transfer amount must equal
-`bt.amount − bt.fee`, and `bt.amount` must equal the order gross (Security
-THI-375 R1 invariant — a mismatch fails closed, never nets against a wrong
-base). If the platform account settles in a currency ≠ the item currency,
-payouts fail closed by design (currency invariant): the order stays
+**Payout verification (platform-covered fees, THI-2130).** The platform covers
+the Stripe processing fee (ADR 0003 amendment 2): the seller transfer is the
+**full gross payout base** (`src/stripe.ts` `sellerNetTransfer`), with the
+buyer's latest-charge **balance transaction** still read and invariant-checked
+at payout time (settlement source of truth; it proves the `source_transaction`
+binding). Expected €1 verification order: buyer pays €1.00, seller receives
+**€1.00**; ~€0.27 (standard EEA fee) stays on the platform balance as the
+absorbed fee — that is correct behavior under the model, not a bug. When
+verifying a payout (read-only, e.g. Stripe CLI `payment_intents retrieve …
+--expand latest_charge.balance_transaction`): the transfer amount must equal
+the order's payout base (item + shipping), and `bt.amount` must equal the
+order's full charge total (Security THI-375 R1 invariant — a mismatch fails
+closed, never transfers against a wrong base). If the platform account settles
+in a currency ≠ the item currency, payouts fail closed by design (currency
+invariant): the order stays
 `payout_pending`, the deadline sweep retries, and the rule-7 alert fires —
 that is a funding-setup signal (platform payout currency), not a code bug.
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the

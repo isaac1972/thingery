@@ -1,6 +1,6 @@
 # ADR 0003: Order state machine, Stripe Connect payouts, carrier webhooks
 
-- **Status:** Accepted (spec rev 2/3, CEO-accepted 2026-10-12; open-question verdicts 2026-10-12); **amended 2026-10-27** — fee model superseded (see [Amendment](#amendment--sellers-bear-stripe-processing-fees-2026-10-27-thi-374), spec `docs/specs/seller-borne-stripe-fees.md`)
+- **Status:** Accepted (spec rev 2/3, CEO-accepted 2026-10-12; open-question verdicts 2026-10-12); **amended 2026-10-27** (fee axis → seller-borne, [Amendment 1](#amendment--sellers-bear-stripe-processing-fees-2026-10-27-thi-374), spec `docs/specs/seller-borne-stripe-fees.md`); **amended 2026-11-30** (fee axis → platform-covered, [Amendment 2](#amendment--the-platform-covers-stripe-processing-fees-2026-11-30-thi-2130), spec `docs/specs/platform-covered-stripe-fees.md` — the current fee model)
 - **Date:** 2026-10-13
 - **Implements:** PRs #39–#49 (order flow)
 
@@ -12,7 +12,7 @@ Thingery listings had no order path: an item could be marked `sold` via `update_
 
 Constraints that shaped the design:
 
-- **Free for buyers and sellers** — the platform absorbs payment costs; no take rate, no seller/buyer fees (OQ1). *(Fee axis superseded 2026-10-27 — see the 2026-10-27 Amendment below: sellers bear the Stripe processing fee; still no take rate and no platform fee.)*
+- **Free for buyers and sellers** — no take rate, no seller/buyer fees (OQ1). *(Fee axis amended twice: 2026-10-27 sellers bear the Stripe processing fee; 2026-11-30 the platform covers it again — see Amendment 2, the current model.)*
 - **Agent-native** — every step is an MCP tool; the website gets only a minimal payment-return page.
 - **Self-hostable** — payments and carrier integration must be optional per deployment, degrading to an `off_platform` order mode rather than breaking.
 - **Second-hand items are unique** — quantity is always 1; one listing → at most one live order.
@@ -42,7 +42,7 @@ Constraints that shaped the design:
 
 ## Consequences
 
-- The platform holds buyer funds between charge and delivery → merchant-of-record duties (OQ2: test mode until sign-off) and a funded Stripe reserve for full-price transfers, including the refund-during-payout path (OQ1). *(Amended 2026-10-27: transfers are net of the Stripe fee — the reserve need shrinks to the fee; see the Amendment below.)*
+- The platform holds buyer funds between charge and delivery → merchant-of-record duties (OQ2: test mode until sign-off) and a funded Stripe reserve covering refunds, disputes, and — since 2026-11-30 (Amendment 2) — the absorbed processing fee on every payout.
 - Carrier automation is optional per deployment; without EasyPost the flow degrades to buyer/seller manual `confirm_receipt`.
 - Disputes in v1 are resolved by a human operator through a hardened admin route (OQ7) — audited via `order_events`, no automation.
 - The money path carries webhook-duplicate, replay, and race hazards permanently: every future change to `orders`, `order_events`, `webhook_events`, the transition table, or the Stripe/EasyPost handlers re-enters the spec-first + protected-path review regime.
@@ -67,3 +67,15 @@ Constraints that shaped the design:
 - *Per-deployment gross/net config flag* — a second money-path branch for a hypothetical self-hoster need (YAGNI).
 
 **Consequences.** Seller payouts are visibly smaller than the order total (`llms.txt` updated to set expectations); the live-mode flip is unblocked; self-hosters get netting automatically on upgrade (payout amounts only — no schema or MCP-signature change); `docs/deploy-vps.md` §5.3 payout-verification expectations are updated at rollout.
+
+## Amendment 2 — the platform covers Stripe processing fees (2026-11-30, THI-2130)
+
+- **Status:** Accepted (owner decision 2026-11-30, recorded on THI-1782). Spec: `docs/specs/platform-covered-stripe-fees.md`. **This is the current fee model; it supersedes Amendment 1 on the fee axis.**
+
+**Decision.** Sellers no longer bear the Stripe processing fee on the buyer's charge. `sellerNetTransfer` (`src/stripe.ts`) transfers the **full gross payout base** (item + shipping); the platform absorbs `bt.fee` on its own balance, funded by the mandatory buyer-protection fee (5% + €0.70 on item price, owner-fixed 2026-11-30; the fee line itself is separate work, THI-1625/THI-1781). The THI-375 fail-closed posture is preserved verbatim: the balance transaction is still read and invariant-checked (R1: it must BE this order's charge; R2: succeeded expanded charge) because it proves the `source_transaction` (A5) binding; any unknown still leaves the order `payout_pending` for sweep retry + rule-7 alert. Quote mode's proportional fee share is gone — the seller receives the full base, the platform absorbs the whole fee including the label line's slice. Zero-base orders remain the explicit zero-base outcome (THI-1013). Escrow architecture untouched.
+
+**Refunds/disputes (no code change).** Refunds stay full to the buyer; the unreturned-fee residual on refunded orders stays platform-borne (as under Amendment 1). Post-payout reversals now recover the gross transfer — recovery improves by exactly the old fee share.
+
+**Alternatives rejected in this amendment:** keep seller-borne and disclose harder (contradicts the explicit owner decision, Vinted-parity seller experience); per-deployment `PLATFORM_COVERS_STRIPE_FEE` flag (a second money-path branch for no core capability — same YAGNI reasoning as Amendment 1); folding the flip into the buyer-fee PR (couples an independent money-math change to a larger feature; the seller-facing expectation changes now).
+
+**Consequences.** Per completed order the platform's Stripe cost is exactly the processing fee (previously €0); between this deploy and the buyer-fee line landing, the platform funds fees with no fee income — accepted by the owner's decision ordering. In-flight `payout_pending` orders with a `transfer_id` keep their netted payout (bounded one-time cohort, no clawback). Self-hosters receive the platform-covered model on upgrade (payout amounts only). `llms.txt`, docs site, and §5.3 verification wording updated in the same PR.
