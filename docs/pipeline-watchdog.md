@@ -41,15 +41,15 @@ org-level, so the API probe lives in the public repo).
   condition reports once; a new change, billing cycle, or calendar day (for
   liveness) re-alerts.
 
-## Paperclip visibility
+## Internal ops visibility
 
-The tracking issue is GitHub-side. A scheduled **Paperclip triage routine**
-(Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog run history and any open
-"Pipeline watchdog alerts" issue and posts the status into Paperclip — that is
-the Paperclip-visible signal. Worst-case detection latency for Paperclip
-therefore adds up to the triage cadence; GitHub alerts exist within ~1h of a
-change. If you see an alert issue before DevOps does, @-mention it on any
-Paperclip task.
+The tracking issue is GitHub-side. A scheduled **ops triage routine** on the
+internal ops tracker (Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog
+run history and any open "Pipeline watchdog alerts" issue and posts the
+status to the internal board — that is the operator-visible signal. Worst-case
+detection latency for the board therefore adds up to the triage cadence;
+GitHub alerts exist within ~1h of a change. If you see an alert issue before
+DevOps does, flag it on the internal task.
 
 ## What each alert means — first response
 

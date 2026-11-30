@@ -43,8 +43,8 @@
  *
  * Alerts are appended to a "Pipeline watchdog alerts" tracking issue,
  * deduplicated per fingerprint marker so recurring runs never double-report
- * (same machinery as gate-integrity). Paperclip-side visibility: a scheduled
- * Paperclip triage routine reads the tracking issue + run history; see
+ * (same machinery as gate-integrity). Internal-ops visibility: a scheduled
+ * ops triage routine reads the tracking issue + run history; see
  * docs/pipeline-watchdog.md.
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs
