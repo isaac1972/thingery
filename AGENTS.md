@@ -43,6 +43,7 @@ these rules.
 | Path | What lives here |
 |---|---|
 | `db/schema.sql` | The Item Graph schema — **protected**, see rule 2 |
+| `docs/db-migrations.md` | Migration + backfill discipline for `db/schema.sql` (incl. ADR 0009 `updated_at` rule) |
 | `src/tools.ts` | MCP tool surface — **protected**, see rule 2 |
 | `src/items.ts` | Query + hybrid search logic |
 | `src/auth.ts`, `src/rate-limit.ts`, `src/routes.ts` | Security-adjacent — **protected** |
