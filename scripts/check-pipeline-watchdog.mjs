@@ -533,12 +533,16 @@ async function modeWatchdog(args) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);
   }
 
-  // 2. deployed-SHA ancestry
+  // 2. deployed-SHA ancestry — `resolvedSha` is what state stores (always the
+  // real API result); `deployedSha` is the value checks run against (drill
+  // substitution must never leak into the saved baseline).
   const head = await headSha();
-  let deployed = await resolveDeployedSha();
-  let deployedSha = deployed?.sha ?? null;
+  const resolved = await resolveDeployedSha();
+  const resolvedSha = resolved?.sha ?? null;
+  let deployedSha = resolvedSha;
+  let deployed = resolved;
   if (args.drillDeployedSha) {
-    console.log(`pipeline-watchdog: DRILL — substituting deployed SHA ${args.drillDeployedSha}`);
+    console.log(`pipeline-watchdog: DRILL — substituting deployed SHA ${args.drillDeployedSha} (saved state keeps the resolved SHA)`);
     deployedSha = args.drillDeployedSha;
     deployed = { sha: deployedSha, runUrl: "drill" };
   }
@@ -588,7 +592,7 @@ async function modeWatchdog(args) {
   // become the new baseline even if issue delivery later retries
   const reported = await deliver(findings, { mode: "watchdog", drill: Boolean(Object.keys(args.drillVars ?? {}).length || args.drillDeployedSha), deployedSha, headSha: head, aheadBy: gap?.aheadBy ?? 0, oldestIso: gap?.oldestIso ?? null }, args.dryRun);
   if (!args.dryRun) {
-    const nextCore = { vars: realSnap, deployedSha };
+    const nextCore = { vars: realSnap, deployedSha: resolvedSha };
     const priorCore = prior ? { vars: prior.vars, deployedSha: prior.deployedSha } : null;
     if (!priorCore || JSON.stringify(priorCore) !== JSON.stringify(nextCore)) {
       await saveState({ version: 1, updatedAt: new Date().toISOString(), ...nextCore }, fileSha);
