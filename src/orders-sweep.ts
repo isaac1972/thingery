@@ -158,9 +158,13 @@ async function itemTitle(itemId: string): Promise<string> {
 async function rule2(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
   open(report, "2-stale-sale");
   const half = new Date(now.getTime() - days(cfg.staleSoldDays / 2));
+  // Band [half, full): $1 = half-window cutoff (older bound), $2 = full-window
+  // cutoff (younger bound). THI-1803: THI-780 PR 3 shipped the args swapped
+  // ([full, half]), making the window `< earlier AND >= later` — empty, so
+  // this warning never fired.
   const warnable = await pool.query<OrderRow>(
     "SELECT * FROM orders WHERE status = 'sold' AND tracking_code IS NULL AND fulfillment <> 'pickup' AND status_changed_at < $1 AND status_changed_at >= $2",
-    [new Date(now.getTime() - days(cfg.staleSoldDays)), half],
+    [half, new Date(now.getTime() - days(cfg.staleSoldDays))],
   );
   for (const order of warnable.rows) {
     try {
@@ -207,9 +211,10 @@ async function rule2(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
 async function rule3(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
   open(report, "3-stuck-transit");
   const half = new Date(now.getTime() - days(cfg.inTransitStuckDays / 2));
+  // Band [half, full) — same THI-1803 arg-order fix as rule 2.
   const warnable = await pool.query<OrderRow>(
     "SELECT * FROM orders WHERE status = 'in_transit' AND status_changed_at < $1 AND status_changed_at >= $2",
-    [new Date(now.getTime() - days(cfg.inTransitStuckDays)), half],
+    [half, new Date(now.getTime() - days(cfg.inTransitStuckDays))],
   );
   for (const order of warnable.rows) {
     try {

@@ -263,6 +263,87 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     expect((await item(a.itemId)).status).toBe("active");
   });
 
+  // --- THI-1803: the half-window warning arms shipped dead in THI-780 PR 3
+  // (swapped bind params made the band `< earlier AND >= later` — empty), and
+  // no test ever asserted a warning fired. These pin the live band:
+  // [window/2, window) warns, past the window only acts.
+
+  it("rule 2 (THI-1803): shipping order in the half-window band fires seller.stale_sale_warning once; past the full window it only acts", async () => {
+    const { client } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    const b = await seed("stripe");
+    await toSold(b.orderId, b.sellerEmail);
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      ["11", a.orderId], // inside [staleSoldDays/2, staleSoldDays) = [10.5, 21)
+    );
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.staleSoldDays + 1), b.orderId], // past the full window
+    );
+    const report = await runSweeps(cfg);
+    // In-band: warned, not acted (the hard deadline has not elapsed yet).
+    expect((await order(a.orderId)).status).toBe("sold");
+    const warn = await db.query(
+      "SELECT event_type, payload FROM notifications WHERE dedupe_key = $1",
+      [`warn:stale_sale:${a.orderId}`],
+    );
+    expect(warn.rowCount).toBe(1);
+    expect(warn.rows[0].event_type).toBe("seller.stale_sale_warning");
+    expect(warn.rows[0].payload.order_id).toBe(a.orderId);
+    // Past-window: acted, never warned (the band excludes it).
+    expect((await order(b.orderId)).status).toBe("refunding");
+    expect(
+      (await db.query("SELECT 1 FROM notifications WHERE dedupe_key = $1", [`warn:stale_sale:${b.orderId}`])).rowCount,
+    ).toBe(0);
+    // Dedupe: a later pass never re-plans the warning.
+    await runSweeps(cfg);
+    const again = await db.query(
+      "SELECT count(*)::int AS c FROM notifications WHERE dedupe_key = $1",
+      [`warn:stale_sale:${a.orderId}`],
+    );
+    expect(again.rows[0].c).toBe(1);
+  });
+
+  it("rule 3 (THI-1803): in_transit order in the half-window band fires seller.stuck_transit_warning once; past the full window it only acts", async () => {
+    const { client } = fakeStripe();
+    setStripeForTests(client);
+    const toInTransit = async (id: string, code: string) => {
+      await applyTransition({ orderId: id, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: code, tracker_id: `trk_${code}` } });
+      await applyTransition({ orderId: id, trigger: "carrier_update", actor: { type: "carrier", id: `trk_${code}` } }); // label_issued → in_transit
+    };
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await toInTransit(a.orderId, "T1803a");
+    const b = await seed("stripe");
+    await toSold(b.orderId, b.sellerEmail);
+    await toInTransit(b.orderId, "T1803b");
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      ["11", a.orderId], // inside [inTransitStuckDays/2, inTransitStuckDays) = [10.5, 21)
+    );
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.inTransitStuckDays + 1), b.orderId], // past the full window
+    );
+    await runSweeps(cfg);
+    // In-band: warned, not acted.
+    expect((await order(a.orderId)).status).toBe("in_transit");
+    const warn = await db.query(
+      "SELECT event_type, payload FROM notifications WHERE dedupe_key = $1",
+      [`warn:stuck_transit:${a.orderId}`],
+    );
+    expect(warn.rowCount).toBe(1);
+    expect(warn.rows[0].event_type).toBe("seller.stuck_transit_warning");
+    // Past-window: acted, never warned.
+    expect((await order(b.orderId)).status).toBe("refunding");
+    expect(
+      (await db.query("SELECT 1 FROM notifications WHERE dedupe_key = $1", [`warn:stuck_transit:${b.orderId}`])).rowCount,
+    ).toBe(0);
+  });
+
   it("rule 4: delivered past dispute deadline → payout_pending + transfer (stripe) / completed (off_platform)", async () => {
     const { client, calls } = fakeStripe();
     setStripeForTests(client);
@@ -371,9 +452,9 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
 
   it("rule 2 (THI-1625 B-3): pickup in the stale warning band gets no stale_sale warning when autoconfirm is later", async () => {
     // Pins the pickup exclusion on the warning arm too (post THI-1803 fix
-    // this query becomes load-bearing: the shipping-side warning arm was
-    // shipped dead in THI-780 PR 3 — swapped bind params make its window
-    // empty — tracked separately; not a pickup defect).
+    // this query is load-bearing: the shipping-side warning arm was shipped
+    // dead in THI-780 PR 3 — swapped bind params made its window empty —
+    // fixed in THI-1803; not a pickup defect).
     const a = await seed("stripe");
     await toSold(a.orderId, a.sellerEmail);
     await db.query("UPDATE orders SET fulfillment = 'pickup' WHERE id = $1", [a.orderId]);
