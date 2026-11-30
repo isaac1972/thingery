@@ -251,8 +251,8 @@ mode, read from the order row:
 3. If the buy fails with a **refusal that spent nothing** — an HTTP-level rejection (rate or
    shipment no longer purchasable), or, on Shippo, a `/transactions` answer with status
    `ERROR` (a synchronous refusal: the HTTP request succeeded, the transaction only records
-   the failure, no label was bought — surfaced as a `ProviderError`, code `transaction_error`,
-   THI-1756) — re-create the shipment
+   the failure, no label was bought — surfaced as a `ProviderError`, code `transaction_error`) —
+   re-create the shipment
    **solely from snapshot fields** — `label_quote.origin`, `label_quote.destination`,
    `weight_grams`, `dimensions_mm` — never from re-resolved account data (saved addresses
    are editable; re-resolving could quote for address A and ship to B). Then select the
@@ -264,12 +264,12 @@ mode, read from the order row:
    with a non-https label URL), may still complete asynchronously or have already spent
    money — a second buy risks a double purchase, so these surface as terminal errors
    instead. This is the taxonomy the old "must surface, not be swallowed" rule covered;
-   it now applies exactly to these outcome-unknown classes (THI-1756).
+   it now applies exactly to these outcome-unknown classes.
    Fail-closed invariant at purchase entry, on both buy paths: `label_quote.destination`
    must equal `orders.shipping_address` field-for-field, or the purchase refuses — new
    error `label_destination_mismatch`, no spend — belt-and-braces against any future
    feature that mutates order addresses after the quote.
-   **Test-mode caveat (THI-1731):** Shippo TEST mode cannot transact some carrier routes
+   **Test-mode caveat:** Shippo TEST mode cannot transact some carrier routes
    (observed: IT→IT Poste Italiane), so in test mode both the exact-rate buy and the
    re-quote can end in a transaction `ERROR` there. The taxonomy above applies unchanged:
    an `ERROR` on the re-quote is terminal (no second fallback attempt), and the §5.4

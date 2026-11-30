@@ -256,7 +256,7 @@ carrier substring preference) is provider-independent and becomes a shared pure 
     `sha256(carrier + "|" + tracking_number)` — identical at registration and at webhook
     ingest, so `orders.tracker_id` resolution (F4) keeps working without EasyPost-style
     tracker objects; the `shippo:` prefix prevents collision with `trk_…` ids under the
-    UNIQUE constraint. Throw taxonomy (THI-1756): an HTTP-level failure maps to `ShippoError`;
+    UNIQUE constraint. Throw taxonomy: an HTTP-level failure maps to `ShippoError`;
     a `/transactions` answer with status `ERROR` — a synchronous refusal where the request
     itself succeeded and NOTHING was bought — maps to a plain `ProviderError` (code
     `transaction_error`, message preserved verbatim; never `ShippoError`, whose template
