@@ -5,6 +5,13 @@ import type { PoolClient } from "pg";
 import { pool } from "./db.js";
 import { RateLimiter } from "./rate-limit.js";
 import { SESSION_SECRET, sellerFromSession, oauthDisabled } from "./auth.js";
+import {
+  CimdError,
+  createMetadataDocumentResolver,
+  isMetadataDocumentClientId,
+  type MetadataDocumentClient,
+  type ResolvedClient,
+} from "./oauth-cimd.js";
 
 // MCP OAuth one-click onboarding — spec THI-11 rev 2.
 // This module is new auth surface: every change follows the protected-path
@@ -20,6 +27,14 @@ const MAX_CLIENT_URI_LEN = 2048;
 
 /** The three loopback literals whose http redirect URIs are accepted (RFC 8252 §7.3). */
 export const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** THI-1057: the hostname must serialize to a plain DNS-name / IPv4 / IPv6
+ * token. WHATWG parsing still admits hosts carrying `;`, quotes or backticks
+ * (they are sub-delims, and `%3B` percent-decodes into the host), and the
+ * consent page later interpolates the redirect origin into the CSP
+ * `form-action` — a `;` there splits CSP directives. Reject such hosts at
+ * the door; no real client can live on them. */
+const CSP_SAFE_HOST_RE = /^[A-Za-z0-9.\[\]:_-]+$/;
 
 /**
  * Validates and canonicalizes one redirect URI at registration time
@@ -37,6 +52,7 @@ export function normalizeRedirectUri(raw: string): string | null {
   const loopbackHttp = u.protocol === "http:" && LOOPBACK_HOSTNAMES.has(u.hostname);
   if (u.protocol !== "https:" && !loopbackHttp) return null;
   if (u.username || u.password || u.hash) return null; // no userinfo/fragments in redirect URIs (RFC 6749 §3.1.2)
+  if (!CSP_SAFE_HOST_RE.test(u.hostname)) return null; // THI-1057: CSP-metacharacter hosts
   return u.href;
 }
 
@@ -68,6 +84,7 @@ function authorizationServerDoc(issuer: string) {
     code_challenge_methods_supported: ["S256"],
     scopes_supported: ["mcp"],
     authorization_response_iss_parameter_supported: true,
+    client_id_metadata_document_supported: true,
   };
 }
 
@@ -414,39 +431,117 @@ export async function revokeConnectedApp(
   }
 }
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// --- THI-1953 (plan step 6 Option B, finding X1): the legacy /apps page is a
+// documented revoke URL reached from privacy/security links, but unlike every
+// other user-facing page it ignored the site's language choice. It now honors
+// the `thingery_locale` cookie (set by the thingery.dev web app, values
+// "en"/"it"). Deliberately cookie-only: no Accept-Language sniffing and no
+// routing change, so self-hosted and English-default behavior is byte-for-byte
+// unchanged unless the visitor carries the cookie. Italian copy follows the
+// web app's connected-apps screen ("App collegate", "Scollega") so both
+// surfaces read as one product.
 
-/** "3 Nov 2026" in UTC: fixed English, so the page reads the same on every server locale. */
-function shortDate(d: Date): string {
-  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+/** Locales the /apps page can render. Mirrors the web app's locale set. */
+type AppsLocale = "en" | "it";
+
+const APPS_LOCALE_COOKIE = "thingery_locale";
+
+/** The /apps page locale for a request: cookie value "it" → Italian, every
+ *  other value (absent, "en", unknown) → English, so the historical default is
+ *  unchanged. Cookie parsing mirrors auth.ts's readCookie but stays local:
+ *  auth.ts is a protected path and gains nothing from exporting it. */
+function appsLocaleFromRequest(req: Request): AppsLocale {
+  const header = req.headers.cookie;
+  if (header) {
+    for (const part of header.split(";")) {
+      const [name, ...rest] = part.trim().split("=");
+      if (name === APPS_LOCALE_COOKIE && rest.join("=") === "it") return "it";
+    }
+  }
+  return "en";
 }
 
-/** Exported for render tests that need no database. */
-export function appsPageHtml(grants: AppsGrantRow[], revoked: boolean): string {
+/** Static page copy per locale (no user data — nothing here needs escaping). */
+const APPS_COPY: Record<AppsLocale, {
+  lang: string;
+  title: string;
+  heading: string;
+  intro: string;
+  back: string;
+  connected: string;
+  used: string;
+  neverUsed: string;
+  disconnect: string;
+  revokedNotice: string;
+  empty: string;
+}> = {
+  en: {
+    lang: "en",
+    title: "Connected apps",
+    heading: "Connected apps.",
+    intro: "These apps can act as you. Disconnect one and it loses access right away.",
+    back: "Your account",
+    connected: "Connected",
+    used: "Used",
+    neverUsed: "Never used",
+    disconnect: "Disconnect",
+    revokedNotice: "App disconnected. It no longer has access.",
+    empty: "No apps are connected. Apps you sign in to Thingery from will show up here.",
+  },
+  it: {
+    lang: "it",
+    title: "App collegate",
+    heading: "App collegate.",
+    intro: "Queste app possono agire per te. Se ne scolleghi una, perde subito l'accesso.",
+    back: "Il tuo account",
+    connected: "Collegata il",
+    used: "Usata il",
+    neverUsed: "Mai usata",
+    disconnect: "Scollega",
+    revokedNotice: "App scollegata. Non ha più accesso.",
+    empty: "Nessuna app è collegata. Qui compariranno le app da cui accedi a Thingery.",
+  },
+};
+
+/** Month abbreviations per page locale. */
+const MONTHS: Record<AppsLocale, string[]> = {
+  en: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+  it: ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"],
+};
+
+/** "3 Nov 2026" in UTC: fixed format, so the page reads the same on every server locale. */
+function shortDate(d: Date, locale: AppsLocale): string {
+  return `${d.getUTCDate()} ${MONTHS[locale][d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+/** Exported for render tests that need no database. `locale` defaults to
+ *  English, so existing callers keep byte-identical output. */
+export function appsPageHtml(grants: AppsGrantRow[], revoked: boolean, locale: AppsLocale = "en"): string {
+  const c = APPS_COPY[locale];
   const rows = grants
     .map(
       (g) => `
 <article class="row">
   <div>
     <h2>${htmlEscape(g.client_name)}</h2>
-    <p class="ticket">Connected ${htmlEscape(shortDate(g.created_at))} · ${g.last_used_at ? `Used ${htmlEscape(shortDate(g.last_used_at))}` : "Never used"}</p>
+    <p class="ticket">${c.connected} ${htmlEscape(shortDate(g.created_at, locale))} · ${g.last_used_at ? `${c.used} ${htmlEscape(shortDate(g.last_used_at, locale))}` : c.neverUsed}</p>
   </div>
   <form method="post" action="/apps/revoke">
     <input type="hidden" name="grant_id" value="${htmlEscape(g.id)}">
     <input type="hidden" name="csrf" value="${htmlEscape(g.csrf)}">
-    <button type="submit" class="compact">Disconnect</button>
+    <button type="submit" class="compact">${c.disconnect}</button>
   </form>
 </article>`,
     )
     .join("");
   return pageDocument(
-    "Connected apps",
-    `<a class="back" href="/login.html">Your account</a>
-<h1>Connected apps.</h1>
-<p>These apps can act as you. Disconnect one and it loses access right away.</p>
-${revoked ? `<p class="notice" role="status">App disconnected. It no longer has access.</p>` : ""}
-${grants.length === 0 ? `<p class="muted">No apps are connected. Apps you sign in to Thingery from will show up here.</p>` : `<div class="rows">${rows}</div>`}`,
-    { wide: true },
+    c.title,
+    `<a class="back" href="/login.html">${c.back}</a>
+<h1>${c.heading}</h1>
+<p>${c.intro}</p>
+${revoked ? `<p class="notice" role="status">${c.revokedNotice}</p>` : ""}
+${grants.length === 0 ? `<p class="muted">${c.empty}</p>` : `<div class="rows">${rows}</div>`}`,
+    { wide: true, lang: c.lang },
   );
 }
 
@@ -465,7 +560,7 @@ function mountApps(app: Express): void {
       csrf: revokeCsrfToken(seller.id, g.id),
     }));
     pageHeaders(res);
-    res.status(200).type("html").send(appsPageHtml(bound, req.query.revoked === "1"));
+    res.status(200).type("html").send(appsPageHtml(bound, req.query.revoked === "1", appsLocaleFromRequest(req)));
   }));
 
   app.post(
@@ -619,9 +714,9 @@ const BRAND_MARK =
   '<svg viewBox="0 0 128 128" aria-hidden="true"><path d="M26 48H86C104 48 104 20 84 20C66 20 58 34 58 52V92C58 108 68 114 82 114H102" fill="none" stroke="currentColor" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 /** The document around every page in this file. `title` and `body` must already be escaped. */
-function pageDocument(title: string, body: string, opts: { wide?: boolean } = {}): string {
+function pageDocument(title: string, body: string, opts: { wide?: boolean; lang?: string } = {}): string {
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="${opts.lang ?? "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} — Thingery</title>
 <style>${PAGE_CSS}</style></head>
 <body><main${opts.wide ? ' class="wide"' : ""}>
@@ -633,13 +728,33 @@ ${body}
 /** Page/redirect hardening headers (F10): no-store, no-referrer, anti-framing.
  * CSP: default-src 'none' still blocks every remote subresource, script, inline
  * style attribute and framing vector. The one exception is PAGE_CSS, allowed by
- * its hash: it is a fixed constant, so a hash does what a per-request nonce would. */
-function pageHeaders(res: Response): void {
+ * its hash: it is a fixed constant, so a hash does what a per-request nonce would.
+ *
+ * `formRedirectUri` is for the consent page only: browsers (Chrome first) apply
+ * form-action to every redirect that follows a form submission, so the POST's
+ * 302 back to the client would be blocked under 'self' alone. Allowing just the
+ * validated redirect_uri's origin keeps the form pinned everywhere else. */
+/** A serialized origin may only enter the CSP when it is a plain
+ * scheme://host[:port] token — `;`, quotes, backticks or a `%` would split
+ * or confuse the directive grammar (same charset contract as registration,
+ * applied at the sink so legacy DB rows fail closed too). */
+const CSP_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.\[\]:_-]+$/;
+
+/** THI-1057: the form-action source list for the consent page. Fail-closed —
+ * anything that does not serialize to a plain origin token keeps 'self'. */
+export function formActionSource(formRedirectUri: string | undefined): string {
+  if (formRedirectUri === undefined) return "'self'";
+  const origin = new URL(formRedirectUri).origin;
+  return CSP_ORIGIN_RE.test(origin) ? `'self' ${origin}` : "'self'";
+}
+
+function pageHeaders(res: Response, formRedirectUri?: string): void {
+  const formAction = formActionSource(formRedirectUri);
   res.set({
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
-    "Content-Security-Policy": `default-src 'none'; style-src 'sha256-${PAGE_CSS_HASH}'; form-action 'self'; frame-ancestors 'none'`,
+    "Content-Security-Policy": `default-src 'none'; style-src 'sha256-${PAGE_CSS_HASH}'; form-action ${formAction}; frame-ancestors 'none'`,
   });
 }
 
@@ -683,6 +798,68 @@ async function clientById(clientId: string): Promise<ClientRow | null> {
     [clientId],
   );
   return rows[0] ?? null;
+}
+
+const resolveMetadataDocument = createMetadataDocumentResolver();
+
+// Error detail is resolver-internal only (hostnames, statuses, OS error codes); a standing
+// security review condition keeps it from ever growing into document fields or payloads.
+const CIMD_DETAIL_MAX_CHARS = 300;
+
+/**
+ * A client whose client_id is a metadata document URL (CIMD). Its row in oauth_clients is
+ * written from the document on every authorize, so codes, grants, tokens and Connected
+ * apps treat it like a registered client, and a changed document takes effect within the
+ * resolver's cache lifetime (≤ 24 h while refreshes fail and a validated copy exists).
+ * The name shown is the document's host, which the fetch
+ * proved, never its self-declared client_name. Null when the document cannot be used.
+ */
+async function clientFromMetadataDocument(clientId: string): Promise<ClientRow | null> {
+  const rejected = (reason: string, extra: Record<string, unknown> = {}): null => {
+    securityEvent("cimd_rejected", { reason, client_id: clientId.slice(0, 200), ...extra });
+    return null;
+  };
+  let resolved: ResolvedClient;
+  try {
+    resolved = await resolveMetadataDocument(clientId);
+  } catch (e) {
+    if (e instanceof CimdError) {
+      const extra: Record<string, unknown> = { detail: e.detail.slice(0, CIMD_DETAIL_MAX_CHARS) };
+      if (e.attempts !== undefined) extra.attempts = e.attempts;
+      if (e.elapsedMs !== undefined) extra.elapsed_ms = e.elapsedMs;
+      return rejected(e.reason, extra);
+    }
+    throw e;
+  }
+  // Cache hits stay silent: this logs the rare non-cache paths (fetch latency + attempts).
+  if (resolved.source !== "cache") {
+    const served: Record<string, unknown> = {
+      client_id: clientId.slice(0, 200),
+      source: resolved.source,
+      attempts: resolved.attempts,
+      elapsed_ms: resolved.elapsedMs,
+    };
+    // Stale serves only: what failed and why the last validated copy stepped in. Sustained
+    // `source: "stale"` for one client_id is the ops signal for deliberate retention pinning.
+    if (resolved.refreshReason !== undefined) served.refresh_reason = resolved.refreshReason;
+    if (resolved.refreshDetail !== undefined) served.detail = resolved.refreshDetail.slice(0, CIMD_DETAIL_MAX_CHARS);
+    securityEvent("cimd_served", served);
+  }
+  let registration: ClientRegistration;
+  try {
+    // Same redirect URI rules as dynamic registration; it throws only RegistrationError.
+    registration = validateClientRegistration({ redirect_uris: resolved.client.redirect_uris });
+  } catch {
+    return rejected("invalid_redirect_uri");
+  }
+  const { rows } = await pool.query<ClientRow>(
+    `INSERT INTO oauth_clients (client_id, client_name, client_uri, redirect_uris)
+     VALUES ($1, $2, NULL, $3)
+     ON CONFLICT (client_id) DO UPDATE SET client_name = EXCLUDED.client_name, redirect_uris = EXCLUDED.redirect_uris
+     RETURNING client_id, client_name, client_uri, redirect_uris`,
+    [resolved.client.client_id, resolved.client.display_name, registration.redirect_uris],
+  );
+  return rows[0];
 }
 
 interface AuthorizeQuery {
@@ -771,7 +948,7 @@ ${hidden("csrf", opts.csrf)}${hidden("nonce", opts.nonce)}
 <button type="submit" name="action" value="allow" class="primary">Allow</button>
 </div>
 </form>
-<p class="muted small center">You can disconnect it any time from Connected apps in your account.</p>`,
+<p class="muted small center">You can disconnect it any time in Settings.</p>`,
   );
 }
 
@@ -800,8 +977,19 @@ function mountAuthorize(app: Express): void {
     if (typeof q.client_id !== "string" || !q.client_id) {
       return { errorPage: { title: "Missing client_id", detail: "The authorization request is incomplete." } };
     }
-    const client = await clientById(q.client_id);
-    if (!client) return { errorPage: { title: "Unknown application", detail: "This client is not registered with Thingery." } };
+    const client = isMetadataDocumentClientId(q.client_id)
+      ? await clientFromMetadataDocument(q.client_id)
+      : await clientById(q.client_id);
+    if (!client) {
+      return {
+        errorPage: {
+          title: "Unknown application",
+          detail: isMetadataDocumentClientId(q.client_id)
+            ? "Thingery could not read a valid client metadata document at this client_id."
+            : "This client is not registered with Thingery.",
+        },
+      };
+    }
     // Repeated query/form params arrive as arrays (Express qs / urlencoded):
     // reject them as malformed here so clientById and the matcher below only
     // ever see strings (400 error page, never a 500 from the DB layer).
@@ -856,7 +1044,7 @@ function mountAuthorize(app: Express): void {
       nonce,
     });
     const { rows } = await pool.query<{ email: string | null }>(`SELECT email FROM sellers WHERE id = $1`, [seller.id]);
-    pageHeaders(res);
+    pageHeaders(res, validated.redirectUri);
     res.type("html").send(
       consentPageHtml({
         clientName: validated.client.client_name ?? validated.client.client_id,
@@ -1108,6 +1296,11 @@ function mountToken(app: Express): void {
       }
       const client = await clientById(clientId);
       if (!client) {
+        securityEvent("token_exchange_failed", {
+          reason: "unknown_client",
+          client_id: clientId.slice(0, 200),
+          ip: req.ip,
+        });
         tokenError(res, "invalid_client", "unknown client"); // swept/unknown client (§2.9)
         return;
       }
@@ -1122,14 +1315,23 @@ function mountToken(app: Express): void {
   );
 
   async function handleCodeExchange(body: Record<string, string>, clientId: string, res: Response): Promise<void> {
+    // THI-1219: every silent 4xx here was invisible server-side — the claude.ai
+    // connector outage (grants issued, zero tokens minted site-wide) took a
+    // read-only DB pull to even localize. Failures now emit one security event
+    // each; no code, verifier or token material is ever logged (spec §4.5).
+    // Replay paths keep their dedicated code_replay event (family revocation).
+    const fail = (reason: string, error: string, description: string): void => {
+      securityEvent("token_exchange_failed", { reason, client_id: clientId.slice(0, 200), ip: res.req?.ip });
+      tokenError(res, error, description);
+    };
     const { code, redirect_uri: redirectUri, resource, code_verifier: verifier } = body;
     if (!code || !redirectUri || !verifier) {
-      tokenError(res, "invalid_request", "code, redirect_uri and code_verifier are required");
+      fail("missing_params", "invalid_request", "code, redirect_uri and code_verifier are required");
       return;
     }
     // Pre-check the verifier shape before any hash computation (§2.6).
     if (!CODE_VERIFIER_RE.test(verifier)) {
-      tokenError(res, "invalid_grant", "malformed code_verifier");
+      fail("malformed_code_verifier", "invalid_grant", "malformed code_verifier");
       return;
     }
     const { rows } = await pool.query<{
@@ -1146,7 +1348,7 @@ function mountToken(app: Express): void {
         FROM oauth_codes WHERE code_hash = $1`, [sha256Hex(code)]);
     const row = rows[0];
     if (!row) {
-      tokenError(res, "invalid_grant", "unknown authorization code");
+      fail("unknown_code", "invalid_grant", "unknown authorization code");
       return;
     }
     if (row.consumed_at) {
@@ -1166,14 +1368,24 @@ function mountToken(app: Express): void {
     }
     const expired = new Date(row.expires_at).getTime() <= Date.now();
     if (expired) {
-      tokenError(res, "invalid_grant", "authorization code expired"); // no grant effect (§2.9)
+      fail("code_expired", "invalid_grant", "authorization code expired"); // no grant effect (§2.9)
       return;
     }
     if (row.client_id !== clientId || row.redirect_uri !== redirectUri) {
-      tokenError(res, "invalid_grant", "code is not bound to this client or redirect URI");
+      fail("client_or_redirect_mismatch", "invalid_grant", "code is not bound to this client or redirect URI");
       return;
     }
-    if (row.resource !== null && row.resource !== resource) {
+    if (resource !== undefined && row.resource !== null && row.resource !== resource) {
+      // RFC 8707 audience binding (THI-1219 delta): the code's audience is
+      // pinned at authorize (resource must equal ${issuer}/mcp there), so
+      // row.resource is either that URI or null (authorize without resource).
+      // A token request that PRESENTS a resource must match the binding. One
+      // that omits it is treated as asking for the code's own audience:
+      // Thingery serves exactly one resource, so omission cannot widen the
+      // grant — while strict rejection deterministically broke clients that
+      // bind at authorize but omit the parameter at exchange (the shape seen
+      // from claude.ai connector attempts: grants issued, zero tokens ever
+      // minted, THI-1219).
       tokenError(res, "invalid_grant", "resource does not match the authorized audience"); // RFC 8707
       return;
     }
@@ -1183,7 +1395,7 @@ function mountToken(app: Express): void {
       verifierDigest.length !== challengeDigest.length ||
       !crypto.timingSafeEqual(verifierDigest, challengeDigest)
     ) {
-      tokenError(res, "invalid_grant", "PKCE verification failed");
+      fail("pkce_verification_failed", "invalid_grant", "PKCE verification failed");
       return;
     }
 
@@ -1211,7 +1423,7 @@ function mountToken(app: Express): void {
     } catch (e) {
       await db.query("ROLLBACK").catch(() => {});
       console.error("oauth: code exchange failed:", (e as Error).message);
-      tokenError(res, "invalid_grant", "exchange failed");
+      fail("exchange_fault", "invalid_grant", "exchange failed");
     } finally {
       db.release();
     }

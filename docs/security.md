@@ -31,6 +31,8 @@ It is maintained by the Security role; changes go through PR like everything els
 | Uploaded images (`/app/uploads`) | Listing content | Disk exhaustion, illegal content hosting |
 | Infrastructure secrets (`SESSION_SECRET`, `POSTGRES_PASSWORD`, `EMBED_API_KEY`, `LLM_API_KEY`) | Trust anchors + cost-bearing credentials | Session forgery, DB access, provider bill |
 | Platform trust (spam-free, non-malicious listings) | Why agents and humans use Thingery at all | Slow death by spam; agent users poisoned |
+| Saved shipping addresses (`account_addresses`) | PII: recipient name, street, city, postal code — owner-scoped | Address disclosure beyond the owner (leak = PII breach) |
+| Chat history (`chat_messages`) | Signed-in users' conversation with the assistant — user-authored text, owner-scoped, ≤ 80 rows per account | Disclosure of the owner's chat content beyond the owner (PII-adjacent; privacy statement §4d) |
 
 **Actors:** anonymous buyers (browser + agents), authenticated sellers (MCP clients with
 API keys, browsers with sessions), the chat assistant (server-side LLM agent acting for a
@@ -116,6 +118,33 @@ as provenance so a spoofed name can't also spoof its origin. Residual risk: gene
 lookalike names ("AI Shopping Assistant") — inherent to every open-registration
 authorization server; the consent screen stays the gate.
 
+**Client ID Metadata Documents — identity the fetch proves, not the name a client types.**
+A `client_id` that is an `https://` URL (PR #290) is not looked up among registered
+clients: `/oauth/authorize` fetches it as a Client ID Metadata Document under the SSRF
+containment recorded in §3.3 API7 (`src/oauth-cimd.ts` — https + default port + DNS
+hostname, public-only resolved addresses checked inside the socket lookup, no redirects,
+5 s timeout, 5 KB cap, per-URL failure limiter, success cache). This *strengthens* the
+phishing property above: for such a client, the name shown on consent and in Connected
+apps is the document's **host, which the fetch itself proved** — to display as
+`claude.ai` a client must serve the document from `claude.ai` — never the document's
+self-declared `client_name`, which is discarded entirely (`client_uri` stored NULL).
+The document must also name its own URL as its `client_id` (no identity borrowing
+between documents) and be a public client (no secret). The reserved-brand blocklist is
+intentionally **not** applied to CIMD hosts: it could not work there (a rule blocking
+the substring "claude" would block `claude.ai` itself) and need not — a DNS name is
+self-verifying in a way free text never was. Residual: a changed document takes effect
+for new flows within the fetch cache's lifetime (1 h, **≤ 24 h under refresh failure** —
+when a refresh is limiter-denied or fails transiently after its one retry, the last
+successfully fetched *and validated* copy keeps being served for at most 24 h past its
+fetch; a document that now fails validation, a deterministically failing fetch (4xx, TLS,
+size cap, content type), a lapsed grace window, and a client never seen valid all fail
+closed — nothing stale is ever invented); codes bind `client_id` + validated
+`redirect_uri` at issuance, so `redirect_uris` changed mid-flow widen nothing. Note on
+observability: the `cimd_served` security-event line records a document *served* (fresh
+fetch or stale grace) — it fires before redirect-uri validation and the `oauth_clients`
+upsert, so it is not a record of an accepted client; a served document can still be
+rejected moments later by validation.
+
 **Refresh tokens rotate-or-die — a deliberate support-surface tradeoff.** Refresh tokens
 are one-time-use and rotate on every exchange; any replay of a rotated token — including
 a wrong-client presentation — revokes the entire grant family (`src/oauth.ts` refresh
@@ -126,6 +155,72 @@ session store) is indistinguishable from theft and permanently disconnects a leg
 user. We accept that tradeoff; `refresh_replay` security events are the support signal
 to watch. Optional future hardening if disconnect complaints spike: a short (~30 s)
 grace window for just-rotated tokens instead of an instant family kill.
+
+## 2b. OAuth audience binding — the single-resource invariant
+
+Thingery's authorization server and its resource server are the same origin, and the
+AS serves **exactly one protected resource**: `${issuer}/mcp` — the only value
+advertised at `/.well-known/oauth-protected-resource` (`src/oauth.ts`
+`protectedResourceDoc`) and the only value `/oauth/authorize` accepts (anything else
+is `invalid_target`). Access and refresh tokens are opaque random values stored
+hashed in `oauth_tokens` — **no audience claim, no audience column** — and are
+validated only at the deployment's own `/mcp` gate. `issuer` is per-deployment
+(`PUBLIC_BASE_URL`, else the request origin), so a token can never be valid at
+another deployment's resource server either.
+
+**Relaxed resource echo at token exchange is safe only under this invariant**
+(THI-1219 / PR #360, reviewed in THI-1220). RFC 8707 resource indicators exist to
+prevent cross-audience token substitution; that attack requires ≥2 audiences. A code
+exchange that *presents* a `resource` must match the code's binding (`invalid_grant`
+otherwise), but an exchange that *omits* the parameter is treated as asking for the
+code's own audience — strict echo was relaxed because strict rejection
+deterministically broke clients that bind `resource` at authorize yet omit it at
+exchange (the claude.ai connector shape: grants issued, zero tokens ever minted).
+With exactly one resource, an omission-path token is indistinguishable from a
+presented-path one and is usable only at this deployment's `/mcp`: omission cannot
+widen the grant. The refresh path never required a resource echo at all, so the two
+grant paths are now symmetric.
+
+**The invariant is load-bearing — breaking it requires reverting the echo first.**
+Before this AS ever serves a second resource, or before AS and RS split into
+separate origins, one of these must ship *first*: (a) revert token exchange to
+strict echo (a presented `resource` is required and must match), and/or (b) persist
+the code's `resource` onto the token grant (`oauth_grants`/`oauth_tokens` carry none
+today — `db/schema.sql`) and **enforce audience at the RS gate** on `/mcp`. A second
+audience shipping without either is a token-confusion vulnerability (RFC 8707 §3,
+Security Considerations), not a configuration change. PRs touching `src/oauth.ts`
+re-check this invariant per §10.
+
+**Known edge, same invariant (pre-existing, not a regression):** a code authorized
+*without* `resource` (`oauth_codes.resource IS NULL`) accepts **any** presented
+resource at exchange — the binding check skips when the code carries no audience. In
+a single-RS AS this is a no-op: there is no wrong audience to substitute, so it is
+recorded here rather than fixed. It is subsumed by the invariant above — the moment
+a second resource exists, this edge becomes an audience-substitution path and closes
+with it.
+
+**Token-endpoint security events — detection signal, not an oracle.** Since PR #360,
+every failure at `/oauth/token` emits a server-side security event (logs only;
+HTTP responses are unchanged and disclose no more than before). Families:
+
+- `token_exchange_failed` `{reason, client_id ≤200 chars, ip}` — every non-replay
+  code-exchange failure (unknown client, missing/malformed params, unknown/expired
+  code, client or redirect mismatch, failed PKCE). `reason` is a short internal
+  enum; `client_id` is attacker-controlled input, truncated and JSON-escaped so it
+  cannot forge log lines. Before this event, the claude.ai-class outage took a DB
+  pull to even localize; now it is greppable.
+- `code_replay` `{client_id, grant_id, ip}` — a consumed authorization code
+  presented again: theft signal per RFC 6749 §4.1.2; the entire grant family is
+  revoked, not just the presentation.
+- `refresh_wrong_client` `{client_id, grant_id, ip}` — valid refresh token,
+  wrong client: lifted-from-a-config theft signature; family revoked.
+- `refresh_replay` `{client_id, grant_id, ip}` — a rotated-then-reused refresh
+  token: the pair was duplicated; family revoked (§2a rotate-or-die).
+
+**Never logged at any of these sites:** the authorization code, the
+`code_verifier`, or any token material. Event volume is flood-bounded by the
+token-endpoint rate limiters (60/h per IP+client_id, default 600/h per IP via
+`OAUTH_TOKEN_IP_HOURLY_LIMIT`).
 
 ## 3. Threat model
 
@@ -227,7 +322,7 @@ retention window retires them — see the restore-drill warning in
 | API4 | Unrestricted Resource Consumption | 🟡 | Broken IP attribution (H1), uncapped uploads (H3), cost-bearing external calls per listing/chat. Rate limits *exist* on paper for `/mcp`, auth, chat; chat cost is now hard-capped by the THI-180 daily token budget (residuals: restart resets, estimate-fallback under-count on non-usage-reporting providers — see §3.4). |
 | API5 | Function Level Authorization | ✅ | Every write tool requires seller; public tools are read-only by construction. |
 | API6 | Sensitive Business Flows | ❌ | Signup and listing-creation flows have no abuse controls beyond (broken) IP limits. → H4 |
-| API7 | Server Side Request Forgery | ✅ today | The server never fetches URLs from user input (images are stored, not fetched; embed/LLM URLs come from env). **Future risk:** if we ever proxy/fetch external image URLs or add webhooks, SSRF controls (allowlist, no internal ranges) are mandatory. |
+| API7 | Server Side Request Forgery | 🟡 contained | One server-side fetch of a user-chosen URL exists today: when `client_id` is an `https://` URL, `/oauth/authorize` fetches it as an OAuth Client ID Metadata Document (CIMD, PR #290; `src/oauth-cimd.ts`). Containment: https on the default port with a DNS hostname (IP literals, userinfo, fragments, dot segments rejected; ≤ 2048 bytes), every resolved address must be public — checked *inside the socket's own lookup*, so DNS rebinding cannot slip a private address past (loopback, RFC 1918, CGNAT, link-local/metadata, and v4-mapped/NAT64/6to4/Teredo ranges all refused, fail-closed), redirects never followed, 5 s timeout, 5 KB response cap, JSON content-type only, transient fetch failures retried once after a fixed short delay (deterministic failures — 4xx, TLS identity, size cap, content type — never retried), 20 failed fetches per URL per hour, 1 h / 500-entry success cache; when a refresh is limiter-denied or still fails transiently after the retry, the last validated copy may be served stale for at most 24 h past its fetch (fail-closed otherwise). Everything else stays no-fetch: images are stored, not fetched; embed/LLM URLs come from env. Webhooks remain future work — see §2 boundary 6 before the first one ships. See §2a for what CIMD means for client identity. |
 | API8 | Security Misconfiguration | ⚠️ | Baseline headers shipped (CSP without inline script, HSTS, nosniff, Referrer-Policy; `x-powered-by` off). Still open: `trust proxy` unset, `SESSION_SECRET` not wired into prod compose. → H1 |
 | API9 | Inventory | ✅ small | One repo, one VPS, one npm package, one MCP registry entry. Stdio mode (`npx thingery`) is a second deployment shape — keep it in mind when adding env-dependent features. |
 | API10 | Unsafe Consumption of APIs | ⚠️ | LLM/embedding responses are trusted: `embedText` casts responses to `number[]` without validation; LLM `tool_calls` are executed directly (bounded by the seller session and a 6-round loop). Acceptable now; revisit with H5. |
@@ -320,8 +415,28 @@ phishing concerns — threat-model them before building, not after.
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
   flow: author agent opens PR → CI green → independent reviewer approves → author
-  merges. The "never push to main" convention is enforced by GitHub, not just
-  discipline. R1 in §9 is struck (gate live).
+  merges. **Approve-last discipline** (2026-11-17, PR #316, THI-957): push branch
+  updates *before* requesting approval, never push between approval and merge, and
+  the reviewer pins the exact head SHA in the review body — a mismatch between that
+  verified SHA and the review's `commit_id` invalidates the approval (re-request
+  review). This closes a race neither branch-protection setting catches: a push
+  landing seconds *before* the approval is submitted attaches the approval to the
+  new head with **no dismissal event** (`dismiss_stale_reviews` only reacts to pushes
+  after approval) while the approval's verification record still names the older,
+  actually-verified SHA, and `require_last_push_approval` checks submission time, not
+  verification time — observed live on PR #316, where an approval verifying 0941cc2
+  silently covered c6c5b47. **Verdict-backed approvals** (2026-11-26, THI-1641, ADR 0007
+  Decision 7): the reviewer posts the verdict on the review issue first, and the bot
+  approval cites it (`Verdict: THI-<n> @ <UTC timestamp>`); review runs are single-flight
+  per review issue, and an approval whose review issue carries no verdict at or before the
+  approval's submission time is suspect — investigate, never auto-trusted. A racing
+  duplicate review run's approval (observed on PR #401, benign outcome) is flagged by this
+  rule and mechanically by the gate-integrity detector, which checks the citation
+  pattern and its ordering (a citation whose timestamp is regex-valid but unparsable is
+  flagged `malformed`, not crashed on — THI-1646 F1) for approvals submitted at or after
+  2026-11-27T00:00:00Z. Post-effective mechanical re-approvals (THI-836 sweep,
+  update-merge carve-out) cite the existing predating verdict (Decision 7). The "never push to
+  main" convention is enforced by GitHub, not just discipline. R1 in §9 is struck (gate live).
   `deploy` is intentionally not a required check (it runs push-to-main only and never on
   PRs).
 - `npm audit --omit=dev` on the current lockfile: **0 production vulnerabilities**.
@@ -333,6 +448,17 @@ phishing concerns — threat-model them before building, not after.
   `<`-escaped so seller content cannot break out of the data block (stored XSS fix).
 - Fail-securely examples: unset `SESSION_SECRET` → sessions invalid (not forged);
   missing DB → 503 on `/healthz`; invalid key → read-only toolset.
+- Notification store + transactional email (THI-760 Phase 0–1, THI-762/THI-763): in-app
+  `notifications` fanned out from the append-only `order_events` log (dedupe-keyed,
+  replay-safe); email outbox with verified-address gate, rate caps, backoff +
+  dead-letter; provider adapter = Resend, channel off unless `NOTIFY_EMAIL_ENABLED=true`
+  (default **false** — in-app only until enabled). Privacy and retention statement: §4a.
+- Saved shipping addresses with advisory provider address validation (spec
+  docs/specs/saved-addresses.md, amended by docs/specs/shipping-provider-layer.md):
+  owner-scoped `account_addresses` store; MCP tools
+  return summaries only (name, street and postal code never reach a model provider);
+  30 writes/hour and ~20 verification checks/day per account; verification is
+  advisory and never blocks a save. Privacy & processor statement: §4b.
 
 **Missing (each maps to a backlog item below):**
 
@@ -341,14 +467,300 @@ phishing concerns — threat-model them before building, not after.
   `SESSION_SECRET`/`LLM_API_KEY` not passed in `docker-compose.prod.yml` (H2).
 - Upload caps/quotas, upload-route rate limit, magic-byte validation, image URL scheme
   allowlist (H3).
-- Email verification, listing velocity limits, moderation/takedown tooling, security
-  event logging and alerting (H4).
+- Moderation/takedown tooling and security event logging/alerting (H4). Listing velocity
+  limits shipped earlier (H4.1) and email verification shipped with the notification
+  work (THI-762 Phase 0 — statement in §4a); H4.4 verification-before-*publishing*
+  remains an open product decision.
 - Prompt-injection hardening for the chat agent and downstream agent consumers (H5).
 - CSP `style-src 'unsafe-inline'` remains (inline `<style>` blocks and `style=""`
   attributes); replace with per-response nonces or external stylesheets later.
 - Full `npm audit` (incl. dev) and `npm outdated` are not part of CI — CI gates only
   `npm audit --omit=dev --audit-level=high` per PR (see §7; the dev-dep baseline is
   currently 0 findings).
+
+## 4a. Notification email — privacy & retention statement
+
+The notification system (in-app store + transactional email; THI-760 plan §5, shipped
+as Phase 0–1 in THI-762/THI-763, Phase 2 in flight) handles personal data. This section
+is the plain-language statement of how — EU-first (GDPR/ePrivacy). Each item is marked
+**live** (on `main` today) or **planned** (Phase 2) so the statement cannot overstate.
+
+**Transactional only — live.** Mail is order-lifecycle and account mail: order placed
+(with payment link + deadline), payment reminders, payment receipts, shipping +
+tracking, delivery + dispute window, refunds and cancellations, dispute outcomes,
+seller sale/payout notices, and the email-verification mail
+(`src/notify/templates.ts`). No marketing, ever. Sender identity:
+`notifications@thingery.dev`, no-reply (`NOTIFY_FROM_ADDRESS`, `src/config.ts`). This
+is service mail necessary to perform the sales contract (GDPR art. 6(1)(b)); no consent
+is asked and none is implied.
+
+**Verification gate — live.** Email is sent only to **verified** addresses
+(`sellers.email_verified_at`; signup issues a single-use 48-hour token, verify/resend
+routes in `src/auth.ts` + `src/routes.ts`). Addresses that are unverified, absent
+(oauth sign-ups), or bounce-flagged (`email_bounced_at`) get the in-app notification
+store only — the delivery sweep marks those sends `skipped`, never sends
+(`src/notify/delivery.ts`). Automatic provider-bounce marking lands with Phase 2; the
+suppression column is honored today.
+
+**Policy classes — planned (Phase 2).** Money/security-critical mail (receipts,
+refunds, disputes, chargebacks) will not be disableable; ordinary transactional mail
+(shipped, sold, reminders) will be opt-out per channel; the digest will be opt-in with
+one-click unsubscribe (List-Unsubscribe header). None of this gating is live yet:
+there is currently no per-category opt-out and no unsubscribe link. Today's bounds are
+the rate caps (default ≤ 6 emails/account/hour plus a per-sweep cap, `src/config.ts`),
+the staleness cutoff (`NOTIFY_MAX_AGE_HOURS`, default 48 h: pending notices older
+than the cutoff are skipped with `last_error = 'skipped:stale'`, never sent — enabling
+email after a dark period cannot flush an old backlog at users), the fixed event
+taxonomy, and the operator-side channel flag
+(`NOTIFY_EMAIL_ENABLED=false` stops all mail).
+
+**PII minimization — live.** Emails and notification payloads carry item title,
+amounts, currency, order status, and deep links — never shipping addresses or
+counterparty contact data (F6; by construction in `src/notify/fanout.ts` +
+`src/notify/templates.ts`, asserted in the template tests). Every mail carries the
+canonical footer sentence.
+
+**Retention — 12-month policy adopted; purge sweep planned (Phase 2).** In-app
+notification records and email-outbox records are kept at most **12 months**, then
+purged. The sweep that enforces this is not on `main` yet — until it ships, records
+persist (PII-minimal by the rule above). What the provider (Resend) retains about a
+delivered message follows the provider's own retention, not ours.
+
+**Self-hosting — live.** The npm package ships the same code with the email channel
+off by default: no provider key configured → no mail leaves the host, and no processor
+relationship is created. Operators who enable it choose the provider and from-address
+and carry the corresponding obligations.
+
+## 4b. Saved shipping addresses — privacy & processor statement
+
+Saved addresses (spec `docs/specs/saved-addresses.md`; table `account_addresses`) are
+personal data: recipient name, street, city, postal code, country, and a user-chosen
+label. Saving is always an explicit act (a confirmed chat write or a web form), never a
+side effect of ordering; the address is processed to perform the sale it is used for
+(GDPR art. 6(1)(b)).
+
+**What is stored and who can read it — live.** One row per saved address, owned by the
+account and deleted with it (`ON DELETE CASCADE`). Full rows are readable by the owner
+only: the web settings routes (`/api/me/addresses` — session-authenticated, owner-scoped,
+`no-store`). Every other surface sees less: the MCP address tools return summaries only
+(label, city, country, default flag, verification status) — name, street and postal code
+never reach a model provider or the chat history. Using a saved address copies it into
+the order's own snapshot, which keeps the order's existing access rules (the order's
+parties only; on off-platform orders the seller sees it only after the buyer agrees).
+Addresses never appear in logs, `security_events` (address write events carry ids and
+statuses only), emails, or notifications.
+
+**Verification provider (Shippo) — live, only when the operator configures `SHIPPO_API_KEY`
+with `SHIPPING_PROVIDER=shippo`.** Exactly one shipping provider is active per deployment.
+Saving or editing an address (and order creation, §4c) asks the active provider to validate
+the address once when it has the verification capability (`verifyAddress` over the
+`ShippingProvider` interface — Shippo yes, EasyPost no): the typed address is sent
+**before any label exists**, and possibly for an address never shipped to.
+The validate request carries the address fields only — street lines, city, postal code,
+ISO country (`GET /v2/addresses/validate`). The wire shape has no name field, so the
+recipient's name is never sent. The check is advisory (it never
+blocks or rejects a save) and runs at most about 20 times per account per day (token-bucket
+average rate; over the ceiling the status is simply `not_checked`). Only the status, the
+time of the check and a length-capped suggested correction are stored — never the
+provider's raw response — and the correction text is never returned through MCP tools.
+Shippo is a US-based processor; confirm its data-processing terms and the Address
+Validation pricing before enabling live mode (test mode only until then).
+Self-hosters without the credentials never send anything and see `not_checked` only; no
+processor relationship is created.
+
+**EasyPost as a processor — live, only when the operator configures `EASYPOST_API_KEY`.**
+EasyPost does not receive verification checks (its capability flag is false); it processes
+order addresses only when a seller buys a label (`buy_shipping_label`) and for carrier
+tracking. With the key unset, those carrier features run in degraded mode.
+
+**Sendcloud (retired) — dormant.** The retired Sendcloud client (`src/sendcloud.ts`) stays
+in-tree only until its contract-PR removal; nothing configures or calls it, and its env
+variables are gone from `.env.example`. It processes nothing.
+
+**Deletion — live, with the backup caveat.** Deleting an address is a hard delete;
+deleting the account removes all of its addresses. The encrypted nightly database
+backups are point-in-time copies: a deleted address persists in existing backups until
+they age out of the retention rotation. Erasure requests must account for that window.
+
+## 4c. Order-time address verification — privacy & retention statement
+
+Order-time address verification (docs/specs/order-address-verification.md) sends the
+buyer's shipping address once, at order creation, to the active shipping provider for an
+advisory address validation (Shippo when `SHIPPING_PROVIDER=shippo` and `SHIPPO_API_KEY`
+are configured; see the shipping-provider-layer spec). Same "live/planned" discipline as
+§4a so the statement cannot overstate. EasyPost has no verification capability — it keeps
+labels/tracking only.
+
+**What is sent — live.** Exactly the typed shipping address fields (street lines, city,
+postal code, ISO country) as one provider validate request (Shippo:
+`GET /v2/addresses/validate` with `street1`/`street2`/`city`/`zip_code`/`country`). No
+shipment is created; no money moves; the request IS the check. The recipient's name is
+never sent (the validate wire shape has no name field). Phone is never sent (the field is
+not part of `create_order`).
+
+**When — live.** Only for shippable orders (never local pickup), only when the active
+provider is configured AND has the verification capability (Shippo: `SHIPPO_API_KEY`;
+unconfigured or incapable → the feature is entirely absent: no call, no storage, no
+suggestion flow — pre-rollout behavior byte for byte), and bounded: at most one provider
+call per create attempt
+(10-minute dedup cache), 20 checks/account/day shared with the saved-addresses path, and
+a platform-wide daily ceiling defaulting to 1,000/day (`ADDRESS_VERIFICATION_DAILY_CAP`;
+`0` disables the feature entirely).
+
+**What is stored — live.** One JSONB column on the order row (`orders.shipping_verification`):
+outcome status, an ISO timestamp, and — only when the buyer kept a suggested correction —
+the corrected address, re-validated to the exact `create_order` schema before storage
+(provider payloads never travel raw: a malformed suggestion downgrades to `unverified`).
+Provider responses and error bodies are never stored, logged, or returned.
+
+**Who sees it — planned (verification_choice PR).** The record rides the order parties'
+existing read rules plus a property-level visibility matrix (§5a of the spec): status and
+timestamp to both parties; the suggestion to the buyer always (their own data) and to the
+seller exactly under the existing address-release rule. Until that PR, the record is stored
+but not surfaced in tool output — nothing here widens who can read an address.
+
+**Retention — live.** The record lives and dies with the order row — same retention as the
+shipping address it describes; no side table, no separate policy.
+
+**Self-hosting — live.** Like tracking and labels, verification is off unless the operator
+configures a verification-capable provider (`SHIPPING_PROVIDER=shippo` + `SHIPPO_API_KEY`).
+Provider unconfigured → today's behavior.
+
+## 4d. Chat history — privacy & retention statement
+
+Signed-in chat turns are persisted in Postgres (`chat_messages`, PR #334). Same
+live-only discipline as §4a–4c so the statement cannot overstate.
+
+**What is stored — live.** One row per message: role (`user`/`assistant`), text
+content (≤ 8,000 characters, enforced by the normalizer and a `CHECK` constraint),
+the assistant reply's tool names and follow-up suggestions, and a timestamp. Rows
+are keyed by the account id taken from the session — no client-supplied IDs — and
+anonymous chat turns are never stored at all. Confirm/decline tokens are stripped
+before persisting: a `chat-confirm <token>` message is stored as "(confirmed the
+pending change)", so the signed token itself never reaches the database
+(`src/chat-history.ts` `normalizeStoredUserMessage`).
+
+**Who can read it — live.** The account owner only, via the session-authenticated
+chat UI (`GET /api/chat/history`; `Cache-Control: no-store`, 240 reads/clears per
+hour per account). No MCP tool exposes chat history — API-key clients manage
+listings and orders, not chat content.
+
+**Retention — live. Capped, user-clearable, no auto-expiry (accepted).** Hard cap
+of 80 rows per account: every append is one transaction that inserts the turn and
+deletes rows outside the newest 80 (`src/chat-history.ts` `appendChatTurn`), and
+reads clamp their `LIMIT` to 1..80. The user can clear their history from the chat
+UI (`DELETE /api/chat/history` — a hard delete), and deleting the account wipes
+the rows (`ON DELETE CASCADE` on `sellers`). There is **no time-based expiry** —
+reviewed and accepted at the post-hoc review of PR #334 (THI-1057 / THI-1075):
+the 80-row cap bounds per-account storage and rows are owner-scoped and
+user-clearable, so an aging history is bounded residue, not unbounded growth.
+As with every delete, rows persist in the encrypted nightly backups until they
+age out of the retention rotation (same caveat as §4b).
+
+## 4e. `items.status` value-change checklist — the complete-mediation sweep
+
+`items.status` is a deny-state carrier: each value is a promise about who may read
+a listing and where. Every read path that can return item content must agree on
+that promise — not just the paths a PR author remembers. This section is the
+enumeration; the rule below makes it a merge gate.
+
+**Why this exists (the near-miss that earned it).** When a moderation status
+value was added (PR #445), its fences were correctly applied to MCP `get_item`,
+the item page, and the feed choke point — but the chat tool surface (a full API
+twin of MCP, and anonymous-capable) was not in the enumeration, so one chat tool
+kept returning the moderated listing until security review caught it. Complete
+Mediation is a sweep obligation, not a spot check: **one missed read path is a
+complete bypass of the deny-state**, because every path to the object is a
+mediation point.
+
+**Rule (merge gate).** Any PR that adds, removes, or re-meanings an
+`items.status` value must tick every checklist row below in the PR description —
+one line per row: ✅ + how it was verified (regression test or code pointer).
+The Security reviewer rejects the PR if any row is unticked, or if the row's
+cited surface changed shape since this table was written. A PR that adds a new
+read path for items must add the matching row here **in the same PR**. Copy the
+block at the end of this section into the PR description.
+
+### Step 0 — writer inventory first
+
+A read sweep on top of a wrong state machine is wasted work, so re-verify who
+can WRITE each value before sweeping readers:
+
+- **Schema ↔ type parity:** the `items_status_check` CHECK constraint
+  (`db/schema.sql`) and the type-level twin `STATUSES` (`src/db.ts`) must
+  enumerate the same set. A value in one and not the other is drift. Do not
+  "fix" `ItemStatus` (`src/orders.ts`) to match: it is the order-machine
+  subset (`stored` is deliberately absent — ADR 0010), not the full domain.
+  Widening
+  the constraint follows the PR #445 pattern: idempotent DO-block keyed on the
+  constraint definition, validated against a domain superset so no existing row
+  can be rejected.
+- **Writers (the complete list — grep `UPDATE items SET status` to confirm no
+  fourth kind exists):** `createItem` (admits only `CREATE_ITEM_STATUSES`),
+  `updateItem` (MCP zod `STATUSES`, chat `UPDATE_LISTING_STATUSES`, and the
+  `assertItemTransition` direct-caller backstop fence), admin moderation routes
+  (takedown; suspend/reinstate in PR #445), and the order machine
+  (`ItemStatus` transitions in `src/orders.ts`, the conditional reservation in
+  `src/order-flow.ts` — `WHERE status = 'active'` — and the webhook status
+  override).
+- **Write-eligibility consumers:** `listingQuota` (`src/items.ts`) counts
+  `active` listings toward caps — decide and state whether the new value counts.
+  Transition fences must place the new value on the right side of every
+  allowed/forbidden pair.
+
+### The read-path table
+
+| # | Read path | Where the status term lives | What a deny-state must do here |
+|---|---|---|---|
+| 1 | MCP `get_item` | `src/tools.ts` get_item handler | Per-value guard before serialization → `not_found`. Owner carve-outs only where ADR 0010 grants them (`stored` = owner-private). |
+| 2 | MCP `search_items` | `searchItems` (`src/items.ts`) — the feed choke point | Deny-states excluded by construction (`i.status = 'active'` + `FEED_VISIBLE`). Verify no caller bypasses the choke point. |
+| 3 | Chat `get_item` | `src/chat.ts` executeTool `get_item` case | Must mirror row 1's guard exactly. **This is the row that was missed**: the chat surface is a full API twin of MCP and serves anonymous callers. |
+| 4 | Chat `search_items` | `src/chat.ts` → `searchItems` | Choke point covers it; confirm no chat-local re-filtering or extra exposure was layered on top. |
+| 5 | Order gates (MCP + chat) | chat gates in `src/chat.ts` (create_order / confirm-card); MCP `create_order` rides the shared `createOrder` reservation (`src/order-flow.ts`, `WHERE status = 'active'`); MCP `quote_shipping` eligibility gate (`src/tools.ts`: non-`active` answers `quotable: false, reason: "item_not_available"`) | A gated item must not appear in an order card (title/price disclosure counts as a leak); the conditional reservation must fail closed for the new value; `quote_shipping` must answer not-available, never quote a gated item. |
+| 6 | Web item page `/item/:id` (+ OG/share card) | `src/web-pages.ts` `itemPage` | 404 per deny-value with the same owner carve-out as row 1 — page and MCP must agree; OG cards inherit. |
+| 7 | `/browse`, `/search.json`, homepage search box, extraction comparables, any future feed | all via `searchItems` (`src/home-search.ts`, `src/extraction.ts`) | Choke point covers them; grep for hand-rolled `WHERE … status` terms on the items table — every hit must be a place this table already cites, else add a row. |
+| 8 | Seller public profile + listings tab | `src/sellers.ts` (aggregates + listings query) | Public predicate in every term: `status = 'active'` + `FEED_VISIBLE`. |
+| 9 | Category counts (`describe_category`, `categoryChildren`, nav counts) | count queries in `src/items.ts` | Same public predicate. A gated item must not move any count. |
+| 10 | `/stats.json` | `src/stats.ts` `COUNTS_SQL` | Today a deny-list (`status <> 'deleted'`): **decide explicitly** whether the new value is counted. Aggregate-only (no enumeration path), but it is a product/trust call — record the decision in the PR. |
+| 11 | Buyer intents: match read + fan-out | match query gate in `src/intents.ts` (`i.status = 'active'`); fan-out fires only on `visibleInFeeds()` at the publish transitions (`createItem`, `updateItem` stored→active, `addItemImage`) | Gated items match nothing new and fire no notifications (under-notifies, never over-notifies). |
+| 12 | Embedding / vector search | items leg inside `searchItems`; wanted-board leg reads `buyer_intents`, not items | No new exposure expected; confirm the new value does not change which rows get embedded or surfaced via the vector leg. |
+| 13 | `my_listings` (MCP + chat) | `myItems` (`src/items.ts`) | Owner-scoped by design — and note it hides `deleted` even from the owner; decide where the new value sits (visible-to-owner vs hidden). The tool's status filter enum must accept the new value and reject garbage. |
+| 14 | Email templates | `src/notify/templates.ts` (fan-out in `src/notify/fanout.ts`, delivery in `src/mailer.ts`) | Two questions: (a) does the new value need a notification twin (moderation events notify the seller — PR #445 adds `seller.item_suspended.v1`)? (b) every "view item" button in every template 404s for gated items — established pattern, re-confirm. |
+| 15 | Docs site / `llms.txt` regeneration | website docs + generated `llms.txt` | Tool descriptions state the public predicate; regenerate so buyer agents' tool docs describe the new deny behavior. |
+
+**Standing invariants to re-check in the same sweep**
+
+- No sitemap, RSS/Atom feed, or bulk-export endpoint exists. If one is ever
+  added, it becomes a row in this table at birth.
+- Every deny-value ships with **regression tests on the per-item surfaces**
+  (rows 1, 3, 5, 6 at minimum) that fail against the old code.
+- Post-PR grep: every `status` term on an items-table query lives in a place
+  this table cites (rows) or Step 0 (writers). Any other hit is an unmediated
+  path — fix or add a row before merge.
+
+### Copy-paste checklist for the PR description
+
+```md
+## items.status sweep checklist (docs/security.md §4e)
+- [ ] Step 0: CHECK constraint ↔ `STATUSES` parity; writer inventory grepped clean; quota/transition-fence decision stated
+- [ ] 1 MCP `get_item` guard
+- [ ] 2 MCP `search_items` (via `searchItems` choke point)
+- [ ] 3 chat `get_item` guard (exact mirror of MCP)
+- [ ] 4 chat `search_items`
+- [ ] 5 chat order gates (confirm card + reservation fail closed)
+- [ ] 6 web item page + OG card
+- [ ] 7 `/browse`, `/search.json`, homepage search box, extraction comparables (choke point)
+- [ ] 8 seller public profile + listings tab
+- [ ] 9 category counts
+- [ ] 10 `/stats.json` count decision recorded
+- [ ] 11 intents match read + fan-out gate
+- [ ] 12 vector/embedding legs (items + buyer_intents)
+- [ ] 13 `my_listings` filter enum + owner-visibility decision
+- [ ] 14 email templates (notification twin? view-item 404s)
+- [ ] 15 docs site / `llms.txt` regenerated
+- [ ] no new sitemap/RSS/export surface (or a row added for it)
+- [ ] regression tests on per-item surfaces, failing against old code
+```
 
 ## 5. Secrets hygiene policy
 
@@ -359,7 +771,16 @@ If a secret appears anywhere it shouldn't: rotate it first, then clean up, then 
 
 Concretely:
 
-- `.env` is gitignored and dockerignored (verified). Placeholders only in `.env.example`.
+- `.env` is gitignored and dockerignored (verified); the patterns cover `.env*`, so
+  snapshot copies (`.env.bak-*`) can never enter git history or a docker build
+  context. Placeholders only in `.env.example`.
+- **`.env` backup snapshots never live in the app tree.** Before editing `.env` on a
+  server, copy it to a dedicated directory outside the app tree (e.g.
+  `/opt/thingery-env-backups`, dir 0700, files 0600, keep the last ~10) and let the
+  copy step prune. Snapshotting `.env` beside the app (`.env.bak-*` in `/opt/thingery`)
+  accumulates unbounded, shows up in every `git status` and every docker build
+  context, and preserves rotated-but-maybe-unrevoked old secret values forever
+  (THI-1363).
 - CI secrets (`DEPLOY_SSH_KEY`, `NPM_TOKEN`) are referenced as `${{ secrets.* }}` only.
 - Logs: current code logs no secrets, and error paths return exception messages — keep
   it that way when adding features; never `console.log` a key, header, or cookie.
@@ -766,10 +1187,53 @@ are met and names where the remediation is tracked.
   CEO ruling = phased Option 1; compensating controls: strict checks, `enforce_admins`,
   mandatory Security pre-merge review for sensitive changes, THI-224 F1–F5).
 
+### R2 — Order-time address verification is a bounded address-validation oracle — ACCEPTED 2026-11-18
+
+- **What:** with a verification-capable provider configured (Shippo), an authenticated account can use `create_order` as
+  a yes/no oracle about whether the provider considers an address valid (and get the
+  provider's normalization when it does not). Since signup is open, the real bound is the
+  global daily ceiling, not the per-account budget (docs/specs/
+  order-address-verification.md, residual risks).
+- **Bounds:** at most one provider call per create attempt (10-minute dedup cache keyed by
+  account + normalized address), 20 checks/account/day (`addrverify:{accountId}` bucket,
+  shared with the saved-addresses path), platform-wide default ceiling 1,000/day
+  (`ADDRESS_VERIFICATION_DAILY_CAP`, `0` = off). The oracle's answers are yes/no plus the
+  normalization of an address the submitter already had — no third-party data is exposed.
+  Over-cap days degrade to `not_checked` (order proceeds unverified), never fail orders.
+- **Removal criteria:** on any abuse signal, lower the ceiling default and/or the
+  per-account budget first (config-only); removing the check is not planned (typo/fraud
+  value exceeds the bounded probing risk). Tracked: this register; revisit on abuse signals.
+
+### R3 — Verification dedup cache and budgets are single-instance (in-memory) — ACCEPTED 2026-11-18
+
+- **What:** the 10-minute dedup cache, the per-account `RateLimiter` bucket, and the daily
+  ceiling counter in `src/address-verification.ts` live in one process's memory. A
+  multi-instance deployment would multiply effective budgets by the instance count.
+- **Compensating controls:** single-instance is the documented deployment shape; the
+  ceiling still bounds per-instance provider spend; every cap path degrades to
+  `not_checked` rather than failing orders.
+- **Removal criteria:** move cache + budget + ceiling counter to shared storage (Redis/
+  Postgres) as a hard precondition of the first multi-instance deployment. Tracked here.
+
+### R4 — The buyer's choice between typed and suggested address is agent-relayed — ACCEPTED 2026-11-18
+
+- **What:** nothing in the protocol can cryptographically prove the BUYER chose the
+  correction; the agent relays the choice. A careless agent could re-submit the suggested
+  address without asking, or keep the typed one against the buyer's wish.
+- **Bounds:** both candidates derive from the buyer's own typed submission (the suggestion
+  is the provider's normalization of it); the suggested-branch result instructs the agent
+  to ask the buyer and carries the suggestion as data for the conversation (the buyer sees
+  it in the transcript before paying); the stored record says which happened (`accepted` vs
+  `kept`) for support review; `verification_choice:"keep_original"` gives the buyer an
+  explicit, logged keep path once surfaced.
+- **Removal criteria:** none planned — inherent to agent-mediated commerce; revisit on a
+  buyer-complaint pattern. Tracked here.
+
 ## 10. Keeping this document honest
 
-Review triggers: any PR touching `src/auth.ts`, `src/rate-limit.ts`, `src/routes.ts`,
+Review triggers: any PR touching `src/auth.ts`, `src/oauth.ts`, `src/rate-limit.ts`, `src/routes.ts`,
 `src/chat.ts`, `src/tools.ts`, `db/schema.sql`, the CI/deploy workflows, or the VPS
 runbook must check whether this document still tells the truth and update it in the same
 PR (or open a follow-up issue saying what changed). The Security role re-verifies the
-backlog quarterly and after any incident.
+backlog quarterly and after any incident. Any PR that adds, removes, or re-meanings an
+`items.status` value must run the §4e sweep checklist and tick it in the PR description.

@@ -2,13 +2,13 @@
 
 > Thingery is the open item database and MCP server for AI agents to list, find, and trade second-hand goods.
 
-Thingery is a live product. Smoke tests, deploy verifications, and probes that
-need an authenticated seller sometimes run against **production** — that is
-allowed, but they must leave nothing behind. A 2026-10 audit ([THI-387](https://github.com/thingery/thingery/issues/387))
-found **36 synthetic seller accounts** accumulated in the prod `sellers` table
-from our own ops runs, versus 2 real ones; purging them needed a scoped,
-board-approved deletion task ([THI-388](https://github.com/thingery/thingery/issues/388)).
-This document exists so that never needs to happen again.
+Deployments with real traffic sometimes run smoke tests, deploy verifications,
+and probes that need an authenticated seller against **production** — that is
+allowed, but they must leave nothing behind. Audits of live deployments have
+found synthetic seller accounts accumulated in the `sellers` table from
+untracked ops runs (in one case dozens of synthetic accounts against a handful
+of real ones), and purging them needed a scoped, deliberately-approved deletion
+task. This document exists so that never needs to happen again.
 
 ## Rules — every smoke test that creates a seller in prod
 
@@ -60,23 +60,47 @@ COMMIT;
 
 ## Audit query — leftovers are findable
 
-Any run can sweep for synthetic leftovers (read-only):
+Any run can sweep for synthetic leftovers (read-only). The `WHERE` clause is
+the **canonical synthetic-seller predicate** (first codified in the THI-1501
+audit, 2026-11-25): ops-tagged accounts plus every test domain actually
+observed in prod. An earlier four-domain version of this query missed 13
+untagged synthetic sellers on other test domains — treat the list below as
+the source of truth and extend it whenever a new run introduces a new domain.
 
 ```sql
 SELECT id, email, created_at,
        (SELECT count(*) FROM items i WHERE i.seller_id = s.id) AS items
 FROM sellers s
-WHERE email LIKE 'ops+%' OR email LIKE '%@thingery.test'
-   OR email LIKE '%@demo.thingery.dev' OR email LIKE '%@example.com'
+WHERE email LIKE 'ops+%'
+   OR email LIKE '%@thingery.test'      OR email LIKE '%@test.thingery.dev'
+   OR email LIKE '%@demo.thingery.dev'  OR email LIKE '%@example.com'
+   OR email LIKE '%@example.test'       OR email LIKE '%@e2e-test.invalid'
+   OR email LIKE '%mail-tester.com'
 ORDER BY created_at;
 ```
 
+Notes: sellers with `NULL` email are legacy API-key-era accounts and count as
+organic (the `LIKE` predicates exclude them naturally). Do **not** classify
+by item-title markers — titles are mutable; the email tag is the identity
+anchor.
+
 Anything this returns that is not covered by an open ops issue is exactly the
-kind of debt THI-387 found — file it, do not silently delete it.
+kind of debt those audits found — file it, do not silently delete it.
+
+The predicate has one executable home: `scripts/synthetic-sellers.sql`, which
+`scripts/daily-metrics.sh` and `scripts/check-fixture-leaks.sh` load — keep
+this section and that file in sync. Every daily metrics snapshot already
+classifies with it: all listings/sellers counts are **organic-only by
+default**, and the snapshot's `synthetic` strip (sellers / open items /
+active items) makes a leak visible in the daily cron output. Sweep identities
+with `scripts/check-fixture-leaks.sh` (exit != 0 when fixture items survived
+their run); that script's output is the scoped-cleanup worklist.
 
 ## Tested how
 
-The SQL guard above is the exact pattern executed end-to-end against
-production during the THI-388 purge (2026-10-27): 20/21 targets deleted,
-1 correctly skipped on `orders_buyer_id_fkey`, before/after counts recorded in
-the task; the audit query is the one used for the THI-387 audit.
+The SQL guard above is the exact pattern executed end-to-end during a real
+production purge: 20/21 targets deleted, 1 correctly skipped on
+`orders_buyer_id_fkey`, with before/after counts recorded in the run's task.
+The extended audit predicate above is the one used for the 2026-11-25 source
+audit (THI-1501), where it surfaced the 13 untagged misses the four-domain
+version had let accumulate.

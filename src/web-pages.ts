@@ -10,6 +10,8 @@ import { sellerFromSession } from "./auth.js";
 import { pool } from "./db.js";
 import { budgetRange, getWanted, wantedFreshness } from "./wanted-feed.js";
 import { orderFlowConfig } from "./config.js";
+import { getPayableCheckoutUrl } from "./order-flow.js";
+import { RateLimiter } from "./rate-limit.js";
 import { classifyVisitOrigin, logPageView } from "./analytics.js";
 
 /** Contextual HTML escaping for every interpolated value (text + attribute
@@ -157,6 +159,8 @@ export function page(title: string, description: string, body: string, og?: OgMe
     .upload .pick.primary { background: #019686; color: #fff; }
     .upload.drag { outline: 2px dashed #019686; outline-offset: 4px; }
     .upload.at-cap .pick { opacity: .5; cursor: not-allowed; }
+    .pay-cta { display: inline-block; padding: .7rem 1.6rem; margin: .9rem 0 .2rem; font: inherit; font-weight: 700;
+      border-radius: 10px; text-decoration: none; border: 1px solid #019686; background: #019686; color: #fff; }
     .banner-warn { border: 1px solid #b45309; background: rgba(180,83,9,.12); border-radius: 12px; padding: .6rem 1rem; margin: 1rem 0; }
     .thumb { position: relative; display: inline-block; margin: .35rem .4rem 0 0; }
     .thumb img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px;
@@ -213,13 +217,23 @@ export function rootRedirect(_req: Request, res: Response): void {
 
 export async function itemPage(req: Request, res: Response): Promise<void> {
   const item = await getItem(req.params.id).catch(() => null);
-  if (!item || item.status === "deleted") {
+  // `suspended` (report-moderation spec PR 2) 404s like deleted — hidden from
+  // every public surface; the seller sees the status in their own listings.
+  if (!item || item.status === "deleted" || item.status === "suspended") {
     res.status(404).send(page("Not found — Thingery", "Item not found", `<h1 data-i18n="item.nfH1">Not found</h1><p data-i18n="item.nfP">This item does not exist or was removed.</p><p><a href="/">Thingery</a></p>`));
     return;
   }
 
   const viewer = await sellerFromSession(req).catch(() => null);
   const isOwner = Boolean(viewer && viewer.id === item.seller_id);
+
+  // ADR 0010: `stored` is owner-private inventory — the public item page 404s
+  // it exactly like the MCP get_item does for non-owners, so a stored item's
+  // URL never leaks listing details (or its existence) to anyone else.
+  if (item.status === "stored" && !isOwner) {
+    res.status(404).send(page("Not found — Thingery", "Item not found", `<h1 data-i18n="item.nfH1">Not found</h1><p data-i18n="item.nfP">This item does not exist or was removed.</p><p><a href="/">Thingery</a></p>`));
+    return;
+  }
 
   const sold = item.status !== "active";
   // THI-396: base URL is needed before the body (CTA + share button carry
@@ -424,16 +438,22 @@ export async function wantedDetailPage(req: Request, res: Response): Promise<voi
   res.send(page(title, description, body, { title, description, url: `${baseUrl}/wanted/${w.id}`, canonical: `${baseUrl}/wanted/${w.id}` }, expired));
 }
 
-/** Order payment-return page (spec THI-3 §4.3, finding F15).
+/** Order payment-return page (spec THI-3 §4.3, finding F15; pay step per
+ *  docs/specs/order-page-pay-step.md, THI-1605).
  *
- * Serves as the Stripe Checkout `success_url` and the manual order-status
- * landing page. It is a capability URL: anyone holding the order UUID may
- * learn the order's *status* and nothing else — no item title, price, party
- * names, or addresses. Without an authenticated party session that is the
- * entire surface (richer order pages are a follow-up). Hardened per F15:
- * `Cache-Control: no-store`, `Referrer-Policy: same-origin` (the UUID must
- * not leak via outbound referrers), and unknown/malformed ids render the
- * identical page shape so the page is not an order-existence oracle. */
+ * Serves as the Stripe Checkout `success_url`/`cancel_url` and the manual
+ * order-status landing page — including the one the approved order emails
+ * link ("Open the order"). It is a capability URL: anyone holding the order
+ * UUID may learn the order's *status* and, while the order awaits payment,
+ * open that order's existing Stripe Checkout session (THI-1605 pay step —
+ * the same session payment_url already hands to the buyer's assistant; no
+ * second payment path is minted). The data discipline is unchanged: no item
+ * title, price, party names, or addresses — the button adds an outbound
+ * link, never order data. Hardened per F15: `Cache-Control: no-store`,
+ * `Referrer-Policy: same-origin` (the UUID must not leak via outbound
+ * referrers — it also keeps the UUID off the wire to Stripe when the pay
+ * button is clicked), and unknown/malformed ids render the identical page
+ * shape so the page is not an order-existence oracle. */
 const ORDER_STATUS_LABELS: Record<string, string> = {
   pending: "Awaiting payment",
   sold: "Paid — awaiting shipment",
@@ -447,17 +467,29 @@ const ORDER_STATUS_LABELS: Record<string, string> = {
   refunded: "Refunded",
 };
 
-function orderReturnBody(status: string | null): string {
+function orderReturnBody(status: string | null, payUrl?: string | null, canceled?: boolean): string {
   const label = status ? (ORDER_STATUS_LABELS[status] ?? status) : "Order not found";
   const hint = status
     ? `<p class="meta">Your assistant can track this order, record tracking, confirm receipt,
     open a dispute, or release the seller's payout — ask it to check the order status.</p>`
     : `<p class="meta">This link is not a valid order. If you just paid, return to your assistant
     and ask it to check the order status.</p>`;
+  // THI-1605 pay step: only ever rendered for a pending stripe order with a
+  // retrievable live Checkout session (see the state table in the spec).
+  // Static copy only — the query flag maps to fixed text, nothing is reflected.
+  const canceledNote = canceled && status === "pending"
+    ? `\n  <p class="meta">Payment was canceled — you can still complete it${payUrl ? " below" : "; ask your assistant to resume checkout"}.</p>`
+    : "";
+  // Button copy in the approved email voice (article-led imperative: "Open
+  // the order", "View the item"). Back-link is true by construction: the
+  // session's success_url IS this page.
+  const payButton = payUrl
+    ? `\n  <a class="pay-cta" href="${escapeHtml(payUrl)}">Pay for this order</a>\n  <p class="meta">You'll come back here after paying.</p>`
+    : "";
   return `
   <p class="meta"><a href="/">Thingery</a> — the open item database for AI agents</p>
   <h1>Order status</h1>
-  <p class="price">${escapeHtml(label)}</p>
+  <p class="price">${escapeHtml(label)}</p>${canceledNote}${payButton}
   ${hint}
   <p class="meta">Thingery is the open item database and MCP server for AI agents to list,
   find, and trade second-hand goods.</p>`;
@@ -465,21 +497,72 @@ function orderReturnBody(status: string | null): string {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// THI-1616 (F1 from the THI-1610 review of PR #400): per-IP token bucket on
+// the order capability page. Since the pay step, one request against a
+// pending stripe order costs a DB read plus an outbound Stripe
+// checkout.sessions.retrieve — an unthrottled loop burns the account-level
+// Stripe read bucket (OWASP API #4, Unrestricted Resource Consumption). 30
+// req/min/IP matches the anonymous /mcp posture; the same bucket also caps
+// the page's pre-existing per-hit DB query. The limiter fires before the
+// order lookup, so the 429 body is fixed and id-independent — the F15
+// no-oracle property survives the limit path. Exported for tests (reset
+// convention).
+export const orderPageLimiter = new RateLimiter(30, 60_000);
+
+export function orderPageRateLimit(req: Request, res: Response, next: NextFunction): void {
+  if (orderPageLimiter.allow(req.ip ?? "unknown")) {
+    next();
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "same-origin");
+  res.set("Retry-After", "60");
+  res.status(429).send(page("Order status — Thingery", "Order status", orderRateLimitedBody()));
+}
+
+/** Fixed body for the rate-limited path: one shape for every id and every
+ *  requester (never a known/unknown fork — that would make the limit an
+ *  order-existence oracle), no reflected values. Same template markers as
+ *  the page itself. */
+function orderRateLimitedBody(): string {
+  return `
+  <p class="meta"><a href="/">Thingery</a> — the open item database for AI agents</p>
+  <h1>Order status</h1>
+  <p class="price">Too many requests</p>
+  <p class="meta">Please wait a minute and try again, or ask your assistant to check the order status.</p>
+  <p class="meta">Thingery is the open item database and MCP server for AI agents to list,
+  find, and trade second-hand goods.</p>`;
+}
+
 export async function orderReturnPage(req: Request, res: Response): Promise<void> {
   // F15: capability URL — never cached, never leaked via referrer.
   res.set("Cache-Control", "no-store");
   res.set("Referrer-Policy", "same-origin");
 
   const id = String(req.params.id ?? "");
+  const canceled = req.query.canceled === "1";
   let status: string | null = null;
+  let payUrl: string | null = null;
   if (UUID_RE.test(id)) {
+    // Same single-row read as before, widened for the pay gate. Unknown and
+    // malformed ids still fall through to the identical not-found body.
     const { rows } = await pool
-      .query<{ status: string }>("SELECT status FROM orders WHERE id = $1", [id])
-      .catch(() => ({ rows: [] as Array<{ status: string }> }));
-    status = rows[0]?.status ?? null;
+      .query<{ status: string; payment_mode: string; checkout_session_id: string | null }>(
+        "SELECT status, payment_mode, checkout_session_id FROM orders WHERE id = $1",
+        [id],
+      )
+      .catch(() => ({ rows: [] as Array<{ status: string; payment_mode: string; checkout_session_id: string | null }> }));
+    const row = rows[0];
+    status = row?.status ?? null;
+    // Pay step (THI-1605): only when payment is actually due — a pending
+    // stripe order. Read-only session retrieval (getPayableCheckoutUrl);
+    // every non-payable shape renders today's status-only body.
+    if (row && row.status === "pending" && row.payment_mode === "stripe") {
+      payUrl = await getPayableCheckoutUrl(row.checkout_session_id);
+    }
   }
   // Same template and 200 for known and unknown ids alike — no existence oracle.
-  res.send(page("Order status — Thingery", "Order status", orderReturnBody(status)));
+  res.send(page("Order status — Thingery", "Order status", orderReturnBody(status, payUrl, canceled)));
 }
 
 /** Seller return page from Stripe Express payout onboarding (the Checkout
@@ -496,6 +579,68 @@ export async function payoutSetupReturnPage(_req: Request, res: Response): Promi
   <p class="meta">Thingery is the open item database and MCP server for AI agents to list,
   find, and trade second-hand goods.</p>`;
   res.send(page("Payout setup — Thingery", "Payout setup", body));
+}
+
+/** THI-1522 (spec docs/specs/email-verification-confirmation.md): friendly
+ *  HTML landing pages for GET /api/verify-email — the verification email
+ *  links a human straight at the API route, so its respond sites
+ *  content-negotiate: browsers (Accept prefers text/html) get one of these
+ *  pages, every other client keeps today's JSON bodies byte-for-byte.
+ *  Pure renderers in the order-return-page style: page() shell, no DB, no
+ *  request data, no JS — and no token ever echoed. The failure body is ONE
+ *  fixed string for every failure mode (unknown/expired/replayed/malformed/
+ *  missing — no oracle) and the rate-limit copy is static (no counts or
+ *  retry math). The route supplies Cache-Control: no-store and
+ *  Referrer-Policy: same-origin on every HTML response (the request URL
+ *  carries the token — same hardening rationale as F15). */
+export function emailVerifiedPage(): string {
+  return page(
+    "Email confirmed — Thingery",
+    "Your Thingery email address is verified.",
+    `
+  <p class="meta"><a href="/">Thingery</a> — the open item database for AI agents</p>
+  <h1>Email confirmed</h1>
+  <p>Your email address is verified — your assistant can now list, find, and trade on your behalf.</p>
+  <p class="meta">Thingery is the open item database and MCP server for AI agents to list,
+  find, and trade second-hand goods.</p>`,
+    undefined,
+    true,
+  );
+}
+
+/** One body for every failure mode — the uniform-400 property of the
+ *  verification gate (docs/security.md §"Verification gate") carries over
+ *  to the HTML landing unchanged. */
+export function emailVerificationFailedPage(): string {
+  return page(
+    "This link didn't work — Thingery",
+    "This verification link is invalid, expired, or was already used.",
+    `
+  <p class="meta"><a href="/">Thingery</a> — the open item database for AI agents</p>
+  <h1>This link didn't work</h1>
+  <p>The verification link is invalid, expired, or was already used. If you just clicked it
+  twice, your email is likely already confirmed — <a href="/login.html">log in</a> to check.</p>
+  <p class="meta">Ask your assistant for a fresh link, or use “resend verification email”
+  in your account settings.</p>
+  <p class="meta"><a href="/">Thingery</a></p>`,
+    undefined,
+    true,
+  );
+}
+
+/** Static copy only — no attempt counts, no retry math (Security N4). */
+export function emailVerificationRateLimitedPage(): string {
+  return page(
+    "Too many attempts — Thingery",
+    "Too many verification attempts. Try again later.",
+    `
+  <p class="meta"><a href="/">Thingery</a> — the open item database for AI agents</p>
+  <h1>Too many attempts</h1>
+  <p>Too many attempts. Try again later.</p>
+  <p class="meta"><a href="/">Thingery</a></p>`,
+    undefined,
+    true,
+  );
 }
 
 /** Terminal error middleware for the website surface (THI-54).

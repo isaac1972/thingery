@@ -17,6 +17,9 @@
 
 import type { PoolClient } from "pg";
 import { pool } from "./db.js";
+import type { ShippingVerificationRecord } from "./address-verification.js";
+import { emitReviewPairAnomalyIfCrossing, REVIEW_ELIGIBLE_STATUSES } from "./reviews.js";
+import type { LabelQuoteSnapshot } from "./shipping-quotes.js";
 
 export type OrderStatus =
   | "pending"
@@ -55,6 +58,7 @@ export type TransitionTrigger =
   | "open_dispute" // #15
   | "chargeback" // #22 — stripe only
   | "dispute_won" // #22r — chargeback representment won, restore
+  | "dispute_lost" // #22l — chargeback lost / closed by refund, terminal (THI-1611 A2)
   | "dispute_window_elapsed" // #16/#16b
   | "release_funds" // #17/#17b
   | "admin_refund" // #18/#18b
@@ -70,6 +74,32 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
 
 export const TERMINAL_STATUSES: readonly OrderStatus[] = [
   "refunded", "paid_out", "cancelled", "completed",
+];
+
+/** Order statuses that count as "a live order on the item" — the exact set of
+ *  the `one_live_order_per_item` partial unique index (db/schema.sql). The
+ *  item-status guard in updateItem (ADR 0010) reuses it for the
+ *  active → stored rejection: an item with a live order must stay buyable.
+ *  Keep the two lists in lockstep with the schema index. */
+export const LIVE_ORDER_ITEM_STATUSES: readonly OrderStatus[] = [
+  "pending", "sold", "label_issued", "in_transit", "delivered", "disputed",
+  "refunding", "payout_pending",
+];
+
+/** Order statuses that count as "reached payment" for the public seller
+ *  summary's sold_count (THI-923 spec v2, F3 single source of truth). The
+ *  exact 8-status set, defined once here and consumed by the SQL builder
+ *  (src/sellers.ts), the test matrix (tests/seller-summary.test.ts) and the
+ *  tool docs — the literal list is never restated (drift = buyers misled
+ *  about who actually sells). Named exclusions, so every one of the 12
+ *  order statuses is accounted for: pending (no payment yet), cancelled
+ *  (never was), refunding + refunded (sale unwinding / unwound). Disputed
+ *  is included: "reached payment" is approximated for it (a chargeback can
+ *  reach disputed from pending, never paid) — accepted for a public stat.
+ *  Sealed matrix per spec v2; future statuses must be classified explicitly. */
+export const SOLD_COUNT_STATUSES: readonly OrderStatus[] = [
+  "sold", "label_issued", "in_transit", "delivered", "disputed",
+  "payout_pending", "paid_out", "completed",
 ];
 
 const NON_TERMINAL_EXCEPT_REFUNDING: readonly OrderStatus[] = [
@@ -148,6 +178,16 @@ export const TRANSITIONS: readonly TransitionSpec[] = [
   { id: "22", from: NON_TERMINAL_EXCEPT_REFUNDING, to: "disputed", trigger: "chargeback", actors: ["stripe"], mode: "stripe" },
   // #22r: representment won (§6.5) — restore the recorded pre-dispute state.
   { id: "22r", from: ["disputed"], to: "pre_dispute", trigger: "dispute_won", actors: ["stripe"], mode: "stripe" },
+  // #22l (THI-1611 A2): the verdict went to the buyer (dispute `lost`, or
+  // closed `charge_refunded`) — Stripe returns the money, so the webhook
+  // terminalizes the order itself instead of waiting for a refund transition
+  // that would never fire. `refunded` is terminal: from the moment the
+  // verdict lands, admin_release (#19), the payout sweep, and any further
+  // transfer are impossible on the order, and the item frees for relist
+  // (same rationale as #18). From `payout_pending` the webhook handler
+  // reverses the in-flight transfer right after the transition lands —
+  // never a payout on a charge the buyer won back.
+  { id: "22l", from: ["disputed", "payout_pending"], to: "refunded", trigger: "dispute_lost", actors: ["stripe"], mode: "stripe", itemStatus: "active" },
   // #23 (tracking correction while still pre-transit) is not a state change;
   // PR-5 records it as an order_events row without calling applyTransition.
 ];
@@ -171,6 +211,18 @@ export interface OrderRow {
   /** EasyPost purchase snapshot (#5b) — NULL on record_tracking-originated rows.
    *  {shipment_id, rate_id, carrier, service, cost_cents, currency, bought_at} */
   label_purchase: Record<string, unknown> | null;
+  /** Buyer-paid shipping quote snapshot (spec buyer-paid-shipping §2) — NULL on
+   *  flat-mode and pre-feature orders. PII-bearing (origin/destination): never
+   *  exposed through any public surface; the §9 `shipping` block is its only
+   *  public projection. */
+  label_quote: LabelQuoteSnapshot | null;
+  /** Order-time address verification (docs/specs/order-address-verification.md):
+   *  the advisory delivery-check outcome, stored once at creation and never
+   *  transition-set. NULL = not_checked (no key, pickup, provider error or
+   *  timeout, over cap) — every pre-rollout row and every degraded run. A
+   *  suggested record carries only the F2-validated suggestion, never the
+   *  provider's raw response. */
+  shipping_verification: ShippingVerificationRecord | null;
   shipping_address_shared_at: Date | null;
   checkout_session_id: string | null;
   payment_intent_id: string | null;
@@ -346,11 +398,60 @@ export async function applyTransition(input: ApplyTransitionInput): Promise<Orde
     }
   };
 
-  if (input.client) return run(input.client, false);
-  const db = await pool.connect();
+  let next: OrderRow;
+  if (input.client) {
+    next = await run(input.client, false);
+  } else {
+    const db = await pool.connect();
+    try {
+      next = await run(db, true);
+    } finally {
+      db.release();
+    }
+  }
+
+  // Order-reviews spec (docs/specs/order-reviews.md, farming defense b):
+  // after a successful transition INTO a review-eligible terminal state,
+  // count the buyer→seller pair's terminal orders and emit the one-shot
+  // `review_pair_anomaly` signal when the count crosses N. Best-effort by
+  // contract — a signal must never fail or block an order transition — and
+  // it reads committed data, so for caller-owned transactions (none target
+  // these states today) the count can lag one order; monotonicity still
+  // makes the crossing fire exactly once.
+  if (REVIEW_ELIGIBLE_STATUSES.includes(next.status)) {
+    try {
+      await emitReviewPairAnomalyIfCrossing(next.buyer_id, next.seller_id);
+    } catch (err) {
+      console.warn(
+        `[orders] review pair anomaly check failed for order ${next.id}: ${(err as Error).message}`,
+      );
+    }
+  }
+  return next;
+}
+
+/** B1 (Security review THI-1013): complete a nothing-due refund unwind. A
+ * zero-remainder refund creates no Stripe refund, so no charge.refunded
+ * webhook will ever arrive to confirm it — fire refund_confirmed inline so
+ * the order reaches `refunded` instead of wedging in `refunding` until the
+ * rule-7 stuck-money alert. Returns the confirmed row, or null when not
+ * applicable (something was due, or the primary transition did not land in
+ * refunding). A concurrent webhook confirm losing the race is not an error:
+ * the terminal state (refunded) is identical either way. */
+export async function settleNothingDueRefund(
+  next: OrderRow,
+  refund: { nothingDue?: boolean; id?: string | null } | null | undefined,
+): Promise<OrderRow | null> {
+  if (!refund?.nothingDue || next.status !== "refunding") return null;
   try {
-    return await run(db, true);
-  } finally {
-    db.release();
+    return await applyTransition({
+      orderId: next.id,
+      trigger: "refund_confirmed",
+      actor: { type: "stripe", id: "zero_remainder" },
+      reason: "zero-remainder refund — nothing due, settled without a Stripe refund",
+    });
+  } catch (err) {
+    if (err instanceof IllegalTransitionError) return null;
+    throw err;
   }
 }

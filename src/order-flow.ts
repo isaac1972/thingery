@@ -13,8 +13,13 @@
 
 import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
-import { applyTransition, IllegalTransitionError } from "./orders.js";
-import { orderFlowConfig } from "./config.js";
+import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
+import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
+import { AddressSuggestedError, verifyOrderAddress, type ShippingVerificationRecord } from "./address-verification.js";
+import {
+  getSellerDefaultOrigin,
+  resolveShippingQuote,
+  type ShippingQuoteOutcome, listingParcel } from "./shipping-quotes.js";
 import {
   createCheckoutSession,
   createRefundForOrder,
@@ -40,6 +45,11 @@ export interface ShippingAddress {
   country: string;
 }
 
+export type {
+  ShippingVerificationRecord,
+  OrderVerificationOutcome,
+} from "./address-verification.js";
+
 export type OrderView = OrderRow & {
   item_title: string;
   payment_url: string | null;
@@ -50,6 +60,9 @@ export interface CreateOrderInput {
   itemId: string;
   shippingAddress?: ShippingAddress;
   paymentMode?: "stripe" | "off_platform";
+  /** Buyer's choice after a correction was offered (PR3 wires it into
+   *  create_order's input). Only "keep_original" exists today. */
+  verificationChoice?: "keep_original";
 }
 
 /** payments configured deployment-wide AND seller payout-ready (§11.2). */
@@ -64,13 +77,89 @@ export async function sellerPayoutReady(
   return rows[0]?.ready === true;
 }
 
+/** THI-1625 B-1: payout-gate details for create_order — readiness plus the
+ *  connected account's payout country (D4 allowlist input; NULL for legacy
+ *  accounts until Stripe delivers their next account event). Kept separate
+ *  from sellerPayoutReady (chat/sellers call that one) so its contract is
+ *  untouched. */
+interface SellerPayoutGate {
+  ready: boolean;
+  country: string | null;
+}
+
+export async function sellerPayoutGate(
+  sellerId: string,
+  db: Pick<typeof pool, "query"> = pool,
+): Promise<SellerPayoutGate> {
+  const { rows } = await db.query<{ ready: boolean; country: string | null }>(
+    "SELECT (stripe_account_id IS NOT NULL AND stripe_onboarded_at IS NOT NULL) AS ready, stripe_account_country AS country FROM sellers WHERE id = $1",
+    [sellerId],
+  );
+  return { ready: rows[0]?.ready === true, country: rows[0]?.country ?? null };
+}
+
+/** THI-1625 B-2 (thi1611 spec §B2): why card payment cannot happen for a
+ *  listing under CARD_ONLY_MODE. One source of truth for every surface —
+ *  create_order refusals, get_item flags, publish warnings,
+ *  get_payout_setup, and the chat order preview — so a preview can never
+ *  contradict an execute (THI-1788 advisory). Fixed precedence:
+ *  payments_not_configured → seller_not_payout_ready →
+ *  seller_country_not_allowed (D4) → free_item_not_orderable (D5). */
+export type CardOnlyBlockReason =
+  | "payments_not_configured"
+  | "seller_not_payout_ready"
+  | "seller_country_not_allowed";
+
+/** Every card-only blocker incl. the item-price one (D5). */
+export type CardOnlyOrderabilityReason = CardOnlyBlockReason | "free_item_not_orderable";
+
+/** Payments-side blocker only (price-independent): lets get_payout_setup
+ *  explain the seller's own payout gap without knowing any item price. */
+export function cardOnlyPaymentsBlocker(
+  cfg: Pick<OrderFlowConfig, "stripePaymentsEnabled" | "sellerCountryAllowlist">,
+  input: { payoutReady: boolean; country: string | null },
+): CardOnlyBlockReason | null {
+  if (!cfg.stripePaymentsEnabled) return "payments_not_configured";
+  if (!input.payoutReady) return "seller_not_payout_ready";
+  if (
+    cfg.sellerCountryAllowlist !== null &&
+    (input.country === null || !cfg.sellerCountryAllowlist.has(input.country.trim().toUpperCase()))
+  ) {
+    return "seller_country_not_allowed";
+  }
+  return null;
+}
+
+export interface CardOnlyOrderability {
+  orderable: boolean;
+  /** First blocker in fixed precedence; null iff orderable. */
+  reason: CardOnlyOrderabilityReason | null;
+  /** Card payment possible for this listing at all (false for price-0:
+   *  a card cannot apply — D5). */
+  paymentAvailable: boolean;
+}
+
+export function cardOnlyOrderability(
+  cfg: Pick<OrderFlowConfig, "stripePaymentsEnabled" | "sellerCountryAllowlist">,
+  input: { priceCents: number; payoutReady: boolean; country: string | null },
+): CardOnlyOrderability {
+  const paymentsBlocker = cardOnlyPaymentsBlocker(cfg, input);
+  if (paymentsBlocker) {
+    return { orderable: false, reason: paymentsBlocker, paymentAvailable: false };
+  }
+  if (input.priceCents === 0) {
+    return { orderable: false, reason: "free_item_not_orderable", paymentAvailable: false };
+  }
+  return { orderable: true, reason: null, paymentAvailable: true };
+}
+
 export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderView; paymentUrl: string | null }> {
   const cfg = orderFlowConfig();
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
     const item = await db.query(
-      "SELECT id, seller_id, title, price_cents, shipping_price_cents, currency, shipping_tier FROM items WHERE id = $1",
+      "SELECT id, seller_id, title, price_cents, shipping_price_cents, currency, shipping_tier, weight_grams, dimensions_mm FROM items WHERE id = $1",
       [input.itemId],
     );
     const row = item.rows[0];
@@ -107,9 +196,54 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
 
     // Payment mode resolution (§11.2): default stripe when available, else
     // off_platform; an explicit 'stripe' where unavailable is an error.
-    const paymentsAvailable = cfg.stripePaymentsEnabled && (await sellerPayoutReady(row.seller_id, db));
+    //
+    // THI-1625 B-1 (card-only mode, thi1611 spec §B2): with CARD_ONLY_MODE
+    // on, this deployment never creates a NEW off_platform order — an
+    // explicit request is refused (off_platform_disabled), the fallback is
+    // stripe-only, and every refusal names a machine-readable reason
+    // (payments_not_configured / seller_not_payout_ready /
+    // seller_country_not_allowed / free_item_not_orderable). Price-0 items
+    // are refused outright (D5: a card cannot apply). Existing off_platform
+    // orders are untouched — the gate is at creation only. Flag off ⇒
+    // byte-for-byte today's behavior (self-hosters keep off-platform mode).
+    const payout = await sellerPayoutGate(row.seller_id, db);
+    // B-2: the same predicate that powers every orderability surface drives
+    // the refusals here — preview and execute can never disagree.
+    const cardOnly = cfg.cardOnlyMode
+      ? cardOnlyOrderability(cfg, {
+          priceCents: row.price_cents,
+          payoutReady: payout.ready,
+          country: payout.country,
+        })
+      : null;
+    const paymentsAvailable = cardOnly
+      ? cardOnly.paymentAvailable
+      : cfg.stripePaymentsEnabled && payout.ready;
     const mode = input.paymentMode ?? (paymentsAvailable ? "stripe" : "off_platform");
-    if (mode === "stripe" && !paymentsAvailable) {
+    if (cardOnly) {
+      if (row.price_cents === 0) {
+        throw new OrderFlowError(
+          "free_item_not_orderable",
+          "Free items cannot be ordered with card payment on this deployment.",
+        );
+      }
+      if (input.paymentMode === "off_platform") {
+        throw new OrderFlowError(
+          "off_platform_disabled",
+          "This deployment accepts card payment only for new orders; payment_mode 'off_platform' is disabled.",
+        );
+      }
+      if (!cardOnly.orderable) {
+        throw new OrderFlowError(
+          cardOnly.reason!,
+          cardOnly.reason === "payments_not_configured"
+            ? "Stripe payments are not configured on this deployment; nothing is orderable."
+            : cardOnly.reason === "seller_not_payout_ready"
+              ? "The seller has not completed payout onboarding; this item is not orderable yet."
+              : "The seller's payout country is not enabled for card orders on this deployment.",
+        );
+      }
+    } else if (mode === "stripe" && !paymentsAvailable) {
       throw new OrderFlowError(
         cfg.stripePaymentsEnabled ? "seller_not_payout_ready" : "payments_not_configured",
         cfg.stripePaymentsEnabled
@@ -123,6 +257,32 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     const fulfillment = row.shipping_tier === "local" ? "pickup" : "shipping";
     if (fulfillment === "shipping" && !input.shippingAddress) {
       throw new OrderFlowError("shipping_address_required", "This item ships — provide shipping_address (name, line1, city, postal_code, country).");
+    }
+
+    // Order-time address verification (docs/specs/order-address-verification.md):
+    // one advisory Sendcloud address validation BEFORE the reservation, inside this
+    // transaction. An offered correction throws AddressSuggestedError — the
+    // catch below rolls back having touched NOTHING (no reservation, no order
+    // row, no payment clock), so the item stays buyable. Any provider problem
+    // resolves to not_checked and the order proceeds exactly as before the
+    // rollout. address_id orders (saved addresses, THI-910) never hit this
+    // gate: the input does not exist yet, and that rollout will copy the
+    // saved address's stored verification instead of re-checking.
+    let shippingVerification: ShippingVerificationRecord | null = null;
+    if (fulfillment === "shipping" && input.shippingAddress) {
+      const outcome = await verifyOrderAddress({
+        accountId: input.buyerId,
+        address: input.shippingAddress,
+        ...(input.verificationChoice !== undefined ? { choice: input.verificationChoice } : {}),
+      });
+      if (outcome.kind === "suggested") {
+        throw new AddressSuggestedError({
+          status: "suggested",
+          suggestion: outcome.suggestion,
+          checked_at: outcome.checkedAt,
+        });
+      }
+      shippingVerification = outcome.kind === "record" ? outcome.record : null;
     }
 
     // #1 create_order: conditional reservation — 0 rows = racing buyer won.
@@ -140,12 +300,14 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     try {
       const inserted = await db.query<OrderRow>(
         `INSERT INTO orders (item_id, seller_id, buyer_id, status, payment_mode, price_cents,
-           shipping_price_cents, currency, fulfillment, shipping_address, payment_deadline)
-         VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9::jsonb, $10) RETURNING *`,
+           shipping_price_cents, currency, fulfillment, shipping_address, payment_deadline,
+           shipping_verification)
+         VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb) RETURNING *`,
         [
           input.itemId, row.seller_id, input.buyerId, mode, row.price_cents,
           fulfillment === "pickup" ? 0 : row.shipping_price_cents, row.currency,
           fulfillment, JSON.stringify(input.shippingAddress ?? {}), deadline,
+          shippingVerification === null ? null : JSON.stringify(shippingVerification),
         ],
       );
       order = inserted.rows[0];
@@ -163,6 +325,59 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
       [order.id, input.buyerId],
     );
 
+    // Buyer-paid shipping quote (spec §1–§2): decided once, here, inside the
+    // same transaction that created the order — the same
+    // external-call-in-transaction precedent as the Stripe call below.
+    // Quoting can never fail an order: every unmet condition (and, by the
+    // caller's own catch, even a code bug) lands the order in flat mode with
+    // a named reason. Events carry amounts and reasons only — never address
+    // data (§1, PII minimization).
+    let labelQuoteAmountCents = 0;
+    if (mode === "stripe" && fulfillment === "shipping") {
+      const sellerOrigin = await getSellerDefaultOrigin(row.seller_id);
+      let outcome: ShippingQuoteOutcome;
+      try {
+        outcome = await resolveShippingQuote({
+          paymentMode: mode,
+          fulfillment,
+          orderCurrency: row.currency,
+          ...listingParcel(row),
+          buyerAddress: (input.shippingAddress ?? {}) as Record<string, unknown>,
+          sellerOrigin,
+          easypostEnabled: cfg.shippingEnabled,
+          labelMaxCostCents: cfg.labelMaxCostCents,
+          quoteTimeoutMs: cfg.shippingQuoteTimeoutMs,
+        });
+      } catch (e) {
+        // resolveShippingQuote contains every provider outcome; this catch is
+        // defense in depth — an exceptional bug still cannot fail the order.
+        console.error(`[order ${order.id}] shipping quote threw unexpectedly — flat fallback: ${(e as Error).message}`);
+        outcome = { mode: "flat", reason: "quote_failed" };
+      }
+      if (outcome.mode === "label_quote") {
+        // §3: quote mode supersedes the flat amount — it is not charged, not
+        // in the payout base, and the charge/refund helpers read the split
+        // straight off the row afterwards.
+        await db.query(
+          "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+          [order.id, JSON.stringify(outcome.quote)],
+        );
+        order = { ...order, label_quote: outcome.quote, shipping_price_cents: 0 };
+        labelQuoteAmountCents = outcome.quote.amount_cents;
+        await db.query(
+          `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
+           VALUES ($1, 'label_quote_created', 'system', NULL, 'buyer_paid_quote', $2::jsonb)`,
+          [order.id, JSON.stringify({ carrier: outcome.quote.carrier, amount_cents: outcome.quote.amount_cents })],
+        );
+      } else {
+        await db.query(
+          `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
+           VALUES ($1, 'label_quote_fallback', 'system', NULL, $2, $3::jsonb)`,
+          [order.id, outcome.reason, JSON.stringify({ reason: outcome.reason })],
+        );
+      }
+    }
+
     if (mode === "stripe") {
       const stripe = getStripe();
       if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
@@ -171,6 +386,7 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
           orderId: order.id,
           item: { title: row.title, currency: row.currency, price_cents: row.price_cents },
           shippingPriceCents: order.shipping_price_cents,
+          labelQuoteAmountCents: labelQuoteAmountCents,
           expiresAt: deadline,
           baseUrl: (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, ""),
         },
@@ -212,6 +428,24 @@ export async function getOrderView(orderId: string, viewerId: string): Promise<O
   return { ...order, payment_url: paymentUrl };
 }
 
+/** Checkout-session URL lookup for the order capability page (spec
+ *  docs/specs/order-page-pay-step.md, THI-1605). READ-ONLY reuse of the exact
+ *  retrieval getOrderView performs for get_order's payment_url — no minting,
+ *  no transitions, no rails change: the session pays the order once and
+ *  Stripe itself enforces that. The caller (orderReturnPage) has already
+ *  resolved the order by its UUID capability, the same trust that grants
+ *  status visibility, so no viewer check happens here. Null for anything not
+ *  a retrievable live session: null/empty id, Stripe kill switch, retrieve
+ *  error, or an expired session (url is null past expiry) — the page renders
+ *  today's status-only body in every one of those cases. */
+export async function getPayableCheckoutUrl(sessionId: string | null): Promise<string | null> {
+  if (!sessionId) return null;
+  const stripe = getStripe();
+  if (!stripe) return null;
+  const session = await stripe.checkout.sessions.retrieve(sessionId).catch(() => null);
+  return session?.url ?? null;
+}
+
 export const ORDER_ROLES = ["buyer", "seller", "both"] as const;
 export type OrderRole = (typeof ORDER_ROLES)[number];
 
@@ -225,9 +459,9 @@ const ROLE_PREDICATES: Record<OrderRole, string> = {
 
 export type OrderListEntry = Pick<
   OrderRow,
-  | "id" | "item_id" | "status" | "payment_mode" | "price_cents" | "shipping_price_cents" | "currency"
-  | "fulfillment" | "carrier" | "tracking_code" | "label_url" | "payment_deadline" | "dispute_deadline"
-  | "status_changed_at" | "created_at" | "updated_at"
+  | "id" | "item_id" | "buyer_id" | "status" | "payment_mode" | "price_cents" | "shipping_price_cents" | "currency"
+  | "fulfillment" | "carrier" | "tracking_code" | "label_url" | "label_quote" | "payment_deadline" | "dispute_deadline"
+  | "status_changed_at" | "created_at" | "updated_at" | "shipping_verification"
 > & { item_title: string };
 
 /**
@@ -236,7 +470,9 @@ export type OrderListEntry = Pick<
  * on a bulk read. The cursor is the last order id of the previous page: its
  * (created_at, id) is immutable, so a page boundary survives new orders and
  * status changes, and looking it up party-scoped means another account's order
- * id cannot be used to probe that order's position.
+ * id cannot be used to probe that order's position. buyer_id rides for the
+ * shipping_verification visibility rule (buyer-owned list entries may carry
+ * the kept suggestion; seller-owned ones never do).
  */
 export async function listOrdersForAccount(params: {
   accountId: string;
@@ -248,9 +484,9 @@ export async function listOrdersForAccount(params: {
   const { accountId, role, status = null, cursor = null } = params;
   const limit = Math.min(Math.max(params.limit, 1), MAX_ORDER_LIST_LIMIT);
   const { rows } = await pool.query<OrderListEntry>(
-    `SELECT o.id, o.item_id, o.status, o.payment_mode, o.price_cents, o.shipping_price_cents, o.currency,
-            o.fulfillment, o.carrier, o.tracking_code, o.label_url, o.payment_deadline, o.dispute_deadline,
-            o.status_changed_at, o.created_at, o.updated_at, i.title AS item_title
+    `SELECT o.id, o.item_id, o.buyer_id, o.status, o.payment_mode, o.price_cents, o.shipping_price_cents, o.currency,
+            o.fulfillment, o.carrier, o.tracking_code, o.label_url, o.label_quote, o.payment_deadline, o.dispute_deadline,
+            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, i.title AS item_title
      FROM orders o JOIN items i ON i.id = o.item_id
      WHERE ${ROLE_PREDICATES[role]}
        AND ($2::text IS NULL OR o.status = $2)
@@ -307,6 +543,58 @@ export function shippingAddressForSeller(
 // records the seller's own claim (#24), so it cannot be what releases the address.
 function needsBuyerAddressConsent(order: Pick<OrderRow, "payment_mode">): boolean {
   return order.payment_mode !== "stripe";
+}
+
+/** shipping_verification serialized for one viewer (spec §5a property-level
+ *  authorization). status + checked_at are verification metadata — both
+ *  parties, every result. The kept suggestion is the buyer's own data:
+ *  buyer-side always; seller-side only under the exact address-release rule
+ *  (shippingAddressForSeller), and never on list surfaces (my_orders carries
+ *  metadata only — no order state, no consent state, no new disclosure
+ *  channel). null = not_checked, omit the field. */
+type VerificationMeta = {
+  status: ShippingVerificationRecord["status"];
+  checked_at: string;
+  /** Provider-prefixed reason code (unverified only) — additive, value-free;
+   *  the tools.ts description stays true: status and checked_at, plus the
+   *  reason code when there is one. */
+  reason?: string;
+};
+export function shippingVerificationFor(
+  order: Pick<OrderRow, "buyer_id" | "shipping_verification">,
+  viewerId: string,
+  surface: "list",
+): ShippingVerificationRecord | VerificationMeta | null;
+export function shippingVerificationFor(
+  order: Pick<
+    OrderRow,
+    | "buyer_id" | "shipping_verification" | "seller_id" | "status" | "fulfillment"
+    | "shipping_address" | "payment_mode" | "shipping_address_shared_at"
+  >,
+  viewerId: string,
+  surface: "order",
+): ShippingVerificationRecord | VerificationMeta | null;
+export function shippingVerificationFor(
+  order:
+    | Pick<OrderRow, "buyer_id" | "shipping_verification">
+    | Pick<
+        OrderRow,
+        | "buyer_id" | "shipping_verification" | "seller_id" | "status" | "fulfillment"
+        | "shipping_address" | "payment_mode" | "shipping_address_shared_at"
+      >,
+  viewerId: string,
+  surface: "list" | "order",
+): ShippingVerificationRecord | VerificationMeta | null {
+  const record = order.shipping_verification;
+  if (!record) return null;
+  const meta: VerificationMeta = {
+    status: record.status,
+    checked_at: record.checked_at,
+    ...(record.status === "unverified" && record.reason !== undefined ? { reason: record.reason } : {}),
+  };
+  if (order.buyer_id === viewerId) return record;
+  if (surface === "list") return meta;
+  return shippingAddressForSeller(order as Parameters<typeof shippingAddressForSeller>[0], viewerId) ? record : meta;
 }
 
 export type ShippingAddressConsent =
@@ -424,11 +712,19 @@ export async function cancelOrder(orderId: string, actorId: string, reason?: str
     }
     const stripe = getStripe();
     if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
-    const refund = await createRefundForOrder(order, order.payment_intent_id, stripe);
-    return applyTransition({
+    // §6 cancel policy: a platform label bought for this order is the
+    // buyer's (procured with their money) — the line stays out of the
+    // refund; with no label bought the full charge goes back.
+    const refund = await createRefundForOrder(order, order.payment_intent_id, stripe, "exclude_label");
+    // B1 (THI-1013): a zero remainder (free item + bought label, the C1
+    // clamp) settles with no refund_id — the cancel transition still fires,
+    // and the unwind completes inline (no charge.refunded webhook can come
+    // for a refund that was never created).
+    const next = await applyTransition({
       orderId, trigger: "cancel_order", actor: { type: actorType, id: actorId }, reason,
-      sets: { refund_id: refund.id },
+      ...(refund.id ? { sets: { refund_id: refund.id } } : {}),
     });
+    return (await settleNothingDueRefund(next, refund)) ?? next;
   }
 
   // #3 / #8b / #11b — off_platform twins and stripe pre-payment cancel.

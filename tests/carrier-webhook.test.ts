@@ -15,7 +15,7 @@ import StripeCtor from "stripe";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pool } from "../src/db.js";
 import { setStripeForTests } from "../src/stripe.js";
-import { carrierWebhookRouter } from "../src/webhooks-carrier.js";
+import { carrierWebhookRouter, verifyEasyPostSignature } from "../src/webhooks-carrier.js";
 import { createOrder } from "../src/order-flow.js";
 import { applyTransition, type OrderRow } from "../src/orders.js";
 import type { OrderFlowConfig } from "../src/config.js";
@@ -69,9 +69,10 @@ function buildApp(cfg?: Partial<OrderFlowConfig>): express.Express {
   const app = express();
   app.use(
     carrierWebhookRouter({
+      shippingProvider: "easypost",
       carrierWebhookReady: true,
-      easypostWebhookSecret: SECRET,
-      easypostWebhookSecretPrevious: PREVIOUS,
+      carrierWebhookSecret: SECRET,
+      carrierWebhookSecretPrevious: PREVIOUS,
       disputeWindowHours: 48,
       ...cfg,
     } as unknown as OrderFlowConfig),
@@ -95,6 +96,32 @@ async function post(
   });
   return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, unknown> };
 }
+
+describe("verifyEasyPostSignature", () => {
+  const raw = Buffer.from('{"description":"tracker.updated"}', "utf8");
+  const digest = createHmac("sha256", SECRET).update(raw).digest("hex");
+
+  it("accepts EasyPost's hmac-sha256-hex= prefixed header (case-insensitive) and bare hex", () => {
+    expect(verifyEasyPostSignature(raw, `hmac-sha256-hex=${digest}`, SECRET)).toBe(true);
+    expect(verifyEasyPostSignature(raw, `  HMAC-SHA256-HEX=${digest.toUpperCase()}  `, SECRET)).toBe(true);
+    expect(verifyEasyPostSignature(raw, digest, SECRET)).toBe(true);
+  });
+
+  it("normalizes the webhook secret with Unicode NFKD like EasyPost's SDK", () => {
+    const nfcSecret = "caf\u00e9-secret";
+    const nfdSecret = "cafe\u0301-secret";
+    const sig = `hmac-sha256-hex=${createHmac("sha256", nfdSecret).update(raw).digest("hex")}`;
+    expect(verifyEasyPostSignature(raw, sig, nfcSecret)).toBe(true);
+  });
+
+  it("rejects wrong digests, empty/unknown/doubled prefixes, and tampered bodies", () => {
+    expect(verifyEasyPostSignature(raw, `hmac-sha256-hex=${"0".repeat(64)}`, SECRET)).toBe(false);
+    expect(verifyEasyPostSignature(raw, "hmac-sha256-hex=", SECRET)).toBe(false);
+    expect(verifyEasyPostSignature(raw, `hmac-sha256-hex=hmac-sha256-hex=${digest}`, SECRET)).toBe(false);
+    expect(verifyEasyPostSignature(raw, `sha256=${digest}`, SECRET)).toBe(false);
+    expect(verifyEasyPostSignature(Buffer.from('{"tampered":true}', "utf8"), `hmac-sha256-hex=${digest}`, SECRET)).toBe(false);
+  });
+});
 
 describe.skipIf(!available)("Carrier webhook endpoint (HTTP)", () => {
   let db: pg.Client;
@@ -158,6 +185,9 @@ describe.skipIf(!available)("Carrier webhook endpoint (HTTP)", () => {
     return rows[0];
   }
 
+  /** Refund amounts captured across the fake Stripe client (§6 split tests). */
+  let lastRefundAmount: number | undefined;
+
   beforeAll(async () => {
     db = new pg.Client({ connectionString });
     await db.connect();
@@ -188,8 +218,9 @@ describe.skipIf(!available)("Carrier webhook endpoint (HTTP)", () => {
           retrieve: async () => ({ payment_status: "unpaid" }),
         },
       },
-      refunds: { create: async () => ({ id: `re_${n0}_${Math.random().toString(36).slice(2, 6)}` }) },
+      refunds: { create: async (p?: { amount?: number }) => { lastRefundAmount = p?.amount; return { id: `re_${n0}_${Math.random().toString(36).slice(2, 6)}` }; } },
     } as unknown as Stripe);
+    lastRefundAmount = undefined;
   });
 
   it("returns 500 with no unhandled rejection when the DB fails at ingest — dedupe store (THI-66 V1 regression)", async () => {
@@ -265,13 +296,19 @@ describe.skipIf(!available)("Carrier webhook endpoint (HTTP)", () => {
     expect(count.rows[0].c).toBe(0);
   });
 
+  it("accepts EasyPost's real hmac-sha256-hex= signature prefix over HTTP", async () => {
+    const body = trackerEvent("pre_transit", "trk_prefixed");
+    const r = await post(app, body, { sig: `hmac-sha256-hex=${sign(body)}` });
+    expect(r.status).toBe(200);
+  });
+
   it("accepts the previous secret during rotation (F13)", async () => {
     const r = await post(app, trackerEvent("pre_transit", "trk_none"), { secret: PREVIOUS });
     expect(r.status).toBe(200);
   });
 
   it("returns 503 with no write when the webhook is not configured (F1)", async () => {
-    const uncfg = buildApp({ carrierWebhookReady: false, easypostWebhookSecret: undefined });
+    const uncfg = buildApp({ carrierWebhookReady: false, carrierWebhookSecret: undefined });
     await new Promise<void>((resolve) => {
       const srv = uncfg.listen(0, "127.0.0.1", () => {
         (uncfg as unknown as { _port: number })._port = (srv.address() as net.AddressInfo).port;
@@ -347,6 +384,34 @@ describe.skipIf(!available)("Carrier webhook endpoint (HTTP)", () => {
     expect(after.refund_id).toMatch(/^re_/); // refund:{order_id} idempotent create
     const item = await db.query<{ status: string }>("SELECT status FROM items WHERE id=$1", [itemId]);
     expect(item.rows[0].status).toBe("deleted"); // lost — goods presumed gone
+  });
+
+  it("buyer-paid shipping §6: carrier failure with a platform label refunds the buyer's full charge including the label line", async () => {
+    // The deployment procured the label that failed — its carrier claim is
+    // the remedy; the buyer's line goes back with everything else.
+    const { order } = await seedOrder("in_transit", { trackerId: "trk_q1" });
+    await db.query(
+      "UPDATE orders SET label_quote = $2::jsonb, label_purchase = $3::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      [order.id, JSON.stringify({ amount_cents: 733, currency: "EUR" }), JSON.stringify({ shipment_id: "shp_q1", funded_by: "buyer_quote" })],
+    );
+    const r = await post(app, trackerEvent("failure", "trk_q1"));
+    expect(r.status).toBe(200);
+    expect((await orderRow(order.id)).status).toBe("refunding");
+    expect(lastRefundAmount).toBe(10733); // 10000 + 733
+  });
+
+  it("buyer-paid shipping §6: carrier failure after own-label record_tracking refunds the remainder only", async () => {
+    // The own-label path already returned the line via labelrefund — the
+    // full refund pairs with it to exactly the charge, never repeats it.
+    const { order } = await seedOrder("in_transit", { trackerId: "trk_q2" });
+    await db.query(
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      [order.id, JSON.stringify({ amount_cents: 733, currency: "EUR", line_refund_id: "re_line", line_refunded_at: "2026-11-18T00:00:00Z" })],
+    );
+    const r = await post(app, trackerEvent("failure", "trk_q2"));
+    expect(r.status).toBe(200);
+    expect((await orderRow(order.id)).status).toBe("refunding");
+    expect(lastRefundAmount).toBe(10000); // 10733 − the already-refunded 733
   });
 
   it("return_to_sender returns the item to active (#14 RTS override)", async () => {

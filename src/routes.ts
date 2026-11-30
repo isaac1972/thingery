@@ -6,17 +6,35 @@ import { z } from "zod";
 import {
   accountByEmail,
   createAccount,
+  EMAIL_VERIFICATION_TOKEN_RE,
+  EMAIL_VERIFICATION_TTL_S,
+  emailVerificationTokenHash,
+  issueEmailVerification,
   regenerateApiKey,
   sellerFromSession,
   sessionCookieOptions,
   signSession,
   SESSION_SECRET,
+  verifyEmailToken,
   verifyPassword,
   SESSION_COOKIE,
   type SignupRow,
 } from "./auth.js";
-import { chatTurn, chatConfigured, type ChatMessage } from "./chat.js";
+import { sendMail, type MailMessage } from "./mailer.js";
+import { renderEmailVerification } from "./notify/templates.js";
+import { parseNotificationPrefs, sanitizePrefsUpdate } from "./notify/prefs.js";
+import { verifyDigestUnsubscribeToken } from "./notify/digest.js";
+import { planAccountNotification } from "./notify/items.js";
+import { subjectSafe } from "./notify/templates.js";
+import { chatTurn, chatConfigured, resolveReplyLocale, LOCALE_TAG_RE, type ChatMessage } from "./chat.js";
+import { appendChatTurn, clearChatHistory, loadChatHistory } from "./chat-history.js";
 import { chatLimits, dailyTokenBudget } from "./chat-limits.js";
+import {
+  draftListing,
+  draftListingRequestSchema,
+  ExtractionError,
+  extractionSellerLimiter,
+} from "./extraction.js";
 import {
   CHATGPT_PLAN_USAGE_SCOPE,
   chatgptOauthEnabled,
@@ -65,24 +83,109 @@ import {
   WantedNotFoundError,
 } from "./wanted.js";
 import { createWantedWithAlert, wantedCreateSchema, wantedEditShape, wantedWriteLimiter } from "./wanted-writes.js";
+import {
+  addressWriteLimiter,
+  deleteAddress,
+  listAddresses,
+  saveAddress,
+  updateAddress,
+  AddressLimitError,
+  AddressNotFoundError,
+  AddressValidationError,
+  type AccountAddressRow,
+} from "./addresses.js";
+import { CountryCodeError, isIsoCountryCode } from "./countries.js";
+import {
+  createItemReport,
+  createReviewReport,
+  ItemReportError,
+  MAX_MOTIVATION_CHARS,
+  MIN_MOTIVATION_CHARS,
+  REPORT_REASONS,
+  ReviewReportError,
+} from "./reports.js";
+import {
+  editReview,
+  getOrderReview,
+  listSellerReviews,
+  MAX_REVIEW_TEXT_CHARS,
+  postReview,
+  ReviewError,
+} from "./reviews.js";
 import crypto from "node:crypto";
 import { pool } from "./db.js";
 import { orderFlowConfig, envValue } from "./config.js";
-import { applyTransition, IllegalTransitionError, type OrderRow } from "./orders.js";
+import { applyTransition, IllegalTransitionError, settleNothingDueRefund, type OrderRow } from "./orders.js";
 import { logSecurityEvent } from "./security-events.js";
-import { page, escapeHtml } from "./web-pages.js";
-import { getStripe, createRefundForOrder, createTransferForOrder, retrieveTransfer } from "./stripe.js";
+import {
+  emailVerifiedPage,
+  emailVerificationFailedPage,
+  emailVerificationRateLimitedPage,
+  page,
+  escapeHtml,
+} from "./web-pages.js";
+import { getStripe, createRefundForOrder, createTransferForOrder, isNothingDueRefund, retrieveTransfer, getPayoutSetup } from "./stripe.js";
 
 const authAttemptLimiter = new RateLimiter(10, 60 * 60_000); // 10 signups/logins per IP per hour
 const apiKeyRotateLimiter = new RateLimiter(10, 60 * 60_000); // 10 key rotations per seller per hour (THI-114)
 export const chatAnonLimiter = new RateLimiter(chatLimits.turnsHourlyAnon, 60 * 60_000); // anonymous chats per IP per hour (THI-180: env-configurable)
 export const chatAuthedLimiter = new RateLimiter(chatLimits.turnsHourlyAuthed, 60 * 60_000); // logged-in chats per hour (THI-180: env-configurable)
+export const chatHistoryLimiter = new RateLimiter(240, 60 * 60_000); // chat history reads/clears per account per hour
 export const adminAttemptLimiter = new RateLimiter(10, 60 * 60_000); // 10 admin calls per IP per hour (F7)
+// THI-760 Phase 1 / THI-763: notification reads/marks are cheap, but every
+// route on the session API gets a cap — 240/h per account is far above any
+// human poller while keeping scripted abuse bounded.
+const notificationsLimiter = new RateLimiter(240, 60 * 60_000);
+// THI-760 Phase 2 / THI-780: preference reads/writes — 60/h per account is
+// far above any human settings page while bounding scripted churn (the
+// PATCH is a profile write, so it gets its own bucket, not the read bucket).
+const preferencesLimiter = new RateLimiter(60, 60 * 60_000);
+// THI-780 PR 2: digest one-click unsubscribe link consumption — generous
+// per-IP bucket (mail clients prefetch GETs, humans click twice).
+const digestUnsubLimiter = new RateLimiter(60, 60 * 60_000);
 export const imageUploadLimiter = new RateLimiter(30, 60 * 60_000); // 30 image uploads per seller per hour (THI-110 / H3)
 export const imageUploadIpLimiter = new RateLimiter(120, 60 * 60_000); // 120 image upload attempts per IP per hour (THI-140 / THI-123 obs 2)
 export const imageMutationLimiter = new RateLimiter(60, 60 * 60_000); // 60 image delete/reorder mutations per seller per hour (THI-308 F6: churn here must never consume upload quota)
 export const llmCredentialLimiter = new RateLimiter(10, 60 * 60_000); // 10 BYO credential writes per seller per hour (THI-189)
 export const chatgptConnectLimiter = new RateLimiter(10, 60 * 60_000); // 10 ChatGPT connect starts per seller per hour (THI-193 §3.2)
+const emailVerifyLimiter = new RateLimiter(60, 60 * 60_000); // 60 verify-link attempts per IP per hour (THI-762 — link-consumption surface; tokens are unguessable, the cap protects the DB)
+const emailResendLimiter = new RateLimiter(3, 60 * 60_000); // 3 verification resends per seller per hour (THI-762)
+// Saved-address reads for the settings screen (spec docs/specs/saved-addresses.md,
+// rollout step 3): reads share the existing authenticated-limits posture
+// (240/h per seller, same class as notifications). Writes do NOT use this —
+// they draw from the shared 30/h addressWriteLimiter in src/addresses.ts so
+// MCP-tool writes and web writes cannot double the allowance.
+const addressesReadLimiter = new RateLimiter(240, 60 * 60_000);
+
+/** Public base for email links (THI-760 plan §3): NOTIFY_PUBLIC_BASE_URL
+ * overrides, PUBLIC_BASE_URL next, then the dev default — dry-run bodies need
+ * a well-formed absolute link even when nothing is configured. Empty strings
+ * count as unset (config.ts F1 rule). */
+function emailLinkBase(): string {
+  return (
+    process.env.NOTIFY_PUBLIC_BASE_URL?.trim() ||
+    process.env.PUBLIC_BASE_URL?.trim() ||
+    "http://localhost:3000"
+  ).replace(/\/+$/, "");
+}
+
+/** Builds the verification email exactly once per issuance site (signup,
+ * resend) so both paths cannot drift. The idempotency key pins the send to
+ * this specific token (its hash) — a replayed key can never double-send. */
+function verificationEmailMessage(to: string, token: string): MailMessage {
+  const verifyUrl = `${emailLinkBase()}/api/verify-email?token=${encodeURIComponent(token)}`;
+  const rendered = renderEmailVerification({
+    verifyUrl,
+    ttlHours: EMAIL_VERIFICATION_TTL_S / 3600,
+  });
+  return {
+    to,
+    subject: rendered.subject,
+    text: rendered.text,
+    html: rendered.html,
+    idempotencyKey: `email-verification:${emailVerificationTokenHash(token)}`,
+  };
+}
 
 function clientIp(req: Request): string {
   return req.ip ?? "unknown";
@@ -139,10 +242,32 @@ api.post("/signup", asyncHandler(async (req: Request, res: Response) => {
   }
   // THI-112: signup success — correlated by seller id + IP (H4.2).
   logSecurityEvent({ type: "signup", outcome: "success" }, { sellerId: account.id, ip: clientIp(req) });
+  // THI-760 Phase 0 / THI-762: fire the verification email through the mailer
+  // seam. buildMailer resolves to DryRunMailer in EVERY Phase 0 configuration
+  // (flag off by default; no provider adapter exists yet), so this records/
+  // logs and nothing leaves the process — and a mailer fault must never fail
+  // signup.
+  try {
+    await sendMail(verificationEmailMessage(account.email, account.email_verification_token));
+  } catch (err) {
+    console.error("email verification send failed (ignored):", err);
+  }
   // Sign at the live epoch (spec THI-115 §3): a fresh account is epoch 0, but
   // passing the row's value keeps the cookie correct-by-construction.
   res.cookie(SESSION_COOKIE, signSession(account.id, account.session_epoch), sessionCookieOptions());
-  res.json({ seller: { name: account.display_name, email: account.email, api_key: account.api_key } });
+  // THI-762 (THI-760 Phase 0 PR 1): surface the verification token ONLY outside
+  // production — the show-once plaintext for dev/testing until PR 2's mailer
+  // logs it via DryRunMailer. Production never returns it; the signup flow and
+  // every existing response field are otherwise unchanged (deployable dark).
+  const sellerBody = { name: account.display_name, email: account.email, api_key: account.api_key };
+  if (process.env.NODE_ENV === "production") {
+    res.json({ seller: sellerBody });
+  } else {
+    res.json({
+      seller: sellerBody,
+      email_verification: { token: account.email_verification_token, expires_in_s: EMAIL_VERIFICATION_TTL_S },
+    });
+  }
 }));
 
 api.post("/login", asyncHandler(async (req: Request, res: Response) => {
@@ -193,7 +318,466 @@ api.get("/me", asyncHandler(async (req: Request, res: Response) => {
     return;
   }
   // THI-114: no api_key here — the key is show-once (signup/regenerate).
-  res.json({ seller: { name: seller.display_name } });
+  // THI-762: email + verification state — the session owner's own account
+  // facts (additive fields; anonymous shape unchanged).
+  // THI-760 Phase 1 / THI-763: unread badge count (additive field).
+  const unread = await pool
+    .query<{ c: string }>(
+      "SELECT count(*)::text AS c FROM notifications WHERE recipient_id = $1 AND read_at IS NULL",
+      [seller.id],
+    )
+    .catch(() => ({ rows: [{ c: "0" }] }));
+  // Read-only payout state so a client can render Payout setup on load without
+  // calling get_payout_setup, which creates the Stripe account and mints a
+  // single-use onboarding link. Booleans only — never the Stripe account id.
+  // `started` (a connected account exists) lets the client show setup as in
+  // progress before the account.updated webhook sets onboarded. A lookup fault
+  // reads as "not started": the setup action stays available.
+  const payoutsConfigured = orderFlowConfig().stripePaymentsEnabled;
+  const payoutSetup = await getPayoutSetup(seller.id).catch(() => null);
+  res.json({
+    seller: {
+      name: seller.display_name,
+      email: seller.email,
+      email_verified: seller.email_verified_at !== null,
+      unread_notifications: Number(unread.rows[0]?.c ?? 0),
+      payouts: {
+        configured: payoutsConfigured,
+        started: payoutSetup !== null,
+        onboarded: payoutSetup?.onboardedAt != null,
+      },
+    },
+  });
+}));
+
+// THI-760 Phase 1 / THI-763 (plan §5): notification read surface for the
+// session owner. All three routes are recipient-scoped by construction —
+// every query filters on the session seller id, ids from other accounts are
+// indistinguishable from nonexistent ones (404), and the payload is the
+// PII-free JSONB the fan-out wrote (F6). ?unread=1 rides the partial index.
+api.get("/notifications", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to see notifications." });
+    return;
+  }
+  if (!notificationsLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/notifications" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const unreadOnly = req.query.unread === "1";
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isInteger(limitRaw) && limitRaw > 0 && limitRaw <= 100 ? limitRaw : 50;
+  const rows = await pool.query(
+    `SELECT id, order_id, event_type, role, payload, read_at, created_at
+       FROM notifications
+      WHERE recipient_id = $1 ${unreadOnly ? "AND read_at IS NULL" : ""}
+      ORDER BY created_at DESC
+      LIMIT $2`,
+    [seller.id, limit],
+  );
+  const unread = await pool.query<{ c: string }>(
+    "SELECT count(*)::text AS c FROM notifications WHERE recipient_id = $1 AND read_at IS NULL",
+    [seller.id],
+  );
+  res.json({ notifications: rows.rows, unread_count: Number(unread.rows[0]?.c ?? 0) });
+}));
+
+// Mark one read. Idempotent: re-marking a read row is ok:true; an id that is
+// not the caller's own is the same 404 as an unknown id — no cross-account
+// oracle (there is nothing to learn: the row set is recipient-scoped).
+api.post("/notifications/:id/read", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to manage notifications." });
+    return;
+  }
+  if (!notificationsLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/notifications/:id/read" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  const updated = await pool.query(
+    "UPDATE notifications SET read_at = now() WHERE id = $1 AND recipient_id = $2 AND read_at IS NULL RETURNING id",
+    [id, seller.id],
+  );
+  if (updated.rows.length === 0) {
+    // Already read, someone else's, or nonexistent — uniform 404.
+    res.status(404).json({ error: "Notification not found." });
+    return;
+  }
+  res.json({ ok: true });
+}));
+
+// Mark everything read (badge clear). Returns how many flipped.
+api.post("/notifications/read-all", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to manage notifications." });
+    return;
+  }
+  if (!notificationsLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/notifications/read-all" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const updated = await pool.query(
+    "UPDATE notifications SET read_at = now() WHERE recipient_id = $1 AND read_at IS NULL RETURNING id",
+    [seller.id],
+  );
+  res.json({ ok: true, updated: updated.rows.length });
+}));
+
+// THI-760 Phase 2 / THI-780 (plan §5): notification preferences, stored in
+// `sellers.profile.notification_prefs` (the column's reserved key). GET
+// returns the effective preferences — per-key defaults for anything not yet
+// stored, so the shape is stable from day one. PATCH validates strictly
+// (sanitizePrefsUpdate): the money class is LOCKED ('email+in_app') — every
+// attempt to change it is a 400, never a silent drop; policy enforcement
+// itself lives in the delivery sweep (src/notify/delivery.ts accountGate),
+// the single choke point every outbound email passes.
+api.get("/me/preferences", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to see notification preferences." });
+    return;
+  }
+  if (!preferencesLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/preferences" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const rows = await pool.query<{ prefs: unknown }>(
+    "SELECT profile->'notification_prefs' AS prefs FROM sellers WHERE id = $1",
+    [seller.id],
+  );
+  res.json({ preferences: parseNotificationPrefs(rows.rows[0]?.prefs) });
+}));
+
+api.patch("/me/preferences", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to change notification preferences." });
+    return;
+  }
+  if (!preferencesLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/preferences" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const { prefs, errors } = sanitizePrefsUpdate(req.body);
+  if (errors.length > 0) {
+    res.status(400).json({ error: errors[0].reason, errors });
+    return;
+  }
+  // Atomic JSONB merge (no read-modify-write race on the rest of profile):
+  // stored notification_prefs || validated patch, written back under the
+  // reserved key. An empty patch is a no-op returning current state.
+  const updated = await pool.query<{ prefs: unknown }>(
+    `UPDATE sellers
+        SET profile = jsonb_set(
+              COALESCE(profile, '{}'::jsonb),
+              '{notification_prefs}',
+              COALESCE(profile->'notification_prefs', '{}'::jsonb) || $2::jsonb
+            )
+      WHERE id = $1
+      RETURNING profile->'notification_prefs' AS prefs`,
+    [seller.id, JSON.stringify(prefs)],
+  );
+  res.json({ preferences: parseNotificationPrefs(updated.rows[0]?.prefs) });
+}));
+
+// Saved shipping addresses — web settings routes (spec docs/specs/
+// saved-addresses.md, rollout step 3; protected path). Session-authenticated,
+// owner-scoped. Unlike the MCP tools (C2: summaries only), these return the
+// FULL address: this is the owner's own settings screen, the one surface the
+// spec allows to see name, street and postal code. Everything else mirrors
+// the tool surface: validation + the 10-row cap + the one-default invariant
+// live in src/addresses.ts (never duplicated here), writes draw from the
+// shared 30/h bucket, foreign or malformed ids answer a uniform 404, and
+// responses are no-store (PII must never sit in a shared cache).
+const addressIdRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const addressInputShape = {
+  label: z.string().min(1).max(40),
+  name: z.string().min(1).max(120),
+  line1: z.string().min(1).max(200),
+  // Optional: an empty string is accepted here and normalized to NULL by the
+  // module — same as the MCP tool's `line2` handling.
+  line2: z.string().max(200).optional(),
+  city: z.string().min(1).max(80),
+  postal_code: z.string().min(1).max(20),
+  // Same schema-level normalization the create_order tool uses: trim +
+  // uppercase, then a real ISO 3166-1 alpha-2 check (src/countries.ts).
+  country: z.string().trim().toUpperCase().length(2).refine(
+    isIsoCountryCode,
+    "country must be an ISO 3166-1 alpha-2 code",
+  ),
+};
+const addressCreateSchema = z.object({
+  ...addressInputShape,
+  // Setting the default is web-only in v1 (spec "New MCP tools"); the
+  // MCP save tool never sends this.
+  is_default: z.boolean().optional(),
+});
+// Wholesale replacement semantics (updateAddress contract): the form sends
+// the merged target state, so is_default is required — an edit can never
+// silently unset an existing default.
+const addressUpdateSchema = z.object({ ...addressInputShape, is_default: z.boolean() });
+
+/** The owner-facing full shape (dates as ISO strings). This serializer is
+ *  the web counterpart of addressToSummary — deliberately NOT shared with
+ *  the MCP surface; C2's allowlist keeps its own single pinned serializer. */
+function addressWebJson(row: AccountAddressRow) {
+  return {
+    id: row.id,
+    label: row.label,
+    name: row.name,
+    line1: row.line1,
+    line2: row.line2,
+    city: row.city,
+    postal_code: row.postal_code,
+    country: row.country,
+    is_default: row.is_default,
+    verification: row.verification ?? { status: "not_checked" as const },
+    created_at: row.created_at.toISOString(),
+    updated_at: row.updated_at.toISOString(),
+    last_used_at: row.last_used_at?.toISOString() ?? null,
+  };
+}
+
+function addressErrorResponse(e: unknown, res: Response): boolean {
+  if (e instanceof AddressLimitError) {
+    res.status(429).json({ error: e.message });
+    return true;
+  }
+  if (e instanceof AddressValidationError || e instanceof CountryCodeError) {
+    res.status(400).json({ error: e.message });
+    return true;
+  }
+  if (e instanceof AddressNotFoundError) {
+    res.status(404).json({ error: "Address not found." });
+    return true;
+  }
+  return false;
+}
+
+async function addressSeller(req: Request, res: Response) {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to manage saved addresses." });
+    return null;
+  }
+  return seller;
+}
+
+api.get("/me/addresses", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await addressSeller(req, res);
+  if (!seller) return;
+  if (!addressesReadLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/addresses" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const rows = await listAddresses(seller.id);
+  res.set("Cache-Control", "no-store");
+  res.json({ addresses: rows.map(addressWebJson) });
+}));
+
+api.post("/me/addresses", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await addressSeller(req, res);
+  if (!seller) return;
+  if (!addressWriteLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/addresses" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many address changes. Try again later." });
+    return;
+  }
+  const parsed = addressCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid address." });
+    return;
+  }
+  const { is_default, ...input } = parsed.data;
+  try {
+    const row = await saveAddress(seller.id, input, { isDefault: is_default ?? false });
+    res.set("Cache-Control", "no-store");
+    res.status(201).json({ address: addressWebJson(row) });
+  } catch (e) {
+    if (!addressErrorResponse(e, res)) throw e;
+  }
+}));
+
+api.patch("/me/addresses/:id", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await addressSeller(req, res);
+  if (!seller) return;
+  if (!addressWriteLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/addresses/:id" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many address changes. Try again later." });
+    return;
+  }
+  // Malformed ids 404 like unknown ones — no uuid parse error, no oracle.
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  if (!addressIdRe.test(id)) {
+    res.status(404).json({ error: "Address not found." });
+    return;
+  }
+  const parsed = addressUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid address." });
+    return;
+  }
+  const { is_default, ...input } = parsed.data;
+  try {
+    const row = await updateAddress(seller.id, id, { address: input, is_default });
+    res.set("Cache-Control", "no-store");
+    res.json({ address: addressWebJson(row) });
+  } catch (e) {
+    if (!addressErrorResponse(e, res)) throw e;
+  }
+}));
+
+api.delete("/me/addresses/:id", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await addressSeller(req, res);
+  if (!seller) return;
+  if (!addressWriteLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/me/addresses/:id" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many address changes. Try again later." });
+    return;
+  }
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  if (!addressIdRe.test(id)) {
+    res.status(404).json({ error: "Address not found." });
+    return;
+  }
+  try {
+    await deleteAddress(seller.id, id);
+    res.json({ ok: true });
+  } catch (e) {
+    if (!addressErrorResponse(e, res)) throw e;
+  }
+}));
+
+// THI-780 PR 2 (plan §5): one-click digest unsubscribe — GET (mail-client
+// prefetchable, List-Unsubscribe-Post=One-Click compatible) with an HMAC
+// token minted by the digest sweep. The token authorizes exactly one
+// action: digest pref → 'none'. Idempotent (already-off is still ok), and
+// unsubscribing also stops any not-yet-sent digest at the delivery gate.
+// Unlike order email, this MUST work without a session — the reader of the
+// email is clicking a link, not calling the API.
+api.get("/notifications/unsubscribe", asyncHandler(async (req: Request, res: Response) => {
+  if (!digestUnsubLimiter.allow(`ip:${clientIp(req)}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/notifications/unsubscribe" }, { ip: clientIp(req) });
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const sellerId = verifyDigestUnsubscribeToken(token);
+  if (!sellerId) {
+    res.status(400).json({ error: "Invalid unsubscribe link." });
+    return;
+  }
+  // Uniform ok for valid tokens — whether or not digests were on. Only the
+  // digest key is touched; other preferences (and the locked money class)
+  // are never modified by this route.
+  await pool.query(
+    `UPDATE sellers
+        SET profile = jsonb_set(
+              COALESCE(profile, '{}'::jsonb),
+              '{notification_prefs,digest}',
+              '"none"'::jsonb
+            )
+      WHERE id = $1`,
+    [sellerId],
+  );
+  const rows = await pool.query<{ prefs: unknown }>(
+    "SELECT profile->'notification_prefs' AS prefs FROM sellers WHERE id = $1", [sellerId],
+  );
+  const preferences = parseNotificationPrefs(rows.rows[0]?.prefs);
+  res.json({ ok: true, message: "Digests are off. Transactional email about your orders and money stays on.", preferences });
+}));
+
+// THI-1522 (spec docs/specs/email-verification-confirmation.md): every HTML
+// response of /verify-email carries the capability-URL hardening (F15 — the
+// request URL carries the token): never cached, referrer never leaves the
+// origin. One helper so the header set happens in exactly one place.
+function sendVerifyEmailHtml(res: Response, status: number, html: string): void {
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "same-origin");
+  res.status(status).send(html);
+}
+
+// THI-760 Phase 0 / THI-762: consume a verification token from an email link
+// (browser-friendly GET). Uniform failure: unknown, expired, reused, and
+// malformed tokens are one 400 body — no account identifier is input, so
+// there is nothing to enumerate; success is the only signal. Rate-limited
+// per IP: tokens are 256-bit random (brute force is not the threat), the cap
+// just keeps the link-consumption endpoint from hammering the DB.
+// THI-1522: the primary consumer is a human clicking the email link, so the
+// three respond sites branch on ONE negotiation up front — browsers (Accept
+// prefers text/html) get the friendly confirmation pages from
+// src/web-pages.ts, while every other client keeps today's JSON byte-for-byte
+// ("json" is listed first on purpose: `Accept: */*` — what default fetch
+// sends — matches it, preserving the programmatic contract). Handler order
+// of operations is unchanged: limiter → token check → security event → respond.
+api.get("/verify-email", asyncHandler(async (req: Request, res: Response) => {
+  const wantsHtml = req.accepts(["json", "html"]) === "html";
+  if (!emailVerifyLimiter.allow(`ip:${clientIp(req)}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/verify-email" }, { ip: clientIp(req) });
+    if (wantsHtml) sendVerifyEmailHtml(res, 429, emailVerificationRateLimitedPage());
+    else res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const sellerId = EMAIL_VERIFICATION_TOKEN_RE.test(token) ? await verifyEmailToken(token) : null;
+  if (!sellerId) {
+    if (wantsHtml) sendVerifyEmailHtml(res, 400, emailVerificationFailedPage()); // one fixed body — no oracle
+    else res.status(400).json({ error: "Invalid or expired verification link." });
+    return;
+  }
+  logSecurityEvent({ type: "email_verified", outcome: "success" }, { sellerId });
+  if (wantsHtml) sendVerifyEmailHtml(res, 200, emailVerifiedPage());
+  else res.json({ ok: true, email_verified: true });
+}));
+
+// THI-760 Phase 0 / THI-762: resend (or first-time issue, for legacy accounts)
+// the verification email. Session-auth only, 3/hour per account. The response
+// is uniform ok:true for every account state — already-verified, no-email
+// (OAuth accounts), and bounce-suppressed accounts get the same body as a
+// real send; the caller is the session owner, so there is no cross-account
+// enumeration surface, and the mailer (dry-run in Phase 0) records the truth.
+api.post("/me/resend-email-verification", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to manage email verification." });
+    return;
+  }
+  if (!emailResendLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent(
+      { type: "rate_limit", route: "/api/me/resend-email-verification" },
+      { sellerId: seller.id },
+    );
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const issued = await issueEmailVerification(seller.id);
+  const token = issued?.status === "issued" ? issued.token : null;
+  if (issued?.status === "issued") {
+    try {
+      await sendMail(verificationEmailMessage(issued.email, issued.token));
+    } catch (err) {
+      console.error("email verification send failed (ignored):", err);
+    }
+  }
+  const body: { ok: true; email_verification?: { token: string; expires_in_s: number } } = { ok: true };
+  // Show-once dev surfacing (same rule as signup): the plaintext token appears
+  // in a response only outside production.
+  if (token && process.env.NODE_ENV !== "production") {
+    body.email_verification = { token, expires_in_s: EMAIL_VERIFICATION_TTL_S };
+  }
+  res.set("Cache-Control", "no-store"); // the dev body may carry the show-once token
+  res.json(body);
 }));
 
 // THI-114 (security doc §6 H2): rotate the seller API key. Session-auth only;
@@ -733,6 +1317,276 @@ api.put("/items/:id/images/order", asyncHandler(async (req: Request, res: Respon
   res.json({ images: updated.rows[0].images });
 }));
 
+// --- item reports (spec docs/specs/item-reports.md, THI-788 step 2) ----------
+// Session-authed Report action: canned cause + required motivation, one row
+// per board triage. Logic (dedupe, hourly cap, self-report guard) lives in
+// src/reports.ts — this handler only wires auth, validation and status
+// mapping (same layering as the wanted surface, THI-439 §6.3). Anonymous
+// users 401 here; the frontend hides the action entirely.
+
+const itemReportSchema = z.object({
+  reason: z.enum(REPORT_REASONS),
+  motivation: z.string().min(MIN_MOTIVATION_CHARS).max(MAX_MOTIVATION_CHARS), // required free text; DB CHECK mirrors
+});
+
+api.post("/items/:id/report", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to report items." });
+    return;
+  }
+  const parsed = itemReportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Pick a reason and describe the problem in ${MIN_MOTIVATION_CHARS}–${MAX_MOTIVATION_CHARS} characters.` });
+    return;
+  }
+  try {
+    const report = await createItemReport({
+      itemId: req.params.id,
+      reporterAccountId: seller.id,
+      reason: parsed.data.reason,
+      motivation: parsed.data.motivation,
+    });
+    res.status(201).json({ ok: true, report_id: report.id });
+  } catch (err) {
+    if (err instanceof ItemReportError) {
+      const status =
+        err.code === "not_found" ? 404 :
+        err.code === "duplicate" ? 409 :
+        err.code === "rate_limited" ? 429 : 400; // validation | own_item
+      res.status(status).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+}));
+
+// --- order reviews, write side (spec docs/specs/order-reviews.md, PR 1) ---
+// Session-authed browser surface for the order page: post / edit / read
+// your own review. Logic (eligibility, dedupe, snapshots, screening, the
+// hourly write bucket) lives in src/reviews.ts — these handlers only wire
+// auth, validation and status mapping (same layering as reports/wanted).
+// All three are no-store (personal page data).
+
+const reviewWriteSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  text: z.string().max(MAX_REVIEW_TEXT_CHARS).optional(),
+});
+
+/** Zod failure → field-specific message (spec: field-specific, generic for
+ *  contact info — that one comes from the module and never names a rule). */
+function reviewParseError(issues: z.ZodIssue[]): string {
+  if (issues[0]?.path[0] === "text") {
+    return `Review text is limited to ${MAX_REVIEW_TEXT_CHARS} characters.`;
+  }
+  return "Pick a star rating from 1 to 5.";
+}
+
+/** Review-module error → response (spec error tables). */
+function reviewErrorResponse(err: ReviewError, res: Response): void {
+  switch (err.code) {
+    case "not_found":
+    case "none_yet":
+      res.status(404).json({ error: err.message });
+      return;
+    case "duplicate":
+      res.status(409).json({ error: err.message });
+      return;
+    case "rate_limited":
+      res.status(429).json({ error: err.message });
+      return;
+    case "edit_window_closed":
+    case "hidden":
+      res.status(403).json({ error: err.message });
+      return;
+    default: // validation | contact_info | not_eligible
+      res.status(400).json({ error: err.message });
+      return;
+  }
+}
+
+/** The 201/200 review body: rating, text, created_at, editable_until. */
+function reviewWriteBody(view: { rating: number; text: string | null; created_at: Date; editable_until: Date }) {
+  return {
+    rating: view.rating,
+    text: view.text,
+    created_at: view.created_at.toISOString(),
+    editable_until: view.editable_until.toISOString(),
+  };
+}
+
+api.post("/orders/:id/review", asyncHandler(async (req: Request, res: Response) => {
+  res.set("Cache-Control", "no-store");
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to review your orders." });
+    return;
+  }
+  const parsed = reviewWriteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: reviewParseError(parsed.error.issues) });
+    return;
+  }
+  try {
+    const { view } = await postReview({
+      orderId: req.params.id,
+      buyerId: seller.id,
+      rating: parsed.data.rating,
+      text: parsed.data.text,
+    });
+    res.status(201).json({ ok: true, review: reviewWriteBody(view) });
+  } catch (err) {
+    if (err instanceof ReviewError) {
+      reviewErrorResponse(err, res);
+      return;
+    }
+    throw err;
+  }
+}));
+
+api.patch("/orders/:id/review", asyncHandler(async (req: Request, res: Response) => {
+  res.set("Cache-Control", "no-store");
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to review your orders." });
+    return;
+  }
+  const parsed = reviewWriteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: reviewParseError(parsed.error.issues) });
+    return;
+  }
+  try {
+    // Form semantics (spec): replaces both fields; text omitted ⇒ NULL.
+    const { view } = await editReview({
+      orderId: req.params.id,
+      buyerId: seller.id,
+      rating: parsed.data.rating,
+      text: parsed.data.text,
+    });
+    res.json({ ok: true, review: reviewWriteBody(view) });
+  } catch (err) {
+    if (err instanceof ReviewError) {
+      reviewErrorResponse(err, res);
+      return;
+    }
+    throw err;
+  }
+}));
+
+api.get("/orders/:id/review", asyncHandler(async (req: Request, res: Response) => {
+  res.set("Cache-Control", "no-store");
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to review your orders." });
+    return;
+  }
+  try {
+    const review = await getOrderReview({ orderId: req.params.id, callerId: seller.id });
+    res.json({
+      review: review && {
+        rating: review.rating,
+        text: review.text,
+        status: review.status,
+        created_at: review.created_at.toISOString(),
+        edited_at: review.edited_at ? review.edited_at.toISOString() : null,
+        editable_until: review.editable_until.toISOString(),
+        editable: review.editable,
+      },
+    });
+  } catch (err) {
+    if (err instanceof ReviewError) {
+      reviewErrorResponse(err, res);
+      return;
+    }
+    throw err;
+  }
+}));
+
+// --- order reviews, public read (spec docs/specs/order-reviews.md, PR 2) ---
+// The profile list + item-card summary surface: anonymous, published-only,
+// cacheable public data (a short window — the write side is 30-day-editable,
+// so staleness is bounded and harmless). The capped summary (K), the
+// tie-broken cursor and the privacy shape all live in src/reviews.ts
+// listSellerReviews — the one shared function the get_seller_reviews MCP
+// tool also calls, so the two surfaces cannot drift.
+
+const sellerReviewsQuerySchema = z.object({
+  limit: z.coerce
+    .number()
+    .int("limit must be a whole number.")
+    .min(0, "limit must be between 0 and 50.")
+    .max(50, "limit must be between 0 and 50.")
+    .default(10),
+  before: z.string().max(200).optional(),
+});
+
+api.get("/sellers/:id/reviews", asyncHandler(async (req: Request, res: Response) => {
+  const parsed = sellerReviewsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid query." });
+    return;
+  }
+  try {
+    const body = await listSellerReviews({
+      sellerId: req.params.id,
+      limit: parsed.data.limit,
+      before: parsed.data.before,
+    });
+    res.set("Cache-Control", "public, max-age=60");
+    res.json(body);
+  } catch (err) {
+    if (err instanceof ReviewError) {
+      reviewErrorResponse(err, res); // not_found → 404, validation → 400
+      return;
+    }
+    throw err;
+  }
+}));
+
+// Review reports (order-reviews spec PR 3): any signed-in account except the
+// author flags a review — same canned causes and 10–1000 motivation rule as
+// item reports, same shared hourly bucket (5/h per account). Logic lives in
+// src/reports.ts (createReviewReport); this handler only wires auth,
+// validation and status mapping (the item-report layering).
+const reviewReportSchema = z.object({
+  reason: z.enum(REPORT_REASONS),
+  motivation: z.string().min(MIN_MOTIVATION_CHARS).max(MAX_MOTIVATION_CHARS), // required free text; DB CHECK mirrors
+});
+
+api.post("/reviews/:id/report", asyncHandler(async (req: Request, res: Response) => {
+  res.set("Cache-Control", "no-store");
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to report reviews." });
+    return;
+  }
+  const parsed = reviewReportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Pick a reason and describe the problem in ${MIN_MOTIVATION_CHARS}–${MAX_MOTIVATION_CHARS} characters.` });
+    return;
+  }
+  try {
+    const report = await createReviewReport({
+      reviewId: req.params.id,
+      reporterAccountId: seller.id,
+      reason: parsed.data.reason,
+      motivation: parsed.data.motivation,
+    });
+    res.status(201).json({ ok: true, report_id: report.id });
+  } catch (err) {
+    if (err instanceof ReviewReportError) {
+      const status =
+        err.code === "not_found" ? 404 :
+        err.code === "duplicate" ? 409 :
+        err.code === "rate_limited" ? 429 : 400; // validation | own_review
+      res.status(status).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+}));
+
 // --- wanted listings, browser CRUD (spec THI-439 §6.3 — protected path) ------
 // Session-authed browser surface for the funnel form + my-wanted management
 // (public/wanted.js). Every body routes through src/wanted.ts only — caps,
@@ -887,6 +1741,11 @@ const chatSchema = z.object({
     .array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(8000) }))
     .max(24)
     .default([]),
+  // THI-1951: optional request locale ("it", "en-US", …) so replies follow the
+  // user's language. Strict tag pattern — the value is request data and must
+  // never carry prompt text; the browser's Accept-Language is the fallback when
+  // absent (resolveReplyLocale), so old clients keep working.
+  locale: z.string().max(35).regex(LOCALE_TAG_RE).optional(),
 });
 
 // No inner try/catch → next(e): asyncHandler forwards rejections to the
@@ -913,6 +1772,45 @@ async function resolveByoCredential(sellerId: string): Promise<ResolvedLlmCreden
     return null;
   }
 }
+
+// THI-814 (P1-2, ADR 0009): session-authenticated draft endpoint for the web
+// UI (P1-5, platform repo). Same core function, same per-seller limiter and
+// deployment-wide budget as the draft_listing MCP tool (spec §3.3). No
+// persistence — the response is the product; publishing stays an explicit
+// create_listing call by the seller.
+api.post("/draft-listing", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req);
+  if (!seller) {
+    res.status(401).json({ error: "Sign in to draft a listing." });
+    return;
+  }
+  if (!extractionSellerLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/draft-listing" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Draft limit reached (10 per hour) — try again later.", code: "rate_limited" });
+    return;
+  }
+  const parsed = draftListingRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide text (≤500 chars) and/or one photo (jpeg, png, webp or gif, base64)." });
+    return;
+  }
+  try {
+    res.json(await draftListing({ ...parsed.data, sellerId: seller.id }));
+  } catch (e) {
+    if (e instanceof ExtractionError) {
+      // Same posture as the chat route: not-configured is a deployment state
+      // (503), invalid input is client error (400), budget/rate exhaustion is
+      // 429 with a try-again-tomorrow message; provider failure is 503.
+      const status =
+        e.code === "invalid_image" ? 400
+        : e.code === "extraction_budget_exhausted" ? 429
+        : 503; // extraction_not_configured | extraction_provider_unavailable
+      res.status(status).json({ error: e.message, code: e.code });
+      return;
+    }
+    throw e;
+  }
+}));
 
 api.post("/chat", asyncHandler(async (req: Request, res: Response) => {
   const seller = await sellerFromSession(req).catch(() => null);
@@ -951,7 +1849,14 @@ api.post("/chat", asyncHandler(async (req: Request, res: Response) => {
     res.status(400).json({ error: "Message required (max 4000 characters)." });
     return;
   }
-  const { usage, ...reply } = await chatTurn(parsed.data.history as ChatMessage[], parsed.data.message, seller, byo);
+  const { usage, ...reply } = await chatTurn(
+    parsed.data.history as ChatMessage[],
+    parsed.data.message,
+    seller,
+    byo,
+    // THI-1951: body locale wins, else Accept-Language, else none (English default).
+    resolveReplyLocale(parsed.data.locale, req.headers["accept-language"]),
+  );
   if (usage) {
     // One usage line per LLM-backed turn (numbers + slugs only — no message
     // content, H4.2). Confirm/decline fast paths emit none. THI-197: every
@@ -977,7 +1882,48 @@ api.post("/chat", asyncHandler(async (req: Request, res: Response) => {
       seller ? { sellerId: seller.id } : { ip: clientIp(req) },
     );
   }
+  if (seller) {
+    await appendChatTurn(seller.id, {
+      userContent: parsed.data.message,
+      assistantContent: reply.text,
+      tools: reply.tools,
+    }).catch((err: unknown) => {
+      console.error("[chat-history] failed to persist turn:", err);
+    });
+  }
   res.json({ reply }); // byte-identical to the pre-THI-180 shape — no usage key leaks
+}));
+
+api.get("/chat/history", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to load chat history." });
+    return;
+  }
+  if (!chatHistoryLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/chat/history" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const messages = await loadChatHistory(seller.id);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ messages });
+}));
+
+api.delete("/chat/history", asyncHandler(async (req: Request, res: Response) => {
+  const seller = await sellerFromSession(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Log in to clear chat history." });
+    return;
+  }
+  if (!chatHistoryLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/chat/history" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  await clearChatHistory(seller.id);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true });
 }));
 
 // --- admin: dispute resolution (spec THI-3 §4.3, PR-9) ----------------------
@@ -996,12 +1942,435 @@ const resolveDisputeSchema = z.object({
   note: z.string().min(1).max(500),
 });
 
+// Report-moderation spec PR 4: the moderation action cores, extracted from
+// the JSON routes below so the admin HTML queue (GET /admin/reports —
+// session + CSRF, spec §5) and the Bearer-key JSON routes execute the exact
+// same state machine: one transaction covering the status change and the
+// open-report auto-resolution (a report can never stay open under a hidden
+// or deleted listing), owner email planned after COMMIT exactly as the JSON
+// surface has always done it. The surfaces differ only in transport
+// (Bearer+JSON vs session+form+PRG); the semantics live here, once.
+type ItemModerationCoreResult =
+  | { kind: "ok"; reports_resolved: number }
+  | { kind: "not_found" };
+
+/** Takedown core: active|stored|suspended → deleted (terminal). Eligibility
+ *  widened with 'suspended' in report-moderation PR 3 — the escalation path
+ *  (suspend first while borderline, takedown when confirmed). One tx covers
+ *  the status change and the open-report auto-resolution
+ *  (resolution_action 'deleted'); owner email post-COMMIT, dedupe
+ *  takedown:{item_id} (once per item). */
+async function takedownItemCore(itemId: string, reason: string): Promise<ItemModerationCoreResult> {
+  const client = await pool.connect();
+  let reportsResolved = 0;
+  let taken: { seller_id: string; title: string } | undefined;
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ seller_id: string; title: string }>(
+      `UPDATE items SET status = 'deleted', updated_at = now()
+        WHERE id = $1 AND status IN ('active', 'stored', 'suspended')
+        RETURNING seller_id, title`,
+      [itemId],
+    );
+    taken = result.rows[0];
+    if (taken) {
+      const resolved = await client.query<{ id: string }>(
+        `UPDATE reports SET status = 'resolved', resolution_action = 'deleted', resolved_at = now()
+          WHERE target_item_id = $1 AND status = 'open'
+          RETURNING id`,
+        [itemId],
+      );
+      reportsResolved = resolved.rowCount ?? resolved.rows.length;
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+  if (!taken) {
+    return { kind: "not_found" };
+  }
+  const seller = await pool.query<{ email: string | null }>(
+    "SELECT email FROM sellers WHERE id = $1", [taken.seller_id],
+  );
+  await planAccountNotification({
+    recipientId: taken.seller_id,
+    toEmail: seller.rows[0]?.email,
+    eventType: "seller.item_taken_down",
+    role: "seller",
+    subject: subjectSafe(`Listing removed: ${taken.title} — Thingery`),
+    payload: { item_title: taken.title, item_id: itemId, reason },
+    dedupeKey: `takedown:${itemId}`,
+  });
+  return { kind: "ok", reports_resolved: reportsResolved };
+}
+
+/** Suspend core: active|stored → suspended (reversible). One tx covers the
+ *  status change and the open-report auto-resolution (resolution_action
+ *  'suspended'); owner email post-COMMIT, dedupe suspended:{item_id} — the
+ *  key has no epoch, so a re-suspension after a reinstate does not
+ *  re-notify (report-moderation spec §4). */
+async function suspendItemCore(itemId: string, reason: string): Promise<ItemModerationCoreResult> {
+  const client = await pool.connect();
+  let reportsResolved = 0;
+  let suspended: { seller_id: string; title: string } | undefined;
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ seller_id: string; title: string }>(
+      `UPDATE items SET status = 'suspended', updated_at = now()
+        WHERE id = $1 AND status IN ('active', 'stored')
+        RETURNING seller_id, title`,
+      [itemId],
+    );
+    suspended = result.rows[0];
+    if (suspended) {
+      const resolved = await client.query<{ id: string }>(
+        `UPDATE reports SET status = 'resolved', resolution_action = 'suspended', resolved_at = now()
+          WHERE target_item_id = $1 AND status = 'open'
+          RETURNING id`,
+        [itemId],
+      );
+      reportsResolved = resolved.rowCount ?? resolved.rows.length;
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+  if (!suspended) {
+    return { kind: "not_found" };
+  }
+  const seller = await pool.query<{ email: string | null }>(
+    "SELECT email FROM sellers WHERE id = $1", [suspended.seller_id],
+  );
+  await planAccountNotification({
+    recipientId: suspended.seller_id,
+    toEmail: seller.rows[0]?.email,
+    eventType: "seller.item_suspended",
+    role: "seller",
+    subject: subjectSafe(`Listing suspended: ${suspended.title} — Thingery`),
+    payload: { item_title: suspended.title, item_id: itemId, reason },
+    dedupeKey: `suspended:${itemId}`,
+  });
+  return { kind: "ok", reports_resolved: reportsResolved };
+}
+
+/** Dismiss core: the reviewed-no-action leg (open → dismissed, terminal).
+ *  The open-only UPDATE makes a second dismiss 404 by construction — the
+ *  explicit report state machine, no transition route out of a terminal
+ *  state. resolution_action stays NULL (nothing was done to the target). */
+async function dismissReportCore(reportId: string, note: string): Promise<{ kind: "ok" } | { kind: "not_found" }> {
+  const dismissed = await pool.query<{ id: string }>(
+    `UPDATE reports SET status = 'dismissed', dismiss_note = $2, resolved_at = now()
+      WHERE id = $1 AND status = 'open'
+      RETURNING id`,
+    [reportId, note],
+  );
+  return dismissed.rows[0] ? { kind: "ok" } : { kind: "not_found" };
+}
+
+// THI-780 PR 3 (plan §5): moderation takedown — Bearer ADMIN_API_KEY like
+// the dispute route, same boot gate (unset/short key ⇒ 404, route
+// indistinguishable from absent, F1/F7). Takes an item out of all feeds by
+// status (listings are never row-deleted) and notifies the seller exactly
+// once (dedupe takedown:{item_id}); the email is orders-class, so the
+// seller's prefs and the account gate apply at send time.
+const takedownSchema = z.object({ reason: z.string().min(1).max(500) });
+
+api.post("/admin/items/:id/takedown", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = takedownSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "reason (1-500 chars) required." });
+    return;
+  }
+  const result = await takedownItemCore(String(req.params.id), parsed.data.reason);
+  if (result.kind === "not_found") {
+    res.status(404).json({ error: "Item not found or not takedown-eligible." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({ item_id: String(req.params.id), status: "deleted", seller_notified: true, reports_resolved: result.reports_resolved });
+}));
+
+// Report-moderation spec PR 2: reversible suspend — the takedown pattern
+// exactly (Bearer ADMIN_API_KEY, boot gate, per-IP limiter, timing-safe
+// compare, zod body, no-store), but the target state is 'suspended': hidden
+// from every public surface (feeds filter active; get_item and the item page
+// 404 it) with the listing preserved and restorable via reinstate. The owner
+// is notified at most once per item lifetime — the dedupe key
+// suspended:{item_id} has no epoch, so a re-suspension after a reinstate does
+// NOT re-notify (report-moderation spec §4; THI-1932 F3 wording fix); the
+// email is orders-class, so the seller's prefs and the account gate apply at
+// send time. Eligibility mirrors takedown: only active|stored (reserved/sold
+// have live orders — use the dispute flow; deleted/suspended are out of
+// band). A second suspend hits the status guard and 404s. Open reports on
+// the item auto-resolve in the same transaction as the status change
+// (report-moderation spec PR 3: resolution_action 'suspended', resolved_at
+// set), so a report can never stay open under a hidden listing.
+const suspendSchema = z.object({ reason: z.string().min(1).max(500) });
+
+api.post("/admin/items/:id/suspend", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = suspendSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "reason (1-500 chars) required." });
+    return;
+  }
+  const result = await suspendItemCore(String(req.params.id), parsed.data.reason);
+  if (result.kind === "not_found") {
+    res.status(404).json({ error: "Item not found or not suspend-eligible." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({ item_id: String(req.params.id), status: "suspended", seller_notified: true, reports_resolved: result.reports_resolved });
+}));
+
+// Reinstatement — the restore leg of the suspend state machine
+// (suspended → active, listing live again exactly as before; reserved/sold
+// are set by the order machine, never here). No email in v1 (spec open
+// question 2): the seller sees the listing live again in their own listings.
+// Empty body by design; same auth discipline as suspend. A second reinstate
+// (or reinstate of a non-suspended item) hits the status guard and 404s.
+const reinstateSchema = z.object({}).strict();
+
+api.post("/admin/items/:id/reinstate", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  if (!reinstateSchema.safeParse(req.body ?? {}).success) {
+    res.status(400).json({ error: "No body expected." });
+    return;
+  }
+  const reinstated = await pool.query<{ title: string }>(
+    `UPDATE items SET status = 'active', updated_at = now()
+      WHERE id = $1 AND status = 'suspended'
+      RETURNING title`,
+    [String(req.params.id)],
+  );
+  if (!reinstated.rows[0]) {
+    res.status(404).json({ error: "Item not found or not suspended." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({ item_id: String(req.params.id), status: "active" });
+}));
+
+// Report-moderation spec PR 3: the moderator's queue, JSON first (PR 4 adds
+// the HTML page). Open ITEM reports only — review-targeted reports keep their
+// own triage path — newest first, motivation included (it is exactly the
+// content the reporter wrote for the moderation reader), item title joined
+// for the action card, capped page. Limiter bucket per spec note N-2: reads
+// use the page-class bucket (300/h) so routine queue polling cannot eat the
+// strict auth-attempt budget; the dismiss POST below stays on
+// adminAttemptLimiter. Same boot gate + timing-safe key discipline as every
+// admin route; no-store so no proxy caches the queue.
+const ADMIN_REPORTS_PAGE_CAP = 100;
+
+/** The moderator's queue rows: open, item-targeted reports, newest first,
+ *  motivation included (it is exactly the content the reporter wrote for
+ *  the moderation reader), item title joined for the action card. Fetched
+ *  at cap+1 so both surfaces — the Bearer JSON route below and the session
+ *  HTML page in the admin UI section (report-moderation spec §5) — render
+ *  an overflow note exactly when more than the cap exist (disputes-list
+ *  pattern). */
+interface ReportListRow {
+  id: string;
+  reason: string;
+  motivation: string;
+  item_id: string;
+  item_title: string;
+  reporter_account_id: string;
+  created_at: Date;
+}
+
+async function loadOpenItemReports(): Promise<ReportListRow[]> {
+  const { rows } = await pool.query<ReportListRow>(
+    `SELECT r.id, r.reason, r.motivation, r.target_item_id AS item_id,
+            i.title AS item_title, r.reporter_account_id, r.created_at
+       FROM reports r
+       JOIN items i ON i.id = r.target_item_id
+      WHERE r.status = 'open' AND r.target_item_id IS NOT NULL
+      ORDER BY r.created_at DESC
+      LIMIT $1`,
+    [ADMIN_REPORTS_PAGE_CAP + 1],
+  );
+  return rows;
+}
+
+api.get("/admin/reports", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminPageLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const rows = (await loadOpenItemReports()).slice(0, ADMIN_REPORTS_PAGE_CAP);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    reports: rows.map((r) => ({
+      id: r.id,
+      reason: r.reason,
+      motivation: r.motivation,
+      item_id: r.item_id,
+      item_title: r.item_title,
+      reporter_account_id: r.reporter_account_id,
+      created_at: r.created_at.toISOString(),
+    })),
+  });
+}));
+
+// Dismiss — the reviewed-no-action leg of the report state machine
+// (open → dismissed, terminal; re-reporting is the reporter's dedupe-bounded
+// remedy). Optional moderator note (audit trail; PII-free discipline: stored,
+// never emailed). The open-only lookup makes a second dismiss 404 by
+// construction — the explicit state machine, no transition route out of a
+// terminal state. resolution_action stays NULL (nothing was done to the
+// target); resolved_at marks when the report left 'open'.
+const dismissSchema = z.object({ note: z.string().max(500).optional() });
+
+api.post("/admin/reports/:id/dismiss", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = dismissSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "note (0-500 chars) optional." });
+    return;
+  }
+  const result = await dismissReportCore(String(req.params.id), parsed.data.note ?? "");
+  if (result.kind === "not_found") {
+    res.status(404).json({ error: "Report not found or not open." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({ report_id: String(req.params.id), status: "dismissed" });
+}));
+
+// Review moderation (order-reviews spec PR 3): hide one review — the
+// takedown pattern exactly. Bearer ADMIN_API_KEY + boot gate (unset/short
+// key ⇒ 404, route indistinguishable from absent), adminAttemptLimiter on
+// the client IP, one-row UPDATE published → hidden (the explicit state
+// machine; hidden rows vanish from the public list, count and average via
+// the partial index), and the author notified exactly once
+// (dedupeKey review-hidden:<id>). The email is orders-class: prefs and the
+// account gate apply at send time. A second hide hits the status guard and
+// 404s — idempotent to callers as "already gone".
+const hideReviewSchema = z.object({ reason: z.string().min(1).max(500) });
+
+api.post("/admin/reviews/:id/hide", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = hideReviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "reason (1-500 chars) required." });
+    return;
+  }
+  const hidden = await pool.query<{ buyer_id: string; seller_id: string; item_title: string }>(
+    `UPDATE order_reviews SET status = 'hidden'
+      WHERE id = $1 AND status = 'published'
+      RETURNING buyer_id, seller_id, item_title`,
+    [String(req.params.id)],
+  );
+  if (!hidden.rows[0]) {
+    res.status(404).json({ error: "Review not found or not hide-eligible." });
+    return;
+  }
+  const review = hidden.rows[0];
+  const author = await pool.query<{ email: string | null }>(
+    "SELECT email FROM sellers WHERE id = $1", [review.buyer_id],
+  );
+  await planAccountNotification({
+    recipientId: review.buyer_id,
+    toEmail: author.rows[0]?.email,
+    eventType: "buyer.review_hidden",
+    role: "buyer",
+    subject: subjectSafe(`Review removed: ${review.item_title} — Thingery`),
+    payload: { item_title: review.item_title, review_id: String(req.params.id), seller_id: review.seller_id, reason: parsed.data.reason },
+    dedupeKey: `review-hidden:${String(req.params.id)}`,
+  });
+  res.set("Cache-Control", "no-store");
+  res.json({ review_id: String(req.params.id), status: "hidden", author_notified: true });
+}));
+
 const ADMIN = { type: "admin" as const };
 
 /** §6.6 refund-after-transfer: reverse the transfer (full, idempotent per
  * order), then refund the charge from the platform balance; alert the
  * operator to any shortfall — never silently drop funds. */
-async function refundAfterTransfer(order: OrderRow): Promise<{ refundId: string | null }> {
+async function refundAfterTransfer(order: OrderRow): Promise<{ refundId: string | null; nothingDue: boolean }> {
   const stripe = getStripe();
   if (!stripe) throw new Error("payments_not_configured");
   if (order.transfer_id && !order.refund_id) {
@@ -1013,15 +2382,23 @@ async function refundAfterTransfer(order: OrderRow): Promise<{ refundId: string 
         `platform-balance shortfall possible (transfer ${order.transfer_id} reversed; reserve policy §6.4)`,
     );
   }
-  if (order.refund_id) return { refundId: null }; // refund already in flight — reconcile, never duplicate (F3)
-  const refund = await createRefundForOrder(order, order.payment_intent_id!, stripe);
+  if (order.refund_id) return { refundId: null, nothingDue: false }; // refund already in flight — reconcile, never duplicate (F3)
+  // §6 admin policy default: with a platform label bought, the line is
+  // retained against the EasyPost spend (exclude_label); the transfer
+  // reversal above moves the payout base only, so refund + reversal stay
+  // consistent.
+  const refund = await createRefundForOrder(order, order.payment_intent_id!, stripe, "exclude_label");
   // THI-70 A1(a): persist refund_id BEFORE the transition. If admin_refund
   // loses a cross-outcome race (admin_release won the status CAS meanwhile),
   // the refund stays visible on the row instead of orphaning at Stripe —
   // sweep rules 7/9 key on non-terminal statuses, so the row is the only
-  // record a terminal paid_out would carry.
-  await pool.query("UPDATE orders SET refund_id = $2 WHERE id = $1 AND refund_id IS NULL", [order.id, refund.id]);
-  return { refundId: refund.id };
+  // record a terminal paid_out would carry. B1 (THI-1013): a nothing-due
+  // outcome carries no id — the caller settles the unwind inline instead.
+  const nothingDue = isNothingDueRefund(refund);
+  if (!nothingDue) {
+    await pool.query("UPDATE orders SET refund_id = $2 WHERE id = $1 AND refund_id IS NULL", [order.id, refund.id]);
+  }
+  return { refundId: refund.id, nothingDue };
 }
 
 /** #19 release: reconcile-don't-recreate (F3) — an existing transfer is
@@ -1089,11 +2466,18 @@ async function resolveDisputeCore(
   }
   try {
     if (outcome === "refund") {
-      const refundId =
-        order.payment_mode === "stripe" && order.payment_intent_id
-          ? (await refundAfterTransfer(order)).refundId
-          : null; // null → refund already in flight (reconcile) or off_platform
-      await applyTransition({ orderId: order.id, trigger: "admin_refund", actor: ADMIN, reason: note, ...(refundId ? { sets: { refund_id: refundId } } : {}) });
+      // B1 (THI-1013): admin_refund (#18) lands in `refunding` and waits for
+      // the charge.refunded webhook — a nothing-due refund creates no Stripe
+      // refund, so settle the unwind inline or the order wedges here too.
+      let refundId: string | null = null;
+      let nothingDue = false;
+      if (order.payment_mode === "stripe" && order.payment_intent_id) {
+        const r = await refundAfterTransfer(order);
+        refundId = r.refundId;
+        nothingDue = r.nothingDue;
+      } // refundId null → refund already in flight (reconcile) or off_platform
+      const next = await applyTransition({ orderId: order.id, trigger: "admin_refund", actor: ADMIN, reason: note, ...(refundId ? { sets: { refund_id: refundId } } : {}) });
+      await settleNothingDueRefund(next, { nothingDue });
     } else {
       await applyTransition({ orderId: order.id, trigger: "admin_release", actor: ADMIN, reason: note });
       await releaseWithReconcile(order);
@@ -1441,7 +2825,7 @@ adminPages.get("/admin/disputes", asyncHandler(async (req: Request, res: Respons
     )
     .join("\n");
   const body = `
-  <p class="meta"><a href="/admin/disputes">Disputes</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
+  <p class="meta"><a href="/admin/disputes">Disputes</a> · <a href="/admin/reports">Reports</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
   <h1>Disputed orders</h1>
   ${resolvedNote(req)}
   ${list.length === 0 ? `<p class="meta">No disputed orders right now.</p>` : `
@@ -1702,6 +3086,200 @@ adminPages.post("/admin/disputes/:id/resolve", asyncHandler(async (req: Request,
 }));
 
 
+
+// --- admin UI: reports queue (report-moderation spec §5, PR-4) --------------
+
+// One HTML page beside the disputes queue: the human path over the exact
+// same cores the Bearer JSON routes run. Same discipline as the dispute
+// pages — boot gate, session gate, page-class limiter on reads, strict
+// attempt limiter on action POSTs, CSRF on every form, no-store, unlinked
+// + noindex. B2: the motivation and every other interpolated field is
+// reporter- or seller-controlled and aggregates into this authenticated
+// admin page (stored-XSS → admin-session-takeover class) — every
+// interpolation goes through escapeHtml, no raw output anywhere below.
+
+const queueReasonSchema = z.object({ reason: z.string().min(1).max(500) });
+
+/** PRG (spec: no double-submit): after a successful queue action the list
+ *  renders a confirmation line for ?done=<reportId>&action=<verb>. Both
+ *  values are server-generated — the uuid is echoed from the DB row, the
+ *  verb must be one of the three known actions (escaped anyway, B2). */
+const REPORT_ACTION_VERBS: Record<string, string> = {
+  suspend: "listing suspended — hidden from every public surface, owner notified",
+  takedown: "listing deleted — removed permanently, owner notified",
+  dismiss: "dismissed — reviewed, no action taken",
+};
+
+function reportActionNote(req: Request): string {
+  const raw = typeof req.query.done === "string" ? req.query.done : "";
+  const action = typeof req.query.action === "string" ? req.query.action : "";
+  return raw && ADMIN_UUID_RE.test(raw) && action in REPORT_ACTION_VERBS
+    ? `<p class="meta">Report ${escapeHtml(raw.slice(0, 8))}… — ${escapeHtml(REPORT_ACTION_VERBS[action])}. It has left the queue.</p>`
+    : "";
+}
+
+/** One action card: the report's evidence (reason badge, motivation, item)
+ *  plus the three state-machine actions — suspend (reversible), takedown
+ *  (permanent escalation), dismiss (reviewed, no action). Every form is
+ *  CSRF-stamped; the reason fields are exactly the JSON schemas' 1–500. */
+function reportCardHtml(r: ReportListRow, session: AdminSession): string {
+  const csrf = escapeHtml(adminCsrfValue(session));
+  return `<div class="card">
+  <p class="meta"><strong>Report ${escapeHtml(r.id.slice(0, 8))}…</strong> · <span class="badge">${escapeHtml(r.reason)}</span> · ${escapeHtml(fmtUtc(r.created_at))} · reporter ${escapeHtml(r.reporter_account_id.slice(0, 8))}…</p>
+  <p>Item: <strong>${escapeHtml(r.item_title)}</strong> — <a href="/item/${escapeHtml(r.item_id)}">open listing</a></p>
+  <div class="desc">${escapeHtml(r.motivation)}</div>
+  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/suspend">
+    <input type="hidden" name="csrf" value="${csrf}">
+    <p><label>Suspension reason shown to the owner (1–500 chars)<br>
+    <textarea name="reason" maxlength="500" required rows="2" cols="60"></textarea></label></p>
+    <button type="submit">Suspend listing (reversible)</button>
+  </form>
+  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/takedown">
+    <input type="hidden" name="csrf" value="${csrf}">
+    <p><label>Removal reason shown to the owner (1–500 chars)<br>
+    <textarea name="reason" maxlength="500" required rows="2" cols="60"></textarea></label></p>
+    <button type="submit">Delete listing (permanent)</button>
+  </form>
+  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/dismiss">
+    <input type="hidden" name="csrf" value="${csrf}">
+    <p><label>Dismiss note (optional — stored as the audit trail, never emailed)<br>
+    <textarea name="note" maxlength="500" rows="2" cols="60"></textarea></label></p>
+    <button type="submit">Dismiss report</button>
+  </form>
+</div>`;
+}
+
+adminPages.get("/admin/reports", asyncHandler(async (req: Request, res: Response) => {
+  if (!adminUiGate(res)) return;
+  if (!adminPageLimiter.allow(`ip:${clientIp(req)}`)) {
+    admin429(res);
+    return;
+  }
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  const rows = await loadOpenItemReports();
+  const overflow = rows.length > ADMIN_REPORTS_PAGE_CAP;
+  const list = overflow ? rows.slice(0, ADMIN_REPORTS_PAGE_CAP) : rows;
+  const body = `
+  <p class="meta"><a href="/admin/disputes">Disputes</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
+  <h1>Open item reports</h1>
+  ${reportActionNote(req)}
+  ${list.length === 0 ? `<p class="meta">No open reports right now.</p>` : list.map((r) => reportCardHtml(r, session)).join("\n")}
+  ${overflow ? `<p class="meta">More than ${ADMIN_REPORTS_PAGE_CAP} open reports — showing the ${ADMIN_REPORTS_PAGE_CAP} most recent.</p>` : ""}`;
+  res.set("Cache-Control", "no-store").type("html").send(page("Open reports — Thingery admin", "Open item reports", body, undefined, true));
+}));
+
+/** Gate chain shared by the queue's action POSTs: boot gate → strict attempt
+ *  limiter (B1 — a sensitive POST, never the page bucket) → session → CSRF.
+ *  Returns the session, or null after responding. */
+function requireReportActionSession(req: Request, res: Response): AdminSession | null {
+  if (!adminUiGate(res)) return null;
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    admin429(res);
+    return null;
+  }
+  const session = requireAdminSession(req, res);
+  if (!session) return null;
+  const token = typeof req.body?.csrf === "string" ? req.body.csrf : undefined;
+  if (!adminCsrfMatches(token, session)) {
+    res.status(400).set("Cache-Control", "no-store").type("html").send(
+      page("Bad request — Thingery", "Bad request", `<h1>Bad request</h1><p class="meta">Invalid request.</p>`),
+    );
+    return null;
+  }
+  return session;
+}
+
+/** Loads one open, item-targeted report for the action POSTs. Uniform 404
+ *  for malformed, unknown, non-open and non-item ids — this UI acts on the
+ *  open queue only (the explicit report state machine: no transition out
+ *  of a terminal state, and no existence oracle). */
+async function loadOpenReportOr404(id: string, res: Response): Promise<ReportListRow | null> {
+  if (!ADMIN_UUID_RE.test(id)) {
+    adminNotFound(res);
+    return null;
+  }
+  const { rows } = await pool.query<ReportListRow>(
+    `SELECT r.id, r.reason, r.motivation, r.target_item_id AS item_id,
+            i.title AS item_title, r.reporter_account_id, r.created_at
+       FROM reports r
+       JOIN items i ON i.id = r.target_item_id
+      WHERE r.id = $1 AND r.status = 'open' AND r.target_item_id IS NOT NULL`,
+    [id],
+  );
+  const report = rows[0];
+  if (!report) {
+    adminNotFound(res);
+    return null;
+  }
+  return report;
+}
+
+function reportActionBadRequest(res: Response, message: string): void {
+  res.status(400).set("Cache-Control", "no-store").type("html").send(
+    page("Bad request — Thingery", "Bad request", `<h1>Bad request</h1><p class="meta">${escapeHtml(message)}</p><p><a href="/admin/reports">← All reports</a></p>`),
+  );
+}
+
+// Suspend via the queue: form → the same suspendItemCore as the JSON route
+// (tx: suspended + report auto-resolution; owner email post-COMMIT with the
+// form's reason). Validation errors 400 before the id is touched (no
+// existence oracle); an ineligible target 404s (illegal transition,
+// undefined-behavior-free state machine); success is a PRG redirect.
+adminPages.post("/admin/reports/:id/suspend", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireReportActionSession(req, res);
+  if (!session) return;
+  const parsed = queueReasonSchema.safeParse({ reason: req.body?.reason });
+  if (!parsed.success) {
+    reportActionBadRequest(res, "Provide a 1–500 character suspension reason (shown to the owner).");
+    return;
+  }
+  const report = await loadOpenReportOr404(String(req.params.id ?? ""), res);
+  if (!report) return;
+  const result = await suspendItemCore(report.item_id, parsed.data.reason);
+  if (result.kind === "not_found") {
+    adminNotFound(res);
+    return;
+  }
+  res.redirect(303, `/admin/reports?done=${encodeURIComponent(report.id)}&action=suspend`);
+}));
+
+adminPages.post("/admin/reports/:id/takedown", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireReportActionSession(req, res);
+  if (!session) return;
+  const parsed = queueReasonSchema.safeParse({ reason: req.body?.reason });
+  if (!parsed.success) {
+    reportActionBadRequest(res, "Provide a 1–500 character removal reason (shown to the owner).");
+    return;
+  }
+  const report = await loadOpenReportOr404(String(req.params.id ?? ""), res);
+  if (!report) return;
+  const result = await takedownItemCore(report.item_id, parsed.data.reason);
+  if (result.kind === "not_found") {
+    adminNotFound(res);
+    return;
+  }
+  res.redirect(303, `/admin/reports?done=${encodeURIComponent(report.id)}&action=takedown`);
+}));
+
+adminPages.post("/admin/reports/:id/dismiss", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireReportActionSession(req, res);
+  if (!session) return;
+  const note = typeof req.body?.note === "string" ? req.body.note : undefined;
+  const parsed = dismissSchema.safeParse({ note });
+  if (!parsed.success) {
+    reportActionBadRequest(res, "The dismiss note must be at most 500 characters.");
+    return;
+  }
+  const report = await loadOpenReportOr404(String(req.params.id ?? ""), res);
+  if (!report) return;
+  const result = await dismissReportCore(report.id, parsed.data.note ?? "");
+  if (result.kind === "not_found") {
+    adminNotFound(res);
+    return;
+  }
+  res.redirect(303, `/admin/reports?done=${encodeURIComponent(report.id)}&action=dismiss`);
+}));
 
 /**
  * Mounts the browser API and its terminal error middleware (spec THI-58 §2

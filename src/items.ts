@@ -1,12 +1,15 @@
-import { pool, type ItemRow } from "./db.js";
+import { pool, CREATE_ITEM_STATUSES, type ItemRow } from "./db.js";
+import { categoryFilterNames, resolveCategory } from "./categories.js";
 import { embedText, itemEmbeddingText } from "./embed.js";
 import { evaluateListingForIntents } from "./intents.js";
 import { logSecurityEvent, type ListingWriteLimit } from "./security-events.js";
+import { LIVE_ORDER_ITEM_STATUSES } from "./orders.js";
 import { markWantedResponsesPublished } from "./wanted.js";
 import {
-  attributeShapeErrors,
+  attributeShapeIssues,
   AttributeValidationError,
   attributeFilterClause,
+  definitionIssues,
   UNDECLARED_KEY_PATTERN,
   type Attributes,
   type CategoryRow,
@@ -28,6 +31,29 @@ export interface CreateItemInput {
   shipping_tier: string;
   images: string[];
   attributes?: Attributes;
+  /** ADR 0010: create_listing may save straight to private inventory.
+   *  Only the two CREATE_ITEM_STATUSES are legal — everything else is written
+   *  by update_listing toggles or the order machine, never by create. Absent
+   *  = "active", byte-identical to the pre-stored behavior. */
+  status?: (typeof CREATE_ITEM_STATUSES)[number];
+}
+
+/** Thrown by updateItem when a status change violates the ADR-0010 transition
+ *  table. `code` is the MCP error code update_listing reports:
+ *  - `invalid_item_transition` — the from→to pair is not a legal move
+ *    (e.g. stored → reserved: order-machine-owned states are unreachable
+ *    directly from inventory);
+ *  - `item_in_order` — active → stored while a live order exists on the item
+ *    (the one_live_order_per_item status set): the item must stay buyable.
+ *  Legacy moves among active/reserved/sold/deleted stay free-form by design
+ *  (ADR 0010, one behavior change per PR) and never reach this error. */
+export class ItemTransitionError extends Error {
+  readonly code: "invalid_item_transition" | "item_in_order";
+  constructor(code: "invalid_item_transition" | "item_in_order", message: string) {
+    super(message);
+    this.name = "ItemTransitionError";
+    this.code = code;
+  }
 }
 
 // Per-seller listing velocity caps (docs/security.md §6 H4 fix 1, THI-113) —
@@ -172,6 +198,13 @@ export async function listingQuota(sellerId: string): Promise<ListingQuota> {
 }
 
 export async function createItem(input: CreateItemInput): Promise<ItemRow> {
+  // ADR 0010: only the two create-legal statuses pass; anything else is a
+  // caller bug (the MCP zod enum already rejects it) — fail loudly, never
+  // coerce, so a wrong value can't silently become 'active'.
+  const status = input.status ?? "active";
+  if (!(CREATE_ITEM_STATUSES as readonly string[]).includes(status)) {
+    throw new Error(`createItem: status must be one of ${CREATE_ITEM_STATUSES.join("/")} (got '${status}')`);
+  }
   try {
     assertValidShippingPrice(input.shipping_price_cents ?? 0, input.shipping_tier);
   } catch (err) {
@@ -214,8 +247,9 @@ export async function createItem(input: CreateItemInput): Promise<ItemRow> {
     `INSERT INTO items (
        seller_id, title, description, category, condition, brand,
        price_cents, currency, location, weight_grams, dimensions_mm,
-       shipping_tier, images, attributes, embedding, shipping_price_cents
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::vector,$16)
+       shipping_tier, images, attributes, embedding, shipping_price_cents,
+       status
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::vector,$16,$17)
      RETURNING *`,
     [
       input.seller_id,
@@ -234,6 +268,7 @@ export async function createItem(input: CreateItemInput): Promise<ItemRow> {
       JSON.stringify(input.attributes ?? {}),
       embedding ? JSON.stringify(embedding) : null,
       input.shipping_price_cents ?? 0,
+      status,
     ],
   );
   // THI-112 (H4.2): successful listing create — seller id only, never the
@@ -244,7 +279,10 @@ export async function createItem(input: CreateItemInput): Promise<ItemRow> {
   // feed-visible (photo attached at create — THI-308 photo-gated visibility)
   // fans out to buyer intents. Alerting must never fail the publish: errors
   // are caught and logged here; the log line carries counts only, never
-  // listing or intent payload.
+  // listing or intent payload. ADR 0010: a 'stored' create skips the fan-out
+  // for free — visibleInFeeds requires status 'active', so inventory saves
+  // never fire buyer alerts (the stored → active toggle fans out instead,
+  // see updateItem).
   if (visibleInFeeds(rows[0])) {
     try {
       const inserted = await evaluateListingForIntents(rows[0]);
@@ -275,7 +313,7 @@ export async function createItem(input: CreateItemInput): Promise<ItemRow> {
 
 export async function getCategory(name: string): Promise<CategoryRow | null> {
   const { rows } = await pool.query<CategoryRow>(
-    `SELECT name, description, attribute_definitions FROM categories WHERE name = $1`,
+    `SELECT name, description, attribute_definitions, parent FROM categories WHERE name = $1`,
     [name.toLowerCase()],
   );
   return rows[0] ?? null;
@@ -299,13 +337,31 @@ export function visibleInFeeds(item: Pick<ItemRow, "status" | "photo_required" |
   return item.status === "active" && (!item.photo_required || item.images.length > 0);
 }
 
-export async function listCategories(): Promise<Array<Pick<CategoryRow, "name" | "description"> & { listing_count: number }>> {
+export async function listCategories(): Promise<Array<Pick<CategoryRow, "name" | "description" | "parent"> & { listing_count: number }>> {
+  const { rows } = await pool.query(
+    `SELECT c.name, c.description, c.parent, COUNT(i.id)::int AS listing_count
+     FROM categories c
+     LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+     GROUP BY c.name, c.description, c.parent
+     ORDER BY listing_count DESC, c.name ASC`,
+  );
+  return rows;
+}
+
+/** Children of a department with feed-visible listing counts (THI-734 D5 —
+ *  describe_category's `children` array). Same FEED_VISIBLE predicate and
+ *  ordering rule as listCategories; empty for leaves and 'other'. */
+export async function categoryChildren(
+  dept: string,
+): Promise<Array<Pick<CategoryRow, "name" | "description"> & { listing_count: number }>> {
   const { rows } = await pool.query(
     `SELECT c.name, c.description, COUNT(i.id)::int AS listing_count
      FROM categories c
      LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+     WHERE c.parent = $1
      GROUP BY c.name, c.description
      ORDER BY listing_count DESC, c.name ASC`,
+    [dept.toLowerCase()],
   );
   return rows;
 }
@@ -353,7 +409,16 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
     return `$${params.length}`;
   };
 
-  if (filters.category) where.push(`i.category = ${add(filters.category.toLowerCase())}`);
+  if (filters.category) {
+    // THI-734 (D2/D4): resolve aliases, expand a department to dept+children.
+    // Unknown input resolves to an empty name set (matches nothing) — the MCP
+    // tool layer rejects unknown categories with the typed unknown_category
+    // error before reaching here, so web surfaces keep today's empty-result
+    // behavior instead of a 500.
+    const resolved = await resolveCategory(filters.category);
+    const names = resolved ? await categoryFilterNames(resolved.canonical) : [];
+    where.push(`i.category = ANY(${add(names)}::text[])`);
+  }
   // `condition` and `conditions` form one allowed set, so a caller that sends both
   // widens the match instead of intersecting to nothing.
   const conditions = [...new Set([...(filters.condition ? [filters.condition] : []), ...(filters.conditions ?? [])])];
@@ -381,7 +446,8 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
       const { rows } = await pool.query<ItemRow & { score: number }>(
         `SELECT * FROM (
            SELECT i.*, 1 - (i.embedding <=> ${vecParam}::vector) AS score,
-                  (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready
+                  (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+                    s.stripe_account_country AS seller_stripe_country
            FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
            WHERE ${where.join(" AND ")}
              AND i.embedding IS NOT NULL
@@ -400,7 +466,8 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
     const keywordParam = add(`%${q.replace(/[%_]/g, (m) => `\\${m}`)}%`);
     const { rows } = await pool.query<ItemRow & { score: number }>(
       `SELECT i.*, 0 AS score,
-              (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready
+              (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+                s.stripe_account_country AS seller_stripe_country
        FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
        WHERE ${where.join(" AND ")}
          AND (i.title ILIKE ${keywordParam} OR i.description ILIKE ${keywordParam})
@@ -413,7 +480,8 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
 
   const { rows } = await pool.query<ItemRow & { score: number }>(
     `SELECT i.*, 0 AS score,
-            (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready
+            (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+              s.stripe_account_country AS seller_stripe_country
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
      WHERE ${where.join(" AND ")}
      ORDER BY i.created_at DESC, i.id
@@ -425,7 +493,8 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
 
 export async function getItem(id: string): Promise<ItemRow | null> {
   const { rows } = await pool.query<ItemRow>(
-    `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready
+    `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+      s.stripe_account_country AS seller_stripe_country
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id WHERE i.id = $1`,
     [id],
   );
@@ -464,6 +533,61 @@ export interface ItemUpdate {
   attributes?: Attributes;
 }
 
+/** Reads the item's current status for the ADR-0010 transition check. One
+ *  indexed PK read, paid only on the status-update path. Null = row missing
+ *  or not owned — the UPDATE's own not-found path reports that to the caller. */
+async function itemStatusForTransition(id: string, sellerId: string): Promise<string | null> {
+  const { rows } = await pool.query<Pick<ItemRow, "status">>(
+    `SELECT status FROM items WHERE id = $1 AND seller_id = $2`,
+    [id, sellerId],
+  );
+  return rows[0]?.status ?? null;
+}
+
+/** ADR-0010 transition table for moves involving `stored`; throws
+ *  ItemTransitionError with the typed code update_listing reports. Only
+ *  `active` may enter stored; stored may only exit to active (for sale) or
+ *  deleted. Same-status writes are no-ops and stay legal; legacy moves among
+ *  active/reserved/sold/deleted stay free-form (deliberately not re-
+ *  restricted in this change — ADR 0010 open question, one behavior change
+ *  per PR). The live-order guard for active → stored runs in updateItem,
+ *  after this table passes.
+ *  Report-moderation spec PR 2: `suspended` is the moderator-only status —
+ *  any seller-requested move into or out of it throws invalid_item_transition
+ *  in both directions. Only the admin suspend/reinstate routes write it;
+ *  same-status `suspended → suspended` stays a no-op like every other
+ *  same-status write. Field edits (price/title/…) of a suspended listing
+ *  never reach this table (updateItem runs it only for status changes), so
+ *  they stay possible while hidden — the fence is narrow by design. */
+function assertItemTransition(from: string, to: string): void {
+  if (from === to) return;
+  if (from === "suspended" || to === "suspended") {
+    throw new ItemTransitionError(
+      "invalid_item_transition",
+      from === "suspended"
+        ? "This listing is suspended by the operators — only they can reinstate or remove it."
+        : "'suspended' is a moderator-only status and cannot be set by sellers.",
+    );
+  }
+  if (from !== "stored" && to !== "stored") return; // legacy free-form, unchanged
+  if (to === "stored") {
+    if (from !== "active") {
+      throw new ItemTransitionError(
+        "invalid_item_transition",
+        `Cannot move a '${from}' listing to stored — only 'active' listings can be saved to inventory.`,
+      );
+    }
+    return; // active → stored is legal; the live-order guard runs in updateItem
+  }
+  // from === "stored": inventory exits only to active or deleted.
+  if (to !== "active" && to !== "deleted") {
+    throw new ItemTransitionError(
+      "invalid_item_transition",
+      `Cannot move a stored listing to '${to}' — flip it to active first; reserved/sold are set by the order machine.`,
+    );
+  }
+}
+
 export async function updateItem(
   id: string,
   sellerId: string,
@@ -475,6 +599,11 @@ export async function updateItem(
     params.push(value);
     return `$${params.length}`;
   };
+  // ADR 0010: set by the status-transition block below (null = no status
+  // change, or row missing/not owned — the UPDATE still returns null and the
+  // caller reports not_found); read after the UPDATE to decide whether the
+  // stored → active publish fan-out fires.
+  let fromStatus: string | null = null;
   if (update.status !== undefined) sets.push(`status = ${add(update.status)}`);
   if (update.price_cents !== undefined) sets.push(`price_cents = ${add(update.price_cents)}`);
   if (update.shipping_price_cents !== undefined) {
@@ -499,15 +628,69 @@ export async function updateItem(
   if (update.condition !== undefined) sets.push(`condition = ${add(update.condition)}`);
   // Attributes are replaced wholesale (not merged) — agents should read,
   // modify, write. Keeps the semantics predictable. Shape caps (THI-83 §3.5)
-  // are enforced here: update_listing historically validated nothing, and
-  // this is the single choke point for both MCP and chat callers.
+  // are enforced first, pure, before any DB roundtrip. THI-1369 (Security F1,
+  // THI-1366): registry parity with create_listing — the replacement payload
+  // must satisfy the item's stored category definitions (declared-required
+  // keys present, declared keys type/enum-valid); undeclared keys still pass
+  // through. This is the single choke point for both MCP and chat callers.
   if (update.attributes !== undefined) {
-    const shapeErrors = attributeShapeErrors(update.attributes);
-    if (shapeErrors.length > 0) {
+    const shapeIssues = attributeShapeIssues(update.attributes);
+    if (shapeIssues.length > 0) {
       logSecurityEvent({ type: "listing_write", action: writeAction(update.status), outcome: "rejected" }, { sellerId });
-      throw new AttributeValidationError(shapeErrors);
+      throw new AttributeValidationError(shapeIssues);
+    }
+    // One indexed read, paid only on the attributes path. Fallbacks mirror
+    // create-listing trust boundaries: row missing/not owned (the UPDATE's
+    // not-found path reports that) or category absent from the registry
+    // (items.category has no FK; legacy rows) → no declared set → shape
+    // caps only, never a new failure mode.
+    const { rows: defRows } = await pool.query<
+      { attribute_definitions: CategoryRow["attribute_definitions"] | null }
+    >(
+      `SELECT c.attribute_definitions
+       FROM items i LEFT JOIN categories c ON c.name = i.category
+       WHERE i.id = $1 AND i.seller_id = $2`,
+      [id, sellerId],
+    );
+    const definitions = defRows[0]?.attribute_definitions;
+    const defIssues = definitions ? definitionIssues(definitions, update.attributes) : [];
+    if (defIssues.length > 0) {
+      logSecurityEvent({ type: "listing_write", action: writeAction(update.status), outcome: "rejected" }, { sellerId });
+      throw new AttributeValidationError(defIssues);
     }
     sets.push(`attributes = ${add(JSON.stringify(update.attributes))}::jsonb`);
+  }
+  // ADR 0010: status changes through stored run the transition table (typed
+  // errors, never inferred) plus the live-order guard — enforced after the
+  // local validations above (cheap shape/price errors win, no DB roundtrip
+  // needed to report them) and before any write.
+  if (update.status !== undefined) {
+    fromStatus = await itemStatusForTransition(id, sellerId);
+    if (fromStatus) {
+      assertItemTransition(fromStatus, update.status);
+      if (update.status === "stored" && fromStatus !== "stored") {
+        // active → stored with a live order on the item (the
+        // one_live_order_per_item status set) would pull a buyable listing
+        // out from under a buyer — reject with item_in_order. A stored item
+        // has no live order by construction (create_order requires active,
+        // order transitions never produce stored), so this is a thin
+        // belt-and-braces check on the create-order race.
+        const { rows: liveRows } = await pool.query(
+          `SELECT 1 FROM orders WHERE item_id = $1 AND status = ANY($2::text[]) LIMIT 1`,
+          [id, LIVE_ORDER_ITEM_STATUSES],
+        );
+        if (liveRows.length > 0) {
+          logSecurityEvent(
+            { type: "listing_write", action: writeAction(update.status), outcome: "rejected" },
+            { sellerId },
+          );
+          throw new ItemTransitionError(
+            "item_in_order",
+            "This listing has a live order — it can't be stored until the order finishes or is cancelled.",
+          );
+        }
+      }
+    }
   }
   if (sets.length === 0) return getItem(id);
 
@@ -524,6 +707,34 @@ export async function updateItem(
     { type: "listing_write", action: writeAction(update.status), outcome: rows[0] ? "success" : "rejected" },
     { sellerId },
   );
+  // ADR 0010: entering 'active' from stored is a publish — buyer-intent
+  // fan-out fires at exactly the moment inventory goes for sale, and it must
+  // never fail the toggle (same try/catch posture as the createItem publish
+  // path). Legacy transitions into active deliberately don't fan out — they
+  // are unchanged behavior, not publishes. The wanted-response stamp is
+  // idempotent (IS NULL guard): it only bites when a stored item was a
+  // wanted-board response that never published.
+  if (rows[0] && fromStatus === "stored" && update.status === "active" && visibleInFeeds(rows[0])) {
+    try {
+      const inserted = await evaluateListingForIntents(rows[0]);
+      if (inserted > 0) {
+        console.log(JSON.stringify({ type: "intent_fanout", count: inserted }));
+      }
+    } catch (err) {
+      console.error("buyer-intent evaluation failed (status toggle unaffected)", err instanceof Error ? err.message : err);
+    }
+    try {
+      const stamped = await markWantedResponsesPublished(rows[0].id);
+      if (stamped > 0) {
+        logSecurityEvent(
+          { type: "wanted_response", action: "publish", outcome: "success", count: stamped },
+          { sellerId },
+        );
+      }
+    } catch (err) {
+      console.error("wanted-response stamping failed (status toggle unaffected)", err instanceof Error ? err.message : err);
+    }
+  }
   return rows[0] ?? null;
 }
 

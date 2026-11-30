@@ -4,10 +4,13 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { envValue, envInt, orderFlowConfig } from "../src/config.js";
+import { STRIPE_API_VERSION } from "../src/stripe.js";
+import StripeCtor from "stripe";
 
 const NAMES = [
   "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_WEBHOOK_SECRET_PREVIOUS",
   "EASYPOST_API_KEY", "EASYPOST_WEBHOOK_SECRET", "EASYPOST_WEBHOOK_SECRET_PREVIOUS",
+  "SHIPPING_PROVIDER", "SHIPPO_API_KEY", "SHIPPO_WEBHOOK_SECRET", "SHIPPO_WEBHOOK_SECRET_PREVIOUS",
   "ADMIN_API_KEY",
   "PAYMENT_DEADLINE_HOURS", "DISPUTE_WINDOW_HOURS", "SYSTEM_CONFIRMED_DISPUTE_WINDOW_HOURS",
   "PICKUP_AUTOCONFIRM_DAYS", "IN_TRANSIT_STUCK_DAYS", "STALE_SOLD_DAYS",
@@ -64,7 +67,8 @@ describe("orderFlowConfig — fail-closed degradation", () => {
     expect(cfg.stripePaymentsEnabled).toBe(false);
     expect(cfg.stripeMode).toBeNull();
     expect(cfg.stripeWebhookReady).toBe(false);
-    expect(cfg.easypostEnabled).toBe(false);
+    expect(cfg.shippingEnabled).toBe(false);
+    expect(cfg.shippingProvider).toBe("easypost");
     expect(cfg.adminRouteEnabled).toBe(false);
     // Rev 3 §11.3 defaults (rules 8–9) and §4.4 defaults.
     expect(cfg.disputeAutorefundHours).toBe(72);
@@ -122,9 +126,23 @@ describe("orderFlowConfig — fail-closed degradation", () => {
     for (const n of NAMES) setEnv(n, undefined);
     setEnv("EASYPOST_API_KEY", "EZABC");
     const cfg = orderFlowConfig();
-    expect(cfg.easypostEnabled).toBe(true);
+    expect(cfg.shippingEnabled).toBe(true);
     expect(cfg.carrierWebhookReady).toBe(false);
+    expect(cfg.carrierWebhookSecret).toBeUndefined();
     setEnv("EASYPOST_WEBHOOK_SECRET", "easy_sec");
     expect(orderFlowConfig().carrierWebhookReady).toBe(true);
+    expect(orderFlowConfig().carrierWebhookSecret).toBe("easy_sec");
+  });
+});
+
+describe("Stripe API version pin (A6, THI-1624)", () => {
+  // CI guard for the deliberate-act rule: the client pin in src/stripe.ts is a
+  // literal typed against Stripe.LatestApiVersion (build fails on drift), and
+  // this test additionally fails when the INSTALLED SDK moves away from the
+  // pin — bumping the stripe npm package without re-confirming the pin
+  // (§5.3: re-check the webhook event list + rehearsal) is impossible to
+  // merge silently.
+  it("pin matches the installed SDK's typed/default API version", () => {
+    expect(STRIPE_API_VERSION).toBe(StripeCtor.API_VERSION);
   });
 });

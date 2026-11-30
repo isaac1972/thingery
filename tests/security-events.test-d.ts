@@ -28,6 +28,7 @@ describe("SecurityEvent route/reason literal unions (THI-133)", () => {
       | "/api/items/:id/images/:filename" // THI-308 PR 4: delete-route limiter
       | "/api/items/:id/images/order" // THI-308 PR 4: reorder-route limiter
       | "/api/chat"
+      | "/api/chat/history"
       | "/api/me/llm-credential"
       | "/api/me/chatgpt/connect" // THI-193 PR-2: connect rate-limit log line
       // THI-439 §6.3: wanted-write limiter slugs (one per write route).
@@ -35,7 +36,32 @@ describe("SecurityEvent route/reason literal unions (THI-133)", () => {
       | "/api/wanted/:id"
       | "/api/wanted/:id/expire"
       | "/api/wanted/:id/renew"
-    >();
+      // THI-762: email-verification limiter slugs.
+      | "/api/verify-email"
+      | "/api/me/resend-email-verification"
+      // THI-763 (THI-760 Phase 1): notification limiter slugs.
+      | "/api/notifications"
+      | "/api/notifications/:id/read"
+      | "/api/notifications/read-all"
+      // THI-788 step 2 (spec docs/specs/item-reports.md): report limiter slug.
+      | "/api/items/:id/report"
+      // THI-780 (THI-760 Phase 2): preferences limiter slug.
+      | "/api/me/preferences"
+      // THI-780 PR 2: digest one-click unsubscribe limiter slug.
+      | "/api/notifications/unsubscribe"
+      // THI-914 (spec docs/specs/saved-addresses.md, step 3): saved-address
+      // limiter slugs — reads and writes, one slug per route shape.
+      | "/api/me/addresses"
+      | "/api/me/addresses/:id"
+      // Order reviews (spec docs/specs/order-reviews.md, PR 1): review-write
+      // limiter slug (POST/PATCH pair, one bucket).
+      | "/api/orders/:id/review"
+      // Order reviews PR 3: review-report limiter slug (shared reports bucket).
+      | "/api/reviews/:id/report"
+      // THI-814 (P1-2 draft_listing extraction): per-seller limiter slug on
+      // the session-authenticated web-UI draft route.
+      | "/api/draft-listing"
+  >();
     const routes: SecurityEventRoute[] = [
       "/api/signup",
       "/api/login",
@@ -44,13 +70,22 @@ describe("SecurityEvent route/reason literal unions (THI-133)", () => {
       "/api/items/:id/images/:filename",
       "/api/items/:id/images/order",
       "/api/chat",
+      "/api/chat/history",
       "/api/me/llm-credential",
       "/api/me/chatgpt/connect",
       "/api/wanted",
       "/api/wanted/:id",
       "/api/wanted/:id/expire",
       "/api/wanted/:id/renew",
-    ];
+      "/api/verify-email",
+      "/api/me/resend-email-verification",
+      "/api/me/addresses",
+      "/api/me/addresses/:id",
+      "/api/orders/:id/review",
+      "/api/reviews/:id/report",
+      "/api/items/:id/report",
+      "/api/draft-listing",
+  ];
     expectTypeOf(routes).toEqualTypeOf<SecurityEventRoute[]>();
   });
 

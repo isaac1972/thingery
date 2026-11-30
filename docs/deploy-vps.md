@@ -6,6 +6,24 @@ with automatic HTTPS and encrypted nightly backups (§4).
 
 Total time: ~15 minutes.
 
+> **⚠️ Flagship VPS (thingery.dev): never run the plain form.** On the company
+> VPS the production stack runs behind the platform web overlay, so every
+> production-stack `docker compose` command MUST be:
+>
+> ```bash
+> docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml …
+> ```
+>
+> Plain `docker compose -f docker-compose.prod.yml up -d` recreates `caddy`
+> with the self-hoster Caddyfile (no `web:3000` routes): every platform route
+> falls through to the legacy `app` container and the website goes down
+> (2026-11-26 outages THI-1536 and its same-day recurrence, identical
+> signature, both triggered by a documented rotation step following this
+> plain form). The overlay file and its runbook live in the private platform
+> repo: `deploy/deploy-web.md` in `thingery/platform` (path reference only —
+> do not copy platform material here). Self-hosters without the platform web
+> layer: the plain form in the fresh-install section below is correct for you.
+
 ## 1. VPS initialization
 
 ```bash
@@ -61,6 +79,13 @@ docker compose -f docker-compose.prod.yml up -d --build
 # apply the schema (idempotent — safe to re-run)
 docker compose -f docker-compose.prod.yml exec -T db psql -U thingery -d thingery < db/schema.sql
 ```
+
+**Flagship VPS note:** the section above is the fresh self-host install. On
+thingery.dev the stack runs behind the platform web overlay — on that machine
+append `-f /opt/thingery-web/docker-compose.web.yml` to every command above
+(see the warning at the top; runbook: `deploy/deploy-web.md` in the private
+`thingery/platform` repo). The plain form here is only for installs without
+the platform web layer.
 
 Verify:
 
@@ -139,9 +164,10 @@ Script contents (`/usr/local/bin/thingery-backup`):
 set -uo pipefail
 umask 077
 
-PUBKEY='age1ln7rs3dymzlgvtmtvj4kaly598ncpt80m3mxjlnndzw84tfgqehszz22vk'
-# ^ production key (2026-10-14, THI-116). Public — not secret. The copy on the
-# VPS (/usr/local/bin/thingery-backup) must match this line exactly; a monthly
+PUBKEY='age1...YOUR-PUBLIC-KEY-HERE...'
+# ^ your age PUBLIC key from "Key management" above (not secret — the private
+# key never leaves the operator's password manager). The copy on the VPS
+# (/usr/local/bin/thingery-backup) must match this line exactly; a monthly
 # drill decrypt failure or a diff here = possible key substitution, treat as a
 # security incident.
 BACKUP_DIR=/var/backups
@@ -281,15 +307,6 @@ service). Until then, a daily log check stands in for alerting.
 > Status 2026-10-14: CEO decision — **local-only for now**; revisit offsite when
 > the service has real users. Superseded 2026-10-27: go-ahead granted (THI-404)
 > — offsite push enabled; destination and enable date are recorded on THI-404.
-
-**Rollback** to the pre-encryption pipeline (kept one cycle after the 2026-10-14
-switch): comment the `/usr/local/bin/thingery-backup` cron line, uncomment these
-two old lines:
-
-```bash
-# 0 3 * * * docker exec $(docker ps -qf name=db) pg_dump -U thingery thingery | gzip > /var/backups/thingery-$(date +\%F).sql.gz && find /var/backups -name 'thingery-*.sql.gz' -mtime +14 -delete
-# 0 4 * * * docker cp $(docker ps -qf name=app):/app/uploads /var/backups/img.tmp && tar czf /var/backups/thingery-images-$(date +\%F).tar.gz -C /var/backups/img.tmp . && rm -rf /var/backups/img.tmp && find /var/backups -name 'thingery-images-*.tar.gz' -mtime +14 -delete
-```
 
 ### Restore test (monthly, ~5 minutes)
 
@@ -443,17 +460,58 @@ require the new columns; applying first avoids a window where authenticated traf
 `column ... does not exist` errors. Authoring rules for schema changes and backfills
 (idempotency, expand-contract, preserving `updated_at` in content-neutral backfills —
 ADR 0009) live in `docs/db-migrations.md`. It also exports `GIT_COMMIT`/`BUILD_TIME` before
-building, so `/healthz` reports the deployed commit. Manual equivalent (run as the
+building, so `/healthz` reports the deployed commit.
+
+One-time upgrade note (THI-1706): since the compose network went IPv6-enabled
+(see the `networks:` block in `docker-compose.prod.yml`), the first
+`docker compose up -d` after pulling this change recreates the network and
+restarts every service on it — expect roughly a minute of downtime, same blast
+radius as a normal deploy. This is what makes inbound IPv6 connections DNAT
+directly to Caddy with the real client source IP preserved; on a v4-only
+network every IPv6 visitor shares one rate-limit bucket behind the bridge
+gateway address. Self-hosters upgrading see this restart exactly once; volumes
+are untouched. Manual equivalent (run as the
 `deploy` user — it owns `/opt/thingery` — e.g. `sudo -u deploy bash -c '…'` over the
 operator SSH session):
 
 ```bash
 cd /opt/thingery && git pull && \
-  docker compose -f docker-compose.prod.yml exec -T db \\
+  docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml exec -T db \\
     psql -U thingery -d thingery -v ON_ERROR_STOP=1 < db/schema.sql && \
   GIT_COMMIT=$(git rev-parse HEAD) BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \\
-  docker compose -f docker-compose.prod.yml up -d --build
+  docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
 ```
+
+Known failure mode on that first recreation (seen on Docker 29.10.1,
+2026-11-26): recreating the network can drop the compose service-name DNS
+aliases of some services (`db`, `web`, `caddy`, `goatcounter` lost theirs;
+only `app` kept its) even though every container still shows `running`. The
+app then cannot resolve the database and `/healthz` goes red.
+
+- **Symptom:** right after the first `up -d`, app logs show
+  `getaddrinfo ENOTFOUND db` and `/healthz` returns
+  `{"ok":false,"db":"unreachable"}` while all containers are `running`.
+- **Diagnose:** compare each container's DNS names on the compose network —
+  a healthy service lists its compose service name (e.g.
+  `["thingery-db-1","db","<container-id>"]`); a hit container is missing its
+  short service-name alias:
+
+  ```bash
+  docker inspect thingery-db-1 \
+    --format '{{json .NetworkSettings.Networks.thingery_default.DNSNames}}'
+  ```
+
+- **Do not** just `docker compose restart` the affected services — aliases
+  are not re-registered on restart and the failure persists.
+- **Recover:** recreate all services once (idempotent, ~1 min, volumes
+  untouched, same blast radius as a normal deploy), then re-check `DNSNames`
+  and `/healthz` over both IPv4 and IPv6:
+
+  ```bash
+  docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml \
+    up -d --force-recreate
+  curl -4fsS https://thingery.dev/healthz && curl -6fsS https://thingery.dev/healthz
+  ```
 
 Verify the deployed build info (must match `git rev-parse HEAD` in `/opt/thingery`):
 
@@ -462,6 +520,20 @@ curl -s https://thingery.dev/healthz   # {"ok":true,...,"version":"…","commit"
 ```
 If `commit` reports `"unknown"`, the deploy skipped the build args — rebuild with the
 exports above. The site footer shows the same version + short commit.
+
+**A deploy is done only when the functional smoke passes (THI-909).** The `deploy.yml`
+workflow runs [`scripts/prod-smoke.sh`](../scripts/prod-smoke.sh) automatically after the
+SSH deploy step: it re-checks `/healthz` against the triggering commit, then exercises
+the real MCP contract against the public endpoint — `initialize`, `tools/list` (floor
+count, exact set pinned by the anti-drift tests), and `search_items` query discipline
+(distinctive `q` must filter below the no-`q` browse; a nonsense `q` must return
+exactly 0). All probes are read-only and anonymous; nothing is created, so
+[ops-smoke-policy.md](ops-smoke-policy.md) does not apply. After a **manual** deploy,
+run it yourself and treat a red result as an open incident, not a completed deploy:
+
+```bash
+bash scripts/prod-smoke.sh   # or: EXPECT_COMMIT=$(git -C /opt/thingery rev-parse HEAD) bash scripts/prod-smoke.sh
+```
 
 Post-deploy smoke tests that create seller accounts in production must follow
 [ops-smoke-policy.md](ops-smoke-policy.md): disposable `ops+thiXXX+…@thingery.test`
@@ -512,14 +584,33 @@ Setup:
    set -euo pipefail
    cd /opt/thingery
    git pull --ff-only
-   docker compose -f docker-compose.prod.yml exec -T db \
+   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml exec -T db \
      psql -U thingery -d thingery -v ON_ERROR_STOP=1 < db/schema.sql
    export GIT_COMMIT=$(git rev-parse HEAD)
    export BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-   docker compose -f docker-compose.prod.yml up -d --build
+   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
+   # overlay; if it did, run the documented restore immediately, then fail the run.
+   caddy_label=$(docker inspect thingery-caddy-1 \
+     --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' 2>/dev/null || true)
+   if printf '%s' "$caddy_label" | grep -qF '/opt/thingery-web/docker-compose.web.yml'; then
+     echo "thingery-deploy: caddy overlay label OK (THI-1671)"
+   else
+     echo "thingery-deploy: TRIPWIRE - caddy config_files label lost the web overlay (label=${caddy_label:-<empty>}); running the documented restore (THI-1671)" >&2
+     docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d caddy
+     echo "thingery-deploy: caddy recreated with the web overlay - EXITING NON-ZERO so this deploy is visibly failed and the drift cause gets investigated (THI-1671)" >&2
+     exit 1
+   fi
    docker image prune -f
    echo "thingery-deploy: done at $GIT_COMMIT"
    ```
+
+   After the `up`, the **tripwire** (THI-1671) re-reads the `com.docker.compose.project.config_files`
+   label the deploy just wrote; if the web overlay is missing it immediately re-runs the documented
+   restore (`up -d caddy` **with** the overlay, per the §5 note above) and exits non-zero, so the
+   Actions run fails visibly instead of silently depublishing the platform routes. The nightly
+   `thingery-web-drift-check` cron (04:17 UTC, VPS-side) is the standing watchdog for the same
+   signature between deploys.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
@@ -597,10 +688,9 @@ change):**
 
 **Rotating the deploy key.** Generate a new keypair (step 3), replace the
 `authorized_keys` line (step 4), `gh secret set DEPLOY_SSH_KEY --env production`
-again, confirm with a `workflow_dispatch` deploy from `main`. During staging of THI-223
-the key was rotated exactly this way (old fingerprint
-`SHA256:wqn4Utx2Ut/PaZysOAfZwOgJ1MwlzNGfIgH5NOKsrn0` → current
-`SHA256:MiisD8QGoWO6P9FB8vZdAn9kglpDj/uVEUi4ab7rY8E`).
+again, confirm with a `workflow_dispatch` deploy from `main`. A rotation is
+exactly this sequence; record the before/after key fingerprints in your own
+off-repo ops records when you rotate.
 
 **Revoking.** Delete the `restrict,command=… ssh-ed25519 … thingery-deploy-github-actions`
 line from `/home/deploy/.ssh/authorized_keys` — the trust path dies immediately; running
@@ -713,48 +803,162 @@ feature = revert the PR; PR-A/B modules are inert without the routes wiring.
 The order flow (ADR 0003) ships with a **kill switch**: with `STRIPE_SECRET_KEY`
 empty/unset the app answers `payments_not_configured`, listings stay buyable as
 off-platform orders, and the Stripe webhook endpoint mounts as a 503 stub.
-`docker-compose.prod.yml` passes the three `STRIPE_*` vars through from the VPS
+`docker-compose.prod.yml` passes the seven `STRIPE_*` vars through from the VPS
 `.env` (merged 2026-10-27, PR #142); before that the container never saw them.
 Mode (test vs live) is derived **only** from the key prefix (`sk_test_` / `sk_live_`)
 and is logged at boot:
 
 ```bash
-docker compose -f docker-compose.prod.yml logs app 2>&1 | grep '\[config\] Stripe'
+docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml logs app 2>&1 | grep '\[config\] Stripe'
 # → "Stripe payments enabled (live mode)" | "Stripe payments not configured … (kill switch)"
 ```
 
-**Gate.** Live mode means real buyer payments and real Connect payouts. Flip only
-after the board's legal/ToS sign-off is recorded (THI-357 confirmation card), and
-only the Stripe account owner activates the account for live mode (business
-profile, bank details, platform + Connect terms accepted in the Stripe dashboard).
+**CI side-effect hazard (observed 2026-11-27).** Every merge to main auto-deploys
+and recreates the app container, which re-reads `/opt/thingery/.env` — so any
+`STRIPE_*` edit activates on the NEXT routine deploy, without a dedicated
+announcement (test mode went live on thingery.dev this way on 2026-11-27
+13:09Z after the test key was placed in `.env`). Consequences: (a) never place
+`sk_live_…` in `.env` until the flip is authorized and re-announced — otherwise
+an unrelated merge silently flips prod live; (b) before any deploy window,
+verify the key prefixes (counts only, never values):
+`sudo -n -u deploy grep -c '^STRIPE_SECRET_KEY=sk_live' /opt/thingery/.env`
+— expected `0` outside an authorized flip.
+
+**Gate (updated 2026-11-28, owner directive).** Live mode means real buyer
+payments and real Connect payouts. Flip only when ALL of the following hold:
+1. the go-ahead is recorded on THI-358 — a later owner directive supersedes
+   earlier card acceptances;
+2. the payments terms of service — the **intermediary model** (owner option B,
+   2026-11-28), NOT the earlier seller-of-record draft — are approved and
+   published;
+3. the platform Stripe account can create connected accounts (identity
+   verification complete): the account owner confirms in the dashboard, or a
+   probe connected account is created and immediately deleted via the API
+   from the VPS;
+4. only the Stripe account owner activates the account for live mode (business
+   profile, bank details, platform + Connect terms accepted in the Stripe
+   dashboard).
 
 **Flip (all on the VPS, secrets never leave the box or this file):**
 
 1. Account owner (or operator acting on owner-provided values) appends to
-   `/opt/thingery/.env` — `STRIPE_SECRET_KEY=sk_live_…` and
+   `/opt/thingery/.env` — `STRIPE_SECRET_KEY=sk_live_…`,
    `STRIPE_WEBHOOK_SECRET=whsec_…` (the signing secret of the **live-mode**
-   webhook endpoint below). Leave `STRIPE_WEBHOOK_SECRET_PREVIOUS` unset unless
-   rotating.
-2. In the Stripe dashboard (live mode) register the webhook endpoint
-   `https://thingery.dev/api/webhooks/stripe` with events:
-   `checkout.session.completed`, `payment_intent.succeeded`, `charge.refunded`,
-   `charge.dispute.created`, `charge.dispute.closed`, `transfer.created`,
-   `transfer.updated`, `transfer.paid`, `account.updated`. Copy its signing
-   secret into `STRIPE_WEBHOOK_SECRET`.
+   platform webhook endpoint from step 2a below),
+   `STRIPE_CONNECT_WEBHOOK_SECRET=whsec_…` (the signing secret of the
+   **live-mode** 'Connected accounts'-scoped endpoint from step 2b below — a
+   second endpoint with its own secret; THI-1611 A1) and
+   `STRIPE_EVENT_DESTINATION_SECRET=whsec_…` (the signing secret of the
+   **live-mode** Accounts v2 **event destination** from step 2c below —
+   THI-1681). Leave every `_PREVIOUS` twin unset unless rotating.
+   **Key format (THI-1681):** Accounts v2 API calls (recipient account
+   creation, v2 account links, event-destination delivery verification)
+   require the **new-format secret key — 107 characters**, `sk_live_…`/
+   `sk_test_…` followed by a long suffix. Legacy 40-character keys are
+   rejected by v2 endpoints with `401 invalid_v2_key`; if the dashboard only
+   offers the old format, reveal/create a new key and use that.
+2. In the Stripe dashboard (live mode) register TWO webhook endpoints, both
+   pointing at `https://thingery.dev/api/webhooks/stripe`:
+   - **2a — platform endpoint** ("Account"-scoped, the dashboard default),
+     events: `checkout.session.completed`, `payment_intent.succeeded`,
+     `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`,
+     `transfer.created`, `transfer.updated`, `transfer.reversed`. Copy its
+     signing secret into `STRIPE_WEBHOOK_SECRET`. These are all
+     platform-account events — orders, refunds, disputes, transfers.
+   - **2b — Connected accounts endpoint** (scope "Connected accounts"),
+     events: `account.updated`, `payout.failed`. Copy its signing secret
+     into `STRIPE_CONNECT_WEBHOOK_SECRET`. Stripe delivers connected-account
+     events ONLY to a Connect-scoped endpoint — the platform endpoint never
+     receives them, so seller-onboarding detection (`account.updated`) and
+     stuck-seller-payout alerts (`payout.failed`) depend on this second
+     endpoint existing (THI-1611 A1; payout.failed handling THI-1624 A6).
+   - **2c — Accounts v2 event destination** (THI-1681): v2 capability
+     notifications
+     (`v2.core.account[configuration.recipient].capability_status_updated`)
+     NEVER arrive on the v1 webhook endpoints above — Stripe delivers them
+     only through an **event destination**. Create it in the dashboard
+     (Workbench → Event destinations) or via
+     `stripe v2 core event_destinations create` with `type: "webhook"`,
+     URL `https://thingery.dev/api/webhooks/stripe-v2`, subscribed to the
+     recipient capability event, then copy its **signing secret** (a
+     separate `whsec_…` value) into `STRIPE_EVENT_DESTINATION_SECRET`.
+     This is the payout-ready path for v2 recipient accounts: without it,
+     a v2 seller who finishes onboarding never gets
+     `sellers.stripe_onboarded_at` set. (Accounts v1 sellers keep flipping
+     via 2b; both paths share one flip routine — an account is badged once.)
+     **Secret-visibility gotcha (THI-1814, API `2026-09-30.endive`):** a
+     create via `stripe v2 core event_destinations create` returns the
+     signing secret and URL **redacted** unless the request explicitly
+     passes
+     `include: ["webhook_endpoint.signing_secret", "webhook_endpoint.url"]`.
+     Without that parameter the secret is unretrievable later — the
+     destination has to be deleted and re-created — so pass `include` and
+     copy the `whsec_…` into `STRIPE_EVENT_DESTINATION_SECRET` in the same
+     step. (Dashboard-created destinations always display the secret.)
+   Event-list notes (A6, THI-1624):
+   - `transfer.paid` is deliberately NOT in either list: verified against
+     Stripe's own OpenAPI spec at the pinned API version
+     (2026-09-30.endive), it is no longer a subscribable event type — the
+     `enabled_events` enum for `POST /v1/webhook_endpoints` omits it. The
+     old runbook list named it in error;
+     `transfer.created`/`transfer.updated` carry the payout-landed signal.
+     The handler keeps a defensive `transfer.paid` alias so a
+     legacy-subscribed delivery is never dropped.
+   - `transfer.reversed` is platform-scoped (the platform creates the
+     transfer): it arrives on 2a and closes A3/A4's tracked reversal debt
+     (`order_events.transfer_reversed`).
+   - `payout.failed` (stuck seller payout → durable operator alert) is a
+     **connected-account** event: it only ever arrives on 2b. An unhandled
+     `payout.failed` is invisible money; keep it in the Connect list.
+   The app verifies each v1 delivery against the configured secrets in a fixed
+   order — `STRIPE_WEBHOOK_SECRET`, then `STRIPE_CONNECT_WEBHOOK_SECRET`,
+   then the two `_PREVIOUS` rotation twins — timing-safe per attempt, `400`
+   when all fail, and nothing is ever written on a bad signature. The two v1
+   secret families are also **class-bound** (THI-1711, spec
+   `docs/specs/webhook-secret-class-binding.md`): the platform family
+   (`STRIPE_WEBHOOK_SECRET(+_PREVIOUS)`) verifies only platform-class
+   deliveries (no top-level `account`), the Connect family
+   (`STRIPE_CONNECT_WEBHOOK_SECRET(+_PREVIOUS)`) only connect-class
+   deliveries (`account` set to `acct_…`). A signature that verifies but
+   violates the class is a forgery: final `400`, nothing written, a distinct
+   `class violation:` log line. Rotation twins inherit the binding, so each
+   family rotates independently; never configure the two families with the
+   same value — same-value misconfiguration turns connect-class deliveries
+   into loud `400`s (desired fail-closed). The rehearsal step covering the
+   binding is `stripe-live-rehearsal.md` in thingery/platform. The v2
+   endpoint verifies the same way against
+   `STRIPE_EVENT_DESTINATION_SECRET` (+ `_PREVIOUS`) using the SDK's v2
+   `parseEventNotification`; unset destination secret ⇒ the v2 endpoint
+   mounts as a fail-closed 503 stub.
 3. Recreate the app container (env changes need recreation, not rebuild):
-   `cd /opt/thingery && docker compose -f docker-compose.prod.yml up -d`
+   `cd /opt/thingery && docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d`
 4. Verify: boot log shows `(live mode)`; `curl -s https://thingery.dev/healthz`
    still `200`; a listing shows `payment_available: true` via the MCP order tools;
    the Stripe dashboard's webhook page shows signature-verified deliveries.
 
+**Stripe API version pin (A6, THI-1624).** `src/stripe.ts` constructs the
+Stripe client with an explicit `apiVersion` literal — `STRIPE_API_VERSION`
+(`"2026-09-30.endive"`, typed against the installed SDK v23's
+`Stripe.LatestApiVersion`), never the SDK's silent default. Upgrading the
+`stripe` npm package is a **deliberate act**: the build (and a CI guard test
+asserting pin == installed SDK version) fails until `STRIPE_API_VERSION` is
+re-confirmed against the new SDK. On any such upgrade: bump the pin, re-check
+the event list above against the new OpenAPI spec version, and re-run the
+test-mode rehearsal before deploy.
+
 **Seller onboarding.** Sellers complete Stripe Connect onboarding via the app's
 payout-setup flow once the platform account is live-enabled; `account.updated`
-webhook events flip `sellers.stripe_onboarded_at` when `transfers` capability is
-active. Confirm one seller onboarding before declaring live mode operational.
+deliveries on the **Connected accounts endpoint** (step 2b) flip
+`sellers.stripe_onboarded_at` for v1 accounts, and recipient-capability
+notifications on the **v2 event destination** (step 2c) flip it for Accounts v2
+recipient accounts (THI-1681) when `stripe_balance.stripe_transfers` is active —
+without the respective registration, a seller who finishes onboarding never
+becomes payout-ready. Confirm one seller onboarding (flag flips in `sellers`)
+before declaring live mode operational; the test-mode rehearsal step with its
+evidence checklist is `stripe-live-rehearsal.md` in thingery/platform (THI-571).
 
-**Payout verification (seller-borne fees — THI-374).** Under the board decision
-of 2026-10-27 (recorded via the THI-358 card `112e00aa` rejection) sellers bear
-the Stripe processing fee: the seller transfer is **gross − fee**
+**Payout verification (seller-borne fees).** Sellers bear the Stripe processing
+fee (ADR 0003 amendment): the seller transfer is **gross − fee**
 (`src/stripe.ts` `sellerNetTransferCents`), with the fee read at payout time
 from the PaymentIntent's latest-charge **balance transaction** (settlement
 source of truth). Expected €1 verification order: buyer pays €1.00, seller
@@ -771,29 +975,398 @@ that is a funding-setup signal (platform payout currency), not a code bug.
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the
 platform's exposure per refunded order is bounded by that fee.
 
+**Chargebacks on paid-out orders (THI-1611 A3).** A `charge.dispute.created` /
+`charge.dispute.closed` event for an order that is already terminal (`paid_out`,
+`refunded`, `cancelled`, `completed`) cannot change state (#22 sources from
+non-terminal states only) and is handled instead of dropped: every such event
+writes a durable `terminal_dispute` row to `order_events` and alerts the
+operator (alert kind `post_payout_chargeback`; `console.error` floor always,
+`operator.post_payout_chargeback.v1` email when `OPERATOR_ALERT_EMAIL` is set).
+On a paid-out order the recovery policy auto-attempts a full
+`transfers.createReversal` of the seller's transfer — Stripe lands it as a
+negative connected-account balance recovered from the seller's future earnings.
+Skipped when the representment was WON (the charge stood — the payout is
+legitimate), when the buyer was already refunded (`refund_id` set — a reversal
+on top would double-recover), or when there is no transfer. The attempt outcome
+is recorded on the order (`transfer_reversal` `order_events` row: `succeeded`,
+`already_reversed`, `failed`). A FAILED reversal escalates with its own alert
+(kind `reversal_failed`) — real money, not a log line: act via the Stripe
+dashboard (reverse the transfer manually / reconcile) and keep the seller's
+future payouts offset until the negative balance clears. If a dispute is later
+WON after a reversal pulled the payout back, compensate the seller with a
+manual Stripe-dashboard transfer — there is no re-release transition from
+`paid_out` by design.
+
 **Rollback (documented path back to the kill switch).** Comment out or remove the
 `STRIPE_*` lines in `/opt/thingery/.env`, then
-`cd /opt/thingery && docker compose -f docker-compose.prod.yml up -d`. The app
+`cd /opt/thingery && docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d`. The app
 returns to `payments_not_configured` (new orders are off-platform), the webhook
 endpoint returns to its 503 stub, and live-mode events stop verifying. Orders,
 payment intents, and payouts already created in Stripe **remain real** — a
 rollback stops new payments; it does not erase history or pending Connect
-payouts. Rolling forward again = restore the same three lines (or rotate keys and
-keep the old webhook secret in `STRIPE_WEBHOOK_SECRET_PREVIOUS` for zero-downtime
-verification).
+payouts. Rolling forward again = restore the same lines (or rotate secrets and
+keep the old values in `STRIPE_WEBHOOK_SECRET_PREVIOUS` /
+`STRIPE_CONNECT_WEBHOOK_SECRET_PREVIOUS` for zero-downtime verification — set
+the `_PREVIOUS` twin before swapping the current value, so deliveries signed
+with the old secret keep verifying during the switch).
 
-**Known gap.** No carrier (EasyPost) keys are configured on this deployment, so
+**Known gap.** No carrier keys are configured on this deployment, so
 `in_transit` orders cannot advance via carrier webhooks. Orders reach `delivered`
 via buyer `confirm_receipt` (state machine T6/T13) and payouts release via buyer
-`release_funds` (T17) or the dispute-window sweep (T16).
+`release_funds` (T17) or the dispute-window sweep (T16). Enabling a carrier:
+set `SHIPPING_PROVIDER` to exactly one of `easypost` / `shippo` plus that
+provider's `*_API_KEY` and `*_WEBHOOK_SECRET` (`*_WEBHOOK_SECRET_PREVIOUS`
+enables zero-downtime rotation), then restart. Keep Shippo in test mode
+(`shippo_test_` token) until a real production label and one production
+address-validate call have confirmed the wire field names; address verification
+stays advisory and failure-open the whole time (unconfigured provider →
+`not_checked`, no behavior change).
 
-## 6. LLM guard: provider balance/failure detection (THI-282)
+### 5.4 Item report review triage: enabling the board notification (THI-788 step 3)
 
-On 2026-10-21 the z.ai company account balance hit zero and prod chat failed
-silently for days (THI-276 audit): every inference call returned `429 code 1113
-"Insufficient balance"` and users saw a generic failure banner. The LLM guard
-makes that signature loud. It runs on the VPS as root cron every 5 minutes
-(`scripts/llm-guard.sh` in the repo is the source of truth):
+The report button (THI-788 step 2) writes item reports to the `reports` table.
+After each report INSERT commits, `src/report-review-notify.ts` POSTs one review
+task to the operator-configured triage endpoint and stores the returned task id
+in `reports.board_issue_ref`. Best-effort by design: one attempt, no in-process
+retry — a failure leaves the ref NULL and never fails the user's report.
+Delivery runs **off the report request path** (THI-1066): the notify is
+scheduled after COMMIT and the user's request returns immediately, so a slow
+triage endpoint cannot stall report filing — control-plane load spikes
+(measured ~30s under load) only risk the notify itself, not the report. The
+per-attempt budget is `REPORT_REVIEW_TIMEOUT_MS` (default 5000 ms, clamped to
+[100, 600000]; empty/invalid falls back to the default). Because the budget no
+longer taxes report latency, raise it to absorb spikes — e.g.
+`REPORT_REVIEW_TIMEOUT_MS=60000` rides out the observed 30s class. A timed-out
+or failed attempt leaves the ref NULL (recovery is the manual backfill below).
+The seam is **disabled unless BOTH** `REPORT_REVIEW_CREATE_URL`
+**and** `REPORT_REVIEW_API_TOKEN` are set; a deployment without them still
+records reports, just without triage tasks.
+
+Endpoint contract: `POST <REPORT_REVIEW_CREATE_URL>` with
+`Authorization: Bearer <REPORT_REVIEW_API_TOKEN>` and body
+`{ title, description, assigneeAgentId?, idempotencyKey }` (`idempotencyKey` =
+`report-review:<report id>`, replay-safe). A 2xx response whose JSON body
+carries a string `id` populates the ref. Redirects are a hard failure (the
+bearer token must never ride a 3xx) — configure the final URL directly. If the
+description carries an item link, set
+`REPORT_REVIEW_ITEM_URL_TEMPLATE=https://<your-domain>/item/{id}` (literal
+`{id}` placeholder). `REPORT_REVIEW_ASSIGNEE_ID` is passed through as
+`assigneeAgentId` when set (triage ownership is operator policy).
+
+**Reachability prerequisite.** The app container egresses through the host, so
+whatever network the endpoint lives on, the **VPS host** must reach it over
+HTTPS. If the endpoint is on a private overlay network (e.g. a WireGuard/
+Tailscale tailnet), join the overlay from the VPS, and prefer deterministic
+name resolution over changing host DNS: run the join with `--accept-dns=false`
+and pin the endpoint host in `/etc/hosts` to its overlay IP (idempotent one
+line). Containers do **not** inherit the host `/etc/hosts`, so also pin it for
+the app container via `REPORT_REVIEW_HOST_PIN=<endpoint-host>:<overlay-ip>` in
+the `.env` (compose `extra_hosts`; unset = no-op loopback pin). Verify from
+inside the app container — node resolves `/etc/hosts` via getaddrinfo:
+
+```bash
+node -e "require('dns').lookup('<endpoint-host>',(e,a)=>console.log(e||a))"
+```
+
+**Wiring (values only in the VPS `.env`, never in the repo):**
+
+```bash
+cd /opt/thingery
+printf '%s\n' 'REPORT_REVIEW_CREATE_URL=<endpoint URL>' \
+  'REPORT_REVIEW_API_TOKEN=<token>' \
+  'REPORT_REVIEW_ASSIGNEE_ID=<assignee id>' \
+  'REPORT_REVIEW_ITEM_URL_TEMPLATE=https://thingery.dev/item/{id}' \
+  'REPORT_REVIEW_TIMEOUT_MS=60000' >> .env
+# env changes need a container recreate, not a rebuild:
+docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d
+```
+
+**Verification (smoke per ops-smoke-policy.md — disposable account, deleted
+after the evidence is captured):** file one report on a test item → expect a
+review task created at the endpoint and `reports.board_issue_ref` non-NULL for
+that row (`docker exec $(docker ps -qf name=thingery-db) psql -U thingery -d
+thingery -c "SELECT id, board_issue_ref FROM reports ORDER BY created_at DESC
+LIMIT 1;"`); a duplicate report answers 409 friendly. Notify failures are
+logged by the app and silent to users (grep container logs for
+`review notification failed`).
+
+**Rollback / kill switch:** remove (or empty) either `REPORT_REVIEW_CREATE_URL`
+or `REPORT_REVIEW_API_TOKEN` in `.env`, then recreate the container — the seam
+returns to no-op; reports keep flowing and existing refs stay stored. Blast
+radius of the whole feature: the app container only (one outbound HTTPS call
+per new report; no schema, no ports, no Caddy/db changes).
+
+**Backfill sweep for missed notifies (THI-1068, spec §backfill of
+docs/specs/item-reports.md):** a 5-minute sweep retries open reports whose
+notify missed (`board_issue_ref` NULL — timeout abort, endpoint 5xx, process
+exit). Bounded: up to 8 attempts with exponential backoff (1 min doubling,
+cap 6 h); exhausted rows land in a visible dead-letter state instead of
+retrying forever. Reports older than `REPORT_REVIEW_MAX_AGE_HOURS` (default
+48, clamped to [1, 168] — the tracker retains idempotency keys 7 days, so the
+window stays inside it) are skipped terminally (`skipped:stale`) rather than
+triaged days late. Every retry POST rides the unchanged idempotency key
+`report-review:<report id>`, so the tracker's dedupe absorbs replays and a
+replay returns the existing task id. A 409 answer is terminal-success
+(`conflict:409`): the task exists but the answer carries no recoverable id.
+
+Dead-letter / skip inspection (the operational visibility surface):
+
+```bash
+docker exec $(docker ps -qf name=thingery-db) psql -U thingery -d thingery -c \
+  "SELECT review_notify_status, count(*), max(review_notify_last_error) AS last_error
+     FROM reports WHERE board_issue_ref IS NULL GROUP BY 1;"
+```
+
+Manual recovery of a dead-lettered row (after fixing the endpoint — the
+idempotency key makes the replay safe):
+
+```bash
+docker exec $(docker ps -qf name=thingery-db) psql -U thingery -d thingery -c \
+  "UPDATE reports SET review_notify_status='pending', review_notify_attempts=0,
+     review_notify_next_attempt_at=now() WHERE id='<report uuid>';"
+```
+
+The sweep claims nothing while the triage seam is disabled (URL/token unset),
+so the kill switch above also silences the backfill.
+
+### 5.5 Notifications Phase 2: bounce webhook + operator alert mailbox (THI-1048)
+
+Two dark-by-default knobs complete the notification stack. Both are passthrough
+env in `docker-compose.prod.yml`; **values live only in the VPS `.env`**.
+
+**1. `RESEND_WEBHOOK_SECRET` — bounce tracking.** While unset,
+`https://thingery.dev/api/webhooks/resend` answers fail-closed 503 and hard
+bounces are untracked (a dead address keeps being retried per notification,
+then dead-letters). When set, the endpoint verifies Resend's HMAC signature
+(`t=…,v1=…` over raw bytes, 5-min replay window) and on `email.bounced` or
+`email.complained` (THI-1486) suppresses the address (`sellers.email_bounced_at`
+— the general email-suppression timestamp, honored by the delivery sweep and
+verification re-arm; the per-row marker records which event fired) and skips
+its pending outbox rows — idempotent on redelivery (`src/webhooks-resend.ts`).
+
+**Wiring:** generate the secret server-side, put the SAME value in the app
+`.env` and in the Resend dashboard's webhook endpoint
+(`https://thingery.dev/api/webhooks/resend`, events `email.bounced`,
+`email.complained`):
+
+```bash
+cd /opt/thingery
+grep -q '^RESEND_WEBHOOK_SECRET=' .env || \
+  printf 'RESEND_WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+# then register the webhook in the Resend dashboard with the same value
+# (view it on the VPS: grep '^RESEND_WEBHOOK_SECRET=' .env), and:
+docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d app   # env changes recreate
+```
+
+**Verification:** `curl -i -X POST https://thingery.dev/api/webhooks/resend \
+-H 'content-type: application/json' -d '{}'` → **400** `signature verification
+failed` (a 503 means the secret is still unset). Real bounces/complaints log
+`[webhooks:resend] bounce|complaint suppressed: …` in the app container.
+
+**Rotating `RESEND_WEBHOOK_SECRET` (sub-runbook, THI-1420 — first executed
+2026-11-26).** Every future rotation of the webhook signing secret follows
+this runbook. Secret values live only in on-box shell variables — never
+echoed into chat, issues, logs, or docs; the runbook references variables,
+not literals.
+
+**Dashboard action only if the endpoint is registered.** Registering the
+endpoint in the Resend dashboard (URL + `email.bounced`/`email.complained`
+events + the signing secret — wiring above) is optional functional wiring
+(THI-1048 Phase-2). While the endpoint is unregistered, a rotation is pure
+on-box `.env` work — no dashboard action at all. If it **is** registered,
+rotate the dashboard's signing secret in the same sitting (per Resend's
+UI/docs there is no rotate button: delete + re-create the endpoint with the
+same URL and events, which issues a fresh secret). A short window where
+Resend signs new but the app still verifies old only costs retried webhook
+deliveries — bounce suppression is idempotent, zero data risk.
+
+**1. Backup first (THI-1363 / docs/security.md §5 — never a tree-local
+`.env.bak`):** timestamped copies of every stack's `.env` (prod, plus staging
+when it exists) into the dedicated backups directory outside the app tree
+(dir deploy-owned 0700, files 0600, keep the last ~10):
+
+```bash
+sudo mkdir -p -m 700 /opt/thingery-env-backups
+sudo chown deploy:deploy /opt/thingery-env-backups
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+sudo install -o deploy -g deploy -m 600 /opt/thingery/.env \
+  /opt/thingery-env-backups/env-pre-webhook-rotate-$ts
+[ -f /opt/thingery-staging/.env ] && \
+  sudo install -o deploy -g deploy -m 600 /opt/thingery-staging/.env \
+  /opt/thingery-env-backups/env-staging-pre-webhook-rotate-$ts
+```
+
+**2. Fresh value per stack:** `openssl rand -hex 32` (separate values for
+prod and staging), piped via **stdin** into an atomic line replacer so the
+value never appears in argv, stdout, or any transcript:
+
+```bash
+new=$(openssl rand -hex 32)            # lives only in this shell var
+printf '%s\n' "$new" | sudo sh -c '
+  IFS= read -r v                       # value arrives via stdin, never argv
+  cd /opt/thingery
+  tmp=$(mktemp .env.XXXXXX)            # same dir: the rename is atomic
+  v="$v" awk "/^RESEND_WEBHOOK_SECRET=/ { print \"RESEND_WEBHOOK_SECRET=\" ENVIRON[\"v\"]; next }
+              { print }" .env > "$tmp" &&
+  chown --reference=.env "$tmp" && chmod --reference=.env "$tmp" && mv "$tmp" .env ||
+  { rm -f "$tmp"; exit 1; }'
+unset new
+```
+
+The `RESEND_WEBHOOK_SECRET=` line must already exist (initial wiring above);
+the replacer swaps the value byte-exactly while preserving owner and mode,
+and any failure (awk, chown, chmod, or mv) exits non-zero with the temp
+removed and `.env` untouched — the step-4 NEW→200 probe remains the
+decisive check.
+For a **down** staging stack, replace its file value the same way — never
+force the stack up just for a rotation.
+
+**3. Recreate prod** (env change → recreate, not rebuild):
+
+```bash
+cd /opt/thingery && sudo docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d
+```
+
+Over non-TTY SSH the client can time out while compose still finishes
+server-side — verify the recreate by container start time, never by client
+exit code:
+
+```bash
+sudo docker inspect $(docker ps -qf name=thingery-app) \
+  --format '{{.State.StartedAt}}'
+```
+
+**4. Verify (zero-DB-write probe battery — `email.sent` is deliberately not a
+bounce → 200 with no DB writes; behavior pinned by `tests/webhooks-resend.test.ts`).**
+Run on the box, where both values live; print HTTP codes only:
+
+```bash
+body='{"type":"email.sent"}'; t=$(date +%s)
+sig(){ printf '%s.%s' "$t" "$body" | openssl dgst -sha256 -hmac "$1" -binary | base64; }
+OLD=$(sudo awk -F= '$1=="RESEND_WEBHOOK_SECRET"{print $2}' \
+      /opt/thingery-env-backups/env-pre-webhook-rotate-<ts> | tr -d '\r')
+NEW=$(sudo awk -F= '$1=="RESEND_WEBHOOK_SECRET"{print $2}' /opt/thingery/.env | tr -d '\r')
+
+curl -s -o /dev/null -w 'unsigned -> %{http_code}\n' -X POST \
+  https://thingery.dev/api/webhooks/resend \
+  -H 'content-type: application/json' -d "$body"
+curl -s -o /dev/null -w 'OLD     -> %{http_code}\n' -X POST \
+  https://thingery.dev/api/webhooks/resend -H 'content-type: application/json' \
+  -H "resend-signature: t=$t,v1=$(sig "$OLD")" -d "$body"
+curl -s -o /dev/null -w 'NEW     -> %{http_code}\n' -X POST \
+  https://thingery.dev/api/webhooks/resend -H 'content-type: application/json' \
+  -H "resend-signature: t=$t,v1=$(sig "$NEW")" -d "$body"
+curl -s -o /dev/null -w 'healthz -> %{http_code}\n' https://thingery.dev/healthz
+```
+
+Expected: unsigned → **400** (a 503 means the secret is unset — rollback);
+OLD → **400** `signature verification failed` — the retired value no longer
+authenticates anything, the actual point of the exercise; NEW → **200**
+`{"ok":true,"ignored":"email.sent"}`; `/healthz` → **200**. Then confirm a
+clean boot (no fail-closed mailer errors in `docker logs` since the recreate)
+and abuse counts still zero — proof that no forged bounce slipped through
+before or during the rotation:
+
+```bash
+docker exec $(docker ps -qf name=thingery-db) psql -U thingery -d thingery -tAc \
+  "SELECT count(*) FROM sellers WHERE email_bounced_at IS NOT NULL"
+docker exec $(docker ps -qf name=thingery-db) psql -U thingery -d thingery -tAc \
+  "SELECT count(*) FROM email_outbox WHERE last_error IN ('skipped:bounced','skipped:complained')"
+```
+
+**Rollback:** restore the old line from the timestamped backup via the same
+atomic replace (read the old value into a shell var from the backup file),
+then recreate the app. Blast radius: the app container (a full `up -d` pass
+may also recreate caddy on a config-hash change); no schema, no ports, no db
+changes.
+
+**2. `OPERATOR_ALERT_EMAIL` — operator alert mailbox.** While unset,
+dead-letter and sweep anomaly alerts (stuck money, stale disputes, dead
+letters) only hit container logs. When set, `src/notify/operator.ts` plans
+deduped `operator.*` outbox rows to that mailbox — delivered by the ordinary
+delivery sweep (so they only send while email sending is enabled; at-most-once
+per subject). The address is not validated by the app: point it at a mailbox
+that exists, or its first bounce will suppress it like any other address.
+
+**Wiring:** append `OPERATOR_ALERT_EMAIL=<mailbox>` to the VPS `.env`, recreate
+the app container (same command as above).
+
+**Verification:** presence-only — `docker compose -f docker-compose.prod.yml -f
+/opt/thingery-web/docker-compose.web.yml exec app printenv OPERATOR_ALERT_EMAIL
+>/dev/null && echo set`. First alert
+lands as an `operator.*` row in `email_outbox` and sends with the sweep.
+
+**Rollback:** unset either variable in `.env` + recreate — webhook returns to
+the 503 stub (Resend retries, then disables the endpoint), alerts return to
+log-only. Blast radius: the app container only (inbound webhook route already
+proxied by Caddy; no schema, no ports, no db changes).
+
+**3. `REPORT_ALERT_EMAIL` — item-report alias mailbox (THI-1451).** While
+unset, item reports stay log-only (DB row + triage task, no email). When set,
+each committed item report also plans one deduped account-less
+`ops.item_reported.v1` outbox row (`dedupe_key report:{id}` — at-most-once
+per report, ever) to that mailbox, delivered by the ordinary delivery sweep
+past the verified-recipient gate (the alias is internal mail, not account
+mail). Bodies are PII-minimal: report id, item URL, reason slug, timestamp —
+never the motivation free-text. Same address guidance as
+`OPERATOR_ALERT_EMAIL`: point it at a mailbox that exists (Thingery's own
+deployment uses the `report@thingery.dev` alias). Review reports are not
+mirrored — scope is item reports.
+
+**Wiring:** append `REPORT_ALERT_EMAIL=<mailbox>` to the VPS `.env`, recreate
+the app container (same command as above).
+
+**Verification:** submit an item report, then check `email_outbox` for the
+`ops.item_reported.v1` row (`dedupe_key = report:<id>`) and the sweep log for
+its `sent` transition; the triage task still fires unchanged (independent
+path).
+
+**Rollback:** unset the variable in `.env` + recreate — reports return to
+row + triage only, no email. Blast radius: the app container only (one
+compose passthrough; no schema, no ports, no db changes).
+
+### 5.6 Deploy blocked: "Not possible to fast-forward, aborting" (THI-1364)
+
+The deploy wrapper runs `git pull --ff-only` (§5.0), so every deploy fails with
+`fatal: Not possible to fast-forward, aborting.` when `/opt/thingery`'s local
+history has diverged from `origin/main` — typically after a main history
+rewrite. The code is fine; the checkout is just stranded, and the workflow
+stays red until it is realigned.
+
+**Recovery (verified working, THI-1362).** On the VPS, run as the **deploy
+user** — the tree is deploy-owned, and `sudo -u deploy` also sidesteps git's
+root `safe.directory` guard. First fetch and inspect:
+
+```bash
+sudo -u deploy bash -c 'cd /opt/thingery && git fetch origin && git status --porcelain'
+```
+
+Proceed **only if the tracked tree is clean**. Untracked files (`.env`,
+`.env.bak-*`, other local-only material) are untouched by the reset; a
+*tracked* modification must be explained before continuing. Then hard-align
+the checkout and re-deploy via the workflow's manual trigger (operator
+machine, needs `gh` + repo access):
+
+```bash
+sudo -u deploy bash -c 'cd /opt/thingery && git reset --hard origin/main'
+gh workflow run deploy.yml --repo thingery/thingery
+```
+
+Verify as for any deploy: the workflow log shows the
+`thingery-deploy: done at <sha>` marker (§5.0) with `<sha>` matching
+`origin/main`, then `/healthz` reports the same commit. Rollback path is
+inherent — the reset only moves to already-published main history and the
+re-deploy is the standard wrapper steps (schema apply is idempotent; blast
+radius: db + app + Caddy exactly as any deploy).
+
+## 6. LLM guard: provider balance/failure detection
+
+If the LLM provider account balance hits zero, chat fails SILENTLY without a
+guard: every inference call returns a 429 "Insufficient balance" signature and
+users only see a generic failure banner — an incident of exactly this shape
+(balance exhausted for days before anyone noticed) is why this guard exists.
+The LLM guard makes that signature loud. It runs on the VPS as root cron every
+5 minutes (`scripts/llm-guard.sh` in the repo is the source of truth):
 
 1. **Probe**: one 1-token chat completion against the **same** endpoint, model
    and key the app container uses (read from the running container's env — the
@@ -807,12 +1380,11 @@ makes that signature loud. It runs on the VPS as root cron every 5 minutes
    alert per class on first occurrence, at most one reminder per 24 h while the
    failure persists, one recovery line when health returns. Never per-request.
    The current state is always readable in `/var/lib/thingery-llm-guard/status`
-   (that file is what the 2×/day "Prod LLM guard alert" Paperclip routine reads
-   when it wakes DevOps; alert → escalate to CEO per the recharge decision tree,
-   THI-279).
+   (that status file is what a periodic alerting routine should read; route
+   balance-exhaustion alerts to whoever owns provider account recharging).
 4. **Optional push**: if `ROUTINE_WEBHOOK_URL` is set in
    `/etc/thingery-llm-guard.env`, each alert/recovery is also POSTed there
-   (Paperclip routine webhook or any alert endpoint). No-op with a log line
+   (routine webhook or any alert endpoint). No-op with a log line
    until configured — same posture as the offsite push in `thingery-backup`.
 
 ### Install (on the VPS, one-time)
@@ -831,8 +1403,9 @@ sudo crontab -e   # add:
 # */5 * * * * /usr/local/bin/thingery-llm-guard >> /var/log/thingery-llm-guard.log 2>&1
 ```
 
-Cost note: a healthy probe consumes ~1 completion token of `glm-5.3-flash`
-every 5 minutes (≈ 288 tiny calls/day, negligible; rejected calls cost nothing).
+Cost note: a healthy probe consumes ~1 completion token of the configured
+probe model every 5 minutes (≈ 288 tiny calls/day, negligible; rejected calls
+cost nothing).
 
 ### Verify / drill (any time)
 
@@ -849,10 +1422,10 @@ alert is visible in the log and (if configured) the webhook, marked `test:true`.
 **Rollback:** comment the crontab line (detection stops; nothing else depends on
 it). The script reads but never modifies app/db/Caddy state.
 
-## 6b. Daily sprint metrics snapshot (THI-394)
+## 6b. Daily metrics snapshot
 
 `scripts/daily-metrics.sh` (source of truth; see `docs/metrics.md`) aggregates
-the sprint's three numbers — activation, search success, listing funnel — from
+the three funnel numbers — activation, search success, listing funnel — from
 app-container analytics lines + read-only SQL, prints a 4-line summary, and
 writes `metrics/daily-YYYY-MM-DD.json` (counts only, no PII). Snapshots are the
 durable record because container logs rotate (§7).
@@ -863,7 +1436,7 @@ place; it needs no copy in `/usr/local/bin`). Dependency: `jq`
 
 ```bash
 sudo tee /etc/cron.d/thingery-daily-metrics >/dev/null <<'CRON'
-# THI-394: daily sprint metrics snapshot (00:10 UTC). Read-only; writes /opt/thingery/metrics/.
+# daily metrics snapshot (00:10 UTC). Read-only; writes /opt/thingery/metrics/.
 10 0 * * * deploy cd /opt/thingery && scripts/daily-metrics.sh >> /var/log/thingery-daily-metrics.log 2>&1
 CRON
 sudo chmod 644 /etc/cron.d/thingery-daily-metrics
@@ -873,36 +1446,121 @@ sudo touch /var/log/thingery-daily-metrics.log && sudo chown deploy:deploy /var/
 (`deploy` owns `/opt/thingery` and is in the `docker` group — same posture as
 the deploy flow in §5.)
 
+Since THI-1730 the app-log source is the host journal (§7), which is
+`systemd-journal`-group-readable only — grant the cron user read access.
+(Observed missing on the VPS 2026-11-26: the script silently returned zero
+app-line metrics while running fine as `deploy` — verify this step or the
+snapshot is counts-of-zero.)
+
+```bash
+sudo usermod -aG systemd-journal deploy   # applied on the VPS 2026-11-26
+sudo -u deploy journalctl -t thingery-app --since -30m | tail -2   # verify: app lines appear
+```
+
 **Verify:** `scripts/daily-metrics.sh` from `/opt/thingery` (expect a summary
 block + a file under `metrics/`), then `tail -1 /var/log/thingery-daily-metrics.log`
 the next day. Read any snapshot with
 `cat /opt/thingery/metrics/daily-*.json | jq .`
 
+Every summary line includes a `synthetic:` strip (sellers / open items /
+active items — organic-only exclusion per `scripts/synthetic-sellers.sql`,
+docs/ops-smoke-policy.md "Audit"). Nonzero synthetic **items** mean an ops
+fixture outlived its run and one may be publicly browsable: sweep identities
+with `scripts/check-fixture-leaks.sh`, take the items down same-day
+(moderation-runbook §2/§4), and file a scoped cleanup task — never silently
+delete (policy rule 4).
+
 **Rollback:** `sudo rm /etc/cron.d/thingery-daily-metrics` — collection stops;
 existing snapshots stay. The script only reads containers/DB and writes under
 `metrics/`; it never mutates app or Caddy state.
 
+## 6c. Weekly docker builder prune
+
+Every image build (deploys rebuild the app image — §5) leaves daemon-global
+build cache behind, and it grows without bound: on a small VPS it can quietly
+eat gigabytes between `df -h` checks (§8). Bound it with a weekly prune of
+**build cache only**:
+
+```bash
+sudo tee /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
+# weekly build-cache prune (Sunday 04:47 UTC). docker builder prune touches
+# ONLY build-cache records — never images, containers, or volumes — and is a
+# no-op (Total: 0B, exit 0) when there is nothing to reclaim.
+47 4 * * 0 deploy docker builder prune -f >> /var/log/thingery-docker-prune.log 2>&1
+CRON
+sudo chmod 644 /etc/cron.d/thingery-docker-prune
+sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/log/thingery-docker-prune.log
+```
+
+(`deploy` is in the `docker` group — same posture as §6b. The build cache is
+daemon-global, so any docker-group user can prune it; no root needed.)
+
+Why `docker builder prune` and not `docker system prune`: the latter also
+removes stopped containers, unused networks, and dangling images — including
+the previous release image you keep for rollback — and its `--volumes` variant
+goes further still. `builder prune` has exactly one target: build-cache
+records. Named/tagged images, running containers, and volumes are untouched, so
+rollbacks and data survive every run.
+
+**Verify / drill** (any time; a manual run is safe and idempotent):
+
+```bash
+docker builder df          # cache size before
+docker builder prune -f    # run 1: per-record lines + Total reclaimed
+docker builder prune -f    # run 2, immediately: Total: 0B, exit 0 — idempotent
+docker volume ls && docker images   # unchanged by the runs above
+df -h /                    # Avail grew by ~the reclaimed size
+```
+
+**Rollback:** `sudo rm /etc/cron.d/thingery-docker-prune` — the prune stops and
+the next rebuild starts filling the cache again; nothing else depends on it.
+
 ## 7. Logs: Caddy access log + container output
 
-THI-312: every container's stdout/stderr goes to Docker's `json-file` driver with
-rotation (`max-size: 10m`, `max-file: 3` per service — `docker-compose.prod.yml`),
-and the Caddyfile has an access-log directive (`log` in the `thingery.dev` site
-block), so each request logs client IP, method, path, status, and User-Agent as one
-JSON line.
+THI-312: container stdout/stderr stays on disk; THI-1330 extends that across deploy
+**recreates**. The `app` service logs to the host's persistent systemd journal
+(`logging: driver: journald`, `tag: thingery-app` in `docker-compose.prod.yml`) —
+journal entries are keyed per-message, not per-container, so they survive the
+countless `thingery-app-1` recreations an auto-deploy performs. `db`, `caddy`, and
+the `web` overlay services keep the `json-file` driver with rotation
+(`max-size: 10m`, `max-file: 3` per service). The Caddyfile has an access-log
+directive (`log` in the `thingery.dev` site block), so each request logs client IP,
+method, path, status, and User-Agent as one JSON line.
 
 - **Read them:**
-  `docker compose -f docker-compose.prod.yml logs caddy` (access log) and
-  `... logs app` (startup + security events). `-f` follows, `--since 1h` limits.
-- **Survives restarts:** a `docker compose restart`, a crash, or a VPS reboot keeps
-  the same container and its log file (`restart: unless-stopped` reuses the
-  container). A *recreate* (deploy or compose/config change) starts a fresh log
-  file — the nightly DB backups remain the durable record of state; these logs are
-  for operational debugging, not an audit trail.
-- **Bounded disk:** at most 3 × 10 MB per service — no disk-fill risk on the small
-  VPS disk.
+  `docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml logs caddy` (access log),
+  `... logs app` or `docker logs thingery-app-1` (app — running container only), and
+  `sudo journalctl -t thingery-app` (app — full history). `-f` follows,
+  `--since -1h` / `--since "2026-11-23 22:30" --until "2026-11-24 06:10"` limit.
+  (Note the leading dash on relative spans: journalctl parses `--since -168h`,
+  but fails `--since 168h` with "Failed to parse timestamp" — docker's
+  `--since 168h` is the opposite convention.)
+- **Survives restarts and recreates (app, THI-1330):** restarts, crashes, VPS
+  reboots, *and* deploy-driven recreates all keep app logs readable — the journal is
+  written by the host daemon and outlives every container. Query a pre-deploy window
+  even after the old container is gone:
+  `sudo journalctl -t thingery-app --since ... --until ...`.
+  (`CONTAINER_NAME=thingery-app-1` / `CONTAINER_ID_FULL=<id>` filters also work, as
+  does `journalctl CONTAINER_NAME=... -f`.) `db`/`caddy` keep the THI-312 caveat:
+  same-container restarts preserve their `json-file` logs; a recreate starts a
+  fresh log file — nightly DB backups remain the durable record of state.
+- **Bounded disk (app):** app stdout is small in practice (~0.4 MB/day observed;
+  0.63 MB/day re-measured 2026-11-26 — ~6 MB/day is the whole-journal intake,
+  so the 200M cap is roughly a month of headroom), and the journal is capped by
+  the installed drop-in
+  `/etc/systemd/journald.conf.d/thingery.conf` (`SystemMaxUse=200M`; install
+  step in the platform deploy docs) — without it the default is ≤10% of the
+  filesystem, stopping at 15% free. `journalctl --disk-usage` shows the total,
+  `sudo journalctl --vacuum-size=500M`
+  shrinks it on demand. Note journald applies rate limiting (~10k messages/30s);
+  a pathological app burst would be sampled, not dropped silently — look for
+  "Suppressed" lines. `json-file` services stay bounded at 3 × 10 MB each.
+  Coverage boundary: app entries begin at the THI-1330 driver deploy
+  (2026-11-24 07:19 UTC on the VPS) — trailing-7d app-log metrics reach back
+  only that far, not to the vacuum cap.
 - **Confidentiality:** access lines contain client IPs and user agents — operator
-  data, not public data. Do not paste raw access logs into public issues; strip IPs
-  first.
+  data, not public data. The journal is root/`systemd-journal`-group-readable only.
+  Do not paste raw access logs into public issues; strip IPs first.
 
 ## 8. Scaling later
 
@@ -910,4 +1568,5 @@ JSON line.
 - Managed database: change `DATABASE_URL`, done.
 - Watch disk: `df -h` — item images are blobs stored in the app container's
   `/app/uploads` (nightly backup in section 4), so disk grows with uploads;
-  the DB itself stays small.
+  the DB itself stays small. Build cache grows with every rebuild too — bound
+  it with the weekly prune cron (§6c).

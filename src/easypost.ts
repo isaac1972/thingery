@@ -12,15 +12,35 @@
 // can retry via a tracking correction, §2.3 #23).
 
 import { envValue } from "./config.js";
+import crypto from "node:crypto";
+import {
+  ProviderError,
+  pickRate,
+  type BoughtLabel,
+  type ProviderAddress,
+  type ProviderShipmentInput,
+  type ShipmentRate,
+} from "./shipping/provider.js";
+
+// THI-1246: this module is now the EasyPost TRANSPORT behind the
+// ShippingProvider interface (src/shipping/provider.ts, adapter in
+// src/shipping/easypost-adapter.ts). All EasyPost-specific wire behavior
+// (auth, endpoints, error mapping, signature scheme) stays here so later
+// providers never touch the order flow or ingest route.
 
 export interface TrackerRef {
-  id: string; // EasyPost tracker id ("trk_…"), unique per registration
+  id: string; // provider tracker id (EasyPost "trk_…"), unique per registration —
+  // structurally identical to shipping/provider.ts TrackerRef
 }
 
 export interface EasyPostOptions {
   apiKey?: string; // default: EASYPOST_API_KEY (empty = unset, F1)
   baseUrl?: string;
   fetchImpl?: typeof fetch; // test seam
+  /** Abort the request after this many ms. Unset → no timeout
+   *  (existing label/tracker behavior; address verification lives in
+   *  src/sendcloud.ts, which carries its own ≤3s deadline). */
+  timeoutMs?: number;
 }
 
 /**
@@ -102,6 +122,10 @@ export interface CreateEasyPostShipmentInput {
   fromAddress: EasyPostAddressInput; // seller-supplied, not persisted
   weightGrams: number; // listing estimate or seller override
   dimensionsMm?: { length: number; width: number; height: number };
+  /** Seam parity with ProviderShipmentInput (THI-1827). Accepted and
+   *  IGNORED: EasyPost does not require sender contact and its wire payload
+   *  must stay byte-identical — the field is never read below. */
+  senderContact?: { email?: string; phone?: string };
 }
 
 /** The bought label — exactly what PR-B persists on the order
@@ -119,22 +143,51 @@ export interface EasyPostBoughtLabel {
 }
 
 /** Non-2xx EasyPost response, with the provider's error code when present.
- *  Service layers map this onto their user-facing error codes. */
-export class EasyPostError extends Error {
-  readonly status: number;
-  readonly code: string | undefined;
-
+ *  A ProviderError (src/shipping/provider.ts) so service layers can catch
+ *  provider faults generically; message/status/code semantics unchanged. */
+export class EasyPostError extends ProviderError {
   constructor(what: string, status: number, code?: string) {
-    super(code ? `easypost ${what} failed: HTTP ${status} (${code})` : `easypost ${what} failed: HTTP ${status}`);
+    super(
+      code ? `easypost ${what} failed: HTTP ${status} (${code})` : `easypost ${what} failed: HTTP ${status}`,
+      status,
+      code,
+    );
     this.name = "EasyPostError";
-    this.status = status;
-    this.code = code;
   }
 }
 
 function basicAuthHeader(apiKey: string): string {
   // EasyPost HTTP basic auth: the API key is the username.
   return `Basic ${Buffer.from(`${apiKey}:`).toString("base64")}`;
+}
+
+const EASYPOST_SIG_PREFIX = "hmac-sha256-hex=";
+
+/**
+ * §5.3: timing-safe HMAC-SHA256 (hex) compare; catches the length-mismatch
+ * throw — both digests and header are attacker-controlled lengths.
+ * EasyPost sends `X-Hmac-Signature: hmac-sha256-hex=<hex>` and normalizes the
+ * webhook secret with Unicode NFKD before hashing; bare `<hex>` is also
+ * accepted so existing callers keep working. Moved here from
+ * src/webhooks-carrier.ts (THI-1246): EasyPost-specific wire detail owned by
+ * the transport; the ingest route reaches it via the ShippingProvider
+ * interface, and the old export path stays available via re-export.
+ */
+export function verifyEasyPostSignature(raw: Buffer, header: string, secret: string): boolean {
+  try {
+    const digest = Buffer.from(
+      crypto.createHmac("sha256", secret.normalize("NFKD")).update(raw).digest("hex"),
+      "utf8",
+    );
+    const normalized = header.trim().toLowerCase();
+    const hex = normalized.startsWith(EASYPOST_SIG_PREFIX)
+      ? normalized.slice(EASYPOST_SIG_PREFIX.length)
+      : normalized;
+    const provided = Buffer.from(hex, "utf8");
+    return digest.length === provided.length && crypto.timingSafeEqual(digest, provided);
+  } catch {
+    return false;
+  }
 }
 
 /** POSTs JSON to the EasyPost v2 API and maps error responses onto
@@ -144,10 +197,21 @@ async function easypostPostJson(
   body: unknown,
   opts: EasyPostOptions,
   what: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const url = `${opts.baseUrl ?? "https://api.easypost.com"}${path}`;
   const apiKey = opts.apiKey ?? envValue("EASYPOST_API_KEY");
   if (apiKey === undefined) throw new Error("easypost not configured"); // callers check first
+  // Optional deadline: an AbortController fired by setTimeout (unref'd so a
+  // hanging provider call never pins the process open). The rejection is an
+  // ordinary fetch failure — callers' existing catch paths apply.
+  let timer: NodeJS.Timeout | undefined;
+  const controller = opts.timeoutMs === undefined ? undefined : new AbortController();
+  if (controller && opts.timeoutMs) {
+    timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    timer.unref();
+  }
+  try {
   const res = await (opts.fetchImpl ?? fetch)(url, {
     method: "POST",
     headers: {
@@ -155,6 +219,7 @@ async function easypostPostJson(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
+    ...(controller ? { signal: controller.signal } : signal ? { signal } : {}),
   });
   if (!res.ok) {
     let code: string | undefined;
@@ -167,6 +232,9 @@ async function easypostPostJson(
     throw new EasyPostError(what, res.status, code);
   }
   return (await res.json()) as Record<string, unknown>;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // EasyPost parcel weights are ounces and dimensions inches — convert from
@@ -212,11 +280,16 @@ function parseRate(raw: unknown): EasyPostRate | null {
 
 /**
  * Creates a shipment and returns its quoted rates (no purchase happens
- * here). Returns null in degraded mode (key unset).
+ * here). Returns null in degraded mode (key unset). `signal` bounds the
+ * HTTP call — order-time quoting passes AbortSignal.timeout(
+ * SHIPPING_QUOTE_TIMEOUT_MS) (spec docs/specs/buyer-paid-shipping.md §2,
+ * carry-forward C3) so a hanging provider can never hold the caller's
+ * transaction; a timeout rejects (callers treat it as flat-mode fallback).
  */
 export async function createEasyPostShipment(
   input: CreateEasyPostShipmentInput,
   opts: EasyPostOptions = {},
+  signal?: AbortSignal,
 ): Promise<EasyPostShipment | null> {
   const apiKey = opts.apiKey ?? envValue("EASYPOST_API_KEY");
   if (apiKey === undefined) return null;
@@ -245,6 +318,7 @@ export async function createEasyPostShipment(
     },
     opts,
     "shipment creation",
+    signal,
   );
   const id = typeof body.id === "string" ? body.id : undefined;
   if (!id) throw new Error("easypost shipment creation failed: no shipment id");
@@ -311,16 +385,15 @@ export async function buyEasyPostLabel(
  * e.g. "DHL" matches "DHLExpress"). A preference that matches nothing
  * returns null — the caller errors rather than silently spending on a
  * carrier the seller did not ask for. Pure; no network, no key.
+ *
+ * THI-1246: selection is provider-independent, so the implementation lives
+ * in src/shipping/provider.ts (pickRate) and every provider selects
+ * identically. This wrapper keeps today's name/signature for callers+tests.
  */
 export function pickEasyPostRate(
   rates: readonly EasyPostRate[],
   carrierPreference?: string,
 ): EasyPostRate | null {
-  const want = carrierPreference?.trim().toLowerCase();
-  const eligible = want ? rates.filter((r) => r.carrier.toLowerCase().includes(want)) : rates;
-  let best: EasyPostRate | null = null;
-  for (const r of eligible) {
-    if (best === null || r.costCents < best.costCents) best = r;
-  }
-  return best;
+  return pickRate(rates, carrierPreference);
 }
+

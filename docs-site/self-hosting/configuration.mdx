@@ -16,7 +16,7 @@ Never commit `.env`.
 | `DATABASE_URL` | Postgres connection string. Required |
 | `PORT` | HTTP port. Default `3000` |
 | `PUBLIC_BASE_URL` | Base URL used in item links |
-| `SESSION_SECRET` | Signs login cookies. Generate one with `openssl rand -hex 32`; without it, logins reset on every restart |
+| `SESSION_SECRET` | Signs login cookies. Generate one with `openssl rand -hex 32`; without it, logins reset on every restart. Must be at least 32 characters for the admin UI |
 
 ## Search
 
@@ -31,8 +31,21 @@ The chat API (`POST /api/chat`) runs on a model you configure. The server ships 
 | Variable | Purpose |
 |---|---|
 | `LLM_API_URL`, `LLM_API_KEY`, `LLM_MODEL` | Any OpenAI-compatible chat completions endpoint. Leave the key empty to turn chat off; MCP and signup keep working |
+| `LLM_THINKING` | `disabled` turns off the model's hidden reasoning, for providers that accept `thinking` (GLM on z.ai): replies come faster. Leave it unset for other providers, which may reject the field |
 | `CHAT_TURNS_HOURLY_AUTHED`, `CHAT_TURNS_HOURLY_ANON` | Chat turns per hour, per account and per IP. Defaults `60` and `10` |
 | `CHAT_DAILY_TOKEN_BUDGET` | Daily token budget for the whole server. Default `2000000`; `0` removes it |
+
+## Item drafts
+
+`draft_listing` runs on the same kind of endpoint as chat. With neither `EXTRACTION_API_KEY` nor `LLM_API_KEY` set, the tool fails closed — every other tool keeps working.
+
+| Variable | Purpose |
+|---|---|
+| `EXTRACTION_API_URL`, `EXTRACTION_API_KEY`, `EXTRACTION_MODEL` | Any OpenAI-compatible chat completions endpoint used to turn a photo or one-line description into a listing draft. Falls back to the `LLM_*` chat variables when unset — point `EXTRACTION_*` at a different provider if your chat model can't take images |
+| `EXTRACTION_DAILY_CALL_CAP` | Deployment-wide draft calls per UTC day. Default `200`; `0` removes the cap |
+| `EXTRACTION_DAILY_TOKEN_BUDGET` | Deployment-wide daily token budget for drafts. Default `1000000`; `0` removes it |
+
+Drafts are rate-limited to 10 per seller per hour on top of these caps. Photos are metadata-stripped and downsampled before they reach the provider, and draft inputs are never stored — see the [selling guide](/guides/selling#draft-photo-privacy).
 
 ## OAuth
 
@@ -46,8 +59,12 @@ The chat API (`POST /api/chat`) runs on a model you configure. The server ships 
 | Variable | Purpose |
 |---|---|
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe Connect payments. With no key, orders run off-platform. With a key but no webhook secret, payments stay pending until the webhook is set up |
-| `EASYPOST_API_KEY`, `EASYPOST_WEBHOOK_SECRET` | Optional automatic carrier tracking. Without it, buyers confirm delivery |
-| `ADMIN_API_KEY` | Turns on the admin route for resolving disputes. Must be at least 32 characters |
+| `CARD_ONLY_MODE` | Hosted-platform commercial policy, off by default. `true` refuses new off-platform orders: `create_order` falls back to Stripe only, else the item is not orderable with a machine-readable reason (`payments_not_configured` / `seller_not_payout_ready` / `seller_country_not_allowed` / `free_item_not_orderable`) that `get_item` and `get_seller_summary` also surface. Existing off-platform orders finish normally — the gate is at creation only |
+| `SELLER_COUNTRY_ALLOWLIST` | With `CARD_ONLY_MODE=true`: comma-separated ISO 3166-1 alpha-2 codes of the seller payout countries allowed to take card orders (official ISO codes — Stripe reports the UK as `GB`). Invalid entries are dropped fail-closed with a boot error; unset with the flag on means every connected seller is country-blocked |
+| `EASYPOST_API_KEY`, `EASYPOST_WEBHOOK_SECRET` | Optional automatic carrier tracking and label purchase. With no key, sellers track and buy labels manually |
+| `SENDCLOUD_API_KEY`, `SENDCLOUD_VALIDATE_CARRIER_CODE` | Optional order-time and saved-address verification (Sendcloud v3 address validation — an advisory check when a shippable order is created or an address is saved; with either variable unset, no check runs and buyers see no suggestions). The API key is the basic-auth credential (`key:secret` pair, or a single token sent as the basic username); the carrier code must name a carrier available on the Sendcloud account. See docs/specs/order-address-verification.md |
+| `ADDRESS_VERIFICATION_DAILY_CAP` | Max order-time address checks per UTC day, platform-wide (default `1000`). `0` disables address verification entirely; orders then always proceed without a check |
+| `ADMIN_API_KEY` | At least 32 characters. With it (and a valid `SESSION_SECRET`), the admin UI at `/admin` serves the dispute queue and the reports moderation queue — open item reports, with suspend / delete / dismiss actions that also resolve the report and email the owner. See [docs/admin-ui.md](https://github.com/thingery/thingery/blob/main/docs/admin-ui.md) |
 
 ## Order windows
 

@@ -23,6 +23,34 @@ ALTER TABLE sellers ADD COLUMN IF NOT EXISTS password_hash TEXT;
 -- for that seller at once. Default 0 keeps seeded/existing sellers usable.
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS session_epoch INT NOT NULL DEFAULT 0;
 
+-- Email verification groundwork (THI-760 plan Phase 0 / THI-762; board-approved
+-- plan revision aad0e354). One accounts table (sellers) holds buyers and sellers
+-- alike, and `email` has never been verified (docs/security.md §4 H4): no
+-- notification email may ever be sent to an address that is unverified or NULL.
+-- Phase 0 lays the columns and mints the token only — nothing gates sending on
+-- email_verified_at yet (all sending arrives in later phases; this deploy is
+-- dark by construction). Additive, expand-only, idempotent:
+--   email_verified_at               set once, by consuming a valid token
+--   email_verification_token_hash   sha256 hex of the live single-use token;
+--                                   NULL when none is outstanding (also cleared
+--                                   on consumption — a reused token must fail)
+--   email_verification_expires_at   the live token's TTL anchor (48h,
+--                                   src/auth.ts). Extension of the plan's
+--                                   three-column list: its own acceptance
+--                                   criteria require expiring tokens, and the
+--                                   codebase convention for expiring single-use
+--                                   credentials is an explicit timestamp column
+--                                   (oauth_codes.expires_at) — noted in the PR.
+--   email_bounced_at                groundwork for Phase 1 bounce suppression
+--                                   (delivery sweep marks hard bounces and
+--                                   suppresses further sends); never set yet.
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS email_verification_token_hash TEXT;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS email_verification_expires_at TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS email_bounced_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS sellers_email_verification_token_hash_idx
+  ON sellers (email_verification_token_hash) WHERE email_verification_token_hash IS NOT NULL;
+
 -- API key hash at rest (security doc §6 H2 fix 1; THI-114 expand → THI-158
 -- contract). Fresh databases store only the sha256 hash. Legacy databases
 -- are migrated hash-before-drop so no seller key is ever invalidated:
@@ -74,6 +102,17 @@ CREATE TABLE IF NOT EXISTS categories (
   created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Two-level taxonomy (spec THI-734 / GH #218): departments (parent NULL) over
+-- leaves (parent = department name). Departments are assignable — parent NULL
+-- means "valid category in its own right, top of tree"; 'other' is parentless
+-- and childless (fallback leaf-dept). The FK guarantees a parent exists; the
+-- two-level invariant (a parent's parent is always NULL) is enforced by seed
+-- order and asserted by tests — no trigger (registry is code-owned, no runtime
+-- writer exists). aliases (D4): lowercase slug synonyms resolved to canonical
+-- at every write/read edge (e.g. trainers -> sneakers).
+ALTER TABLE categories ADD COLUMN IF NOT EXISTS parent TEXT REFERENCES categories(name);
+ALTER TABLE categories ADD COLUMN IF NOT EXISTS aliases TEXT[] NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS items (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   seller_id     UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
@@ -94,7 +133,7 @@ CREATE TABLE IF NOT EXISTS items (
   attributes    JSONB NOT NULL DEFAULT '{}'::jsonb,  -- category-specific fields (size, colorway,
                                                      -- ISBN, shutter_count, ...) — free-form
   status        TEXT NOT NULL DEFAULT 'active'
-                CHECK (status IN ('active','reserved','sold','deleted')),
+                CHECK (status IN ('active','stored','reserved','sold','deleted')),
   embedding     vector(1536),                  -- text-embedding-3-small by default
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -112,49 +151,229 @@ CREATE INDEX IF NOT EXISTS items_attributes_idx ON items USING gin (attributes j
 ALTER TABLE items ADD COLUMN IF NOT EXISTS shipping_price_cents INTEGER NOT NULL DEFAULT 0
                       CHECK (shipping_price_cents >= 0);
 
-INSERT INTO categories (name, description, attribute_definitions) VALUES
+-- Widen the items status CHECK with 'stored' (ADR 0010: owner-private inventory
+-- — "not currently for sale" without abusing 'deleted'). Idempotent widening
+-- block, the established orders_status_check pattern: databases created before
+-- this change carry the four-value inline CHECK, so drop/re-add when the
+-- existing constraint lacks the new value. Skipped when already widened.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'items_status_check'
+      AND conrelid = 'items'::regclass
+      AND pg_get_constraintdef(oid) NOT LIKE '%stored%'
+  ) THEN
+    ALTER TABLE items DROP CONSTRAINT items_status_check;
+    ALTER TABLE items ADD CONSTRAINT items_status_check
+      CHECK (status IN ('active','stored','reserved','sold','deleted'));
+  END IF;
+END $$;
+
+-- Widen the items status CHECK with 'suspended' (report-moderation spec PR 2:
+-- reversible moderation state — hidden from every public surface, listing
+-- preserved, restorable via /admin/items/:id/reinstate). Only the admin
+-- suspend/reinstate routes write it; the seller-side transition fence in
+-- src/items.ts rejects any seller move into or out of 'suspended'. Same
+-- idempotent widening pattern as the 'stored' block above: databases created
+-- after that widening carry the five-value CHECK, so drop/re-add when the
+-- existing constraint lacks the new value. Skipped when already widened.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'items_status_check'
+      AND conrelid = 'items'::regclass
+      AND pg_get_constraintdef(oid) NOT LIKE '%suspended%'
+  ) THEN
+    ALTER TABLE items DROP CONSTRAINT items_status_check;
+    ALTER TABLE items ADD CONSTRAINT items_status_check
+      CHECK (status IN ('active','stored','reserved','sold','deleted','suspended'));
+  END IF;
+END $$;
+
+-- Registry as code (THI-734 D7): the seed CONVERGES the registry to schema.sql
+-- on every apply — description, attribute_definitions, parent and aliases are
+-- updated in place (created_at untouched). This replaces ON CONFLICT DO
+-- NOTHING, under which shipped registry edits never reached an existing
+-- database (latent bug, spec §1). The registry has no admin write path, so
+-- convergence cannot clobber runtime state; self-hosted hand-edits are a
+-- documented behavior change (spec §5.6, release-noted in PR 3).
+--
+-- Taxonomy content (THI-736 / PR 2, spec §5.1–5.3): 29 rows — 7 departments
+-- over 21 leaves, plus parentless and childless 'other' as the fallback
+-- leaf-dept. All 14 legacy slugs keep their names and attribute definitions
+-- (D3); new leaves and facet attributes (department enum on the fashion rows,
+-- size_letter on clothing) are purely additive (D6). Departments are inserted
+-- BEFORE leaves so per-row FK checks on parent succeed inside this one
+-- statement (spec §4.1); the wrapper SELECT keeps the VALUES block untouched
+-- for review. Aliases per §5.3: sneakers←trainers; baby←stroller, pram;
+-- accessories←jewelry; phones←smartphone; computers←laptop; music←vinyl,
+-- records.
+INSERT INTO categories (name, description, attribute_definitions, parent, aliases)
+SELECT s.name, s.description, s.attribute_definitions::jsonb, s.parent::text, s.aliases::text[]
+FROM (
+  VALUES
+  -- Departments (parent NULL — assignable in their own right; 'other' is the
+  -- parentless, childless fallback leaf-dept).
+  ('fashion', 'Clothing, footwear, bags, accessories, beauty (leaf unspecified)',
+   '[{"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   NULL::text, '{}'::text[]),
+  ('kids', 'Baby and kids: gear, clothing, toys (leaf unspecified)', '[]',
+   NULL::text, '{}'::text[]),
+  ('electronics', 'Consumer electronics (misc; see phones, computers, cameras, games, pc-components, networking, nas)',
+   '[{"key":"model","type":"string","description":"Model name/number"},
+     {"key":"warranty_months","type":"number"}]',
+   NULL::text, '{}'::text[]),
+  ('home', 'Furniture and household (incl. appliances; DIY/garden → tools)',
+   '[{"key":"material","type":"string"},
+     {"key":"color","type":"string"}]',
+   NULL::text, '{}'::text[]),
+  ('media', 'Books and recorded media (leaf unspecified)', '[]',
+   NULL::text, '{}'::text[]),
+  ('hobbies', 'Collectibles, tabletop games, instruments (leaf unspecified)', '[]',
+   NULL::text, '{}'::text[]),
+  ('sports', 'Sports and outdoor gear (bikes → bikes)',
+   '[{"key":"sport","type":"string"}]',
+   NULL::text, '{}'::text[]),
+  ('other', 'Everything else (fallback)', '[]',
+   NULL::text, '{}'::text[]),
+  -- fashion leaves
+  ('clothing', 'Clothes; sizes: size_letter or free-text size',
+   '[{"key":"size","type":"string","required":true,"description":"e.g. M, 42, One Size"},
+     {"key":"size_letter","type":"string","enum":["XS","S","M","L","XL","XXL"],"description":"letter size; use with or instead of free-text size"},
+     {"key":"material","type":"string"},
+     {"key":"color","type":"string"},
+     {"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   'fashion', '{}'::text[]),
+  ('shoes', 'Non-sneaker footwear',
+   '[{"key":"size_eu","type":"number","required":true,"description":"EU shoe size"},
+     {"key":"material","type":"string"},
+     {"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   'fashion', '{}'::text[]),
   ('sneakers', 'Trainers and sneakers',
    '[{"key":"size_eu","type":"number","required":true,"description":"EU shoe size, e.g. 43"},
      {"key":"colorway","type":"string","description":"e.g. white/grey"},
-     {"key":"has_original_box","type":"boolean"}]'),
-  ('shoes', 'Non-sneaker footwear',
-   '[{"key":"size_eu","type":"number","required":true,"description":"EU shoe size"},
-     {"key":"material","type":"string"}]'),
-  ('clothing', 'Clothes and accessories',
-   '[{"key":"size","type":"string","required":true,"description":"e.g. M, 42, One Size"},
-     {"key":"material","type":"string"},
-     {"key":"color","type":"string"}]'),
-  ('electronics', 'Consumer electronics',
-   '[{"key":"model","type":"string","description":"Model name/number"},
-     {"key":"warranty_months","type":"number"}]'),
+     {"key":"has_original_box","type":"boolean"},
+     {"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   'fashion', '{"trainers"}'::text[]),
+  ('bags', 'Handbags, backpacks, luggage',
+   '[{"key":"material","type":"string"},
+     {"key":"color","type":"string"},
+     {"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   'fashion', '{}'::text[]),
+  ('accessories', 'Jewellery, watches, belts, sunglasses, scarves',
+   '[{"key":"type","type":"string","enum":["jewellery","watch","belt","sunglasses","scarf","other"]},
+     {"key":"department","type":"string","enum":["women","men","unisex","kids"],"description":"who the item is for"}]',
+   'fashion', '{"jewelry"}'::text[]),
+  ('beauty', 'Makeup, skincare, fragrance',
+   '[{"key":"type","type":"string","enum":["makeup","skincare","fragrance","haircare","other"]}]',
+   'fashion', '{}'::text[]),
+  -- kids leaves
+  ('baby', 'Pushchairs, car seats, nursery',
+   '[{"key":"type","type":"string","enum":["pushchair","car_seat","nursery","other"]}]',
+   'kids', '{"stroller","pram"}'::text[]),
+  ('kids-clothing', 'Children''s clothing; size in years or height (e.g. 6Y, 104)',
+   '[{"key":"size","type":"string","required":true,"description":"age or height size, e.g. 6Y, 104"},
+     {"key":"color","type":"string"}]',
+   'kids', '{}'::text[]),
+  ('toys', 'Toys and playthings (tabletop games → board-games)',
+   '[{"key":"age_range","type":"string","description":"e.g. 6+, 12+"}]',
+   'kids', '{}'::text[]),
+  -- electronics leaves
   ('phones', 'Mobile phones',
    '[{"key":"model","type":"string","required":true},
      {"key":"storage_gb","type":"number"},
-     {"key":"battery_health_pct","type":"number"}]'),
+     {"key":"battery_health_pct","type":"number"}]',
+   'electronics', '{"smartphone"}'::text[]),
   ('computers', 'Laptops and desktops',
    '[{"key":"model","type":"string","required":true},
+     {"key":"cpu_model","type":"string","description":"e.g. Ryzen 7 5800X, i5-12400"},
+     {"key":"cpu_socket","type":"string","description":"socket, e.g. AM4, AM5, LGA1700"},
      {"key":"ram_gb","type":"number"},
-     {"key":"storage_gb","type":"number"}]'),
-  ('games', 'Video games and consoles',
-   '[{"key":"platform","type":"string","enum":["nintendo_switch","ps4","ps5","xbox_one","xbox_series","pc","other"],"required":true}]'),
+     {"key":"ram_type","type":"string","enum":["ddr3","ddr4","ddr5","other"]},
+     {"key":"ram_speed_mhz","type":"number","description":"rated memory speed, e.g. 3200"},
+     {"key":"storage_gb","type":"number"},
+     {"key":"storage_type","type":"string","enum":["nvme","ssd","hdd","emmc","other"]},
+     {"key":"gpu_model","type":"string","description":"dedicated GPU model, if any"},
+     {"key":"form_factor","type":"string","enum":["tower","desktop","sff","all_in_one","rack","laptop","other"]},
+     {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount chassis"}]',
+   'electronics', '{"laptop"}'::text[]),
+  ('cameras', 'Cameras, lenses, drones',
+   '[{"key":"model","type":"string"},
+     {"key":"shutter_count","type":"number"}]',
+   'electronics', '{}'::text[]),
+  ('games', 'Video games and consoles (tabletop → board-games)',
+   '[{"key":"platform","type":"string","enum":["nintendo_switch","ps4","ps5","xbox_one","xbox_series","pc","other"],"required":true}]',
+   'electronics', '{}'::text[]),
+  ('pc-components', 'PC parts sold separately: CPUs, GPUs, motherboards, RAM, PSUs, cases',
+   '[{"key":"type","type":"string","enum":["cpu","gpu","motherboard","ram","storage","psu","case","cooling","expansion_card","cable_adapter","other"],"required":true},
+     {"key":"socket","type":"string","description":"CPU/board socket, e.g. AM5, LGA1700"},
+     {"key":"chipset","type":"string","description":"motherboard chipset, e.g. B650, Z790"},
+     {"key":"ram_type","type":"string","enum":["ddr3","ddr4","ddr5","other"]},
+     {"key":"capacity_gb","type":"number","description":"RAM or storage capacity"},
+     {"key":"speed_mhz","type":"number","description":"RAM rated speed"},
+     {"key":"vram_gb","type":"number","description":"GPU video memory"},
+     {"key":"wattage","type":"number","description":"PSU output wattage"},
+     {"key":"tdp_watts","type":"number","description":"CPU/GPU thermal design power"},
+     {"key":"form_factor","type":"string","enum":["atx","micro_atx","mini_itx","other"],"description":"board/case form factor"}]',
+   'electronics', '{"pc-parts","computer-parts","gpu","cpu","motherboard","ram"}'::text[]),
+  ('networking', 'Homelab network gear: switches, routers, access points, firewalls',
+   '[{"key":"type","type":"string","enum":["switch","router","access_point","firewall","modem","patch_panel","pdu","other"],"required":true},
+     {"key":"ports","type":"number","description":"port count, e.g. 8"},
+     {"key":"port_speed_mbps","type":"number","description":"per-port speed, e.g. 1000 (1G), 10000 (10G)"},
+     {"key":"poe","type":"boolean","description":"PoE/PoE+/PoE++ output"},
+     {"key":"managed","type":"boolean","description":"managed (VLAN/L2+ config) vs unmanaged"},
+     {"key":"rack_units","type":"number","description":"rack units (U)"}]',
+   'electronics', '{"router","routers","network-switch","networking-gear"}'::text[]),
+  ('nas', 'NAS enclosures and storage servers',
+   '[{"key":"model","type":"string","required":true},
+     {"key":"drive_bays","type":"number","description":"number of drive bays"},
+     {"key":"drive_form","type":"string","enum":["2.5in","3.5in","m2","mixed","other"]},
+     {"key":"ram_gb","type":"number"},
+     {"key":"cpu_model","type":"string","description":"internal CPU, e.g. Ryzen V1500B"},
+     {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount NAS"}]',
+   'electronics', '{"storage-server","network-storage","diskstation"}'::text[]),
+  -- home leaves
+  ('tools', 'DIY, power tools, garden',
+   '[{"key":"type","type":"string","enum":["power","hand","garden","other"]}]',
+   'home', '{}'::text[]),
+  ('pets', 'Pet supplies: beds, carriers, aquariums',
+   '[{"key":"type","type":"string","enum":["dog","cat","bird","small_animal","aquarium","other"]}]',
+   'home', '{}'::text[]),
+  -- media leaves
   ('books', 'Books and magazines',
    '[{"key":"author","type":"string"},
      {"key":"isbn","type":"string"},
-     {"key":"language","type":"string"}]'),
-  ('music', 'Instruments, vinyl, CDs',
+     {"key":"language","type":"string"}]',
+   'media', '{}'::text[]),
+  ('music', 'Recorded music: vinyl, CDs, cassettes (instruments → hobbies)',
    '[{"key":"format","type":"string","enum":["vinyl","cd","cassette","instrument","other"]},
-     {"key":"artist","type":"string"}]'),
-  ('sports', 'Sports and outdoor gear',
-   '[{"key":"sport","type":"string"}]'),
-  ('home', 'Furniture and household',
-   '[{"key":"material","type":"string"},
-     {"key":"color","type":"string"}]'),
-  ('toys', 'Toys and games',
-   '[{"key":"age_range","type":"string","description":"e.g. 6+, 12+"}]'),
+     {"key":"artist","type":"string"}]',
+   'media', '{"vinyl","records"}'::text[]),
+  -- hobbies leaves
   ('collectibles', 'Collectibles and memorabilia',
-   '[{"key":"franchise","type":"string"}]'),
-  ('other', 'Everything else', '[]')
-ON CONFLICT (name) DO NOTHING;
+   '[{"key":"franchise","type":"string"}]',
+   'hobbies', '{}'::text[]),
+  ('board-games', 'Tabletop and board games',
+   '[{"key":"players","type":"string","description":"e.g. 2-4"},
+     {"key":"language","type":"string"}]',
+   'hobbies', '{}'::text[]),
+  ('instruments', 'Musical instruments and gear',
+   '[{"key":"instrument","type":"string","required":true}]',
+   'hobbies', '{}'::text[]),
+  -- sports leaves
+  ('bikes', 'Bicycles: road, MTB, city, e-bikes',
+   '[{"key":"type","type":"string","enum":["road","mtb","city","bmx","ebike","kids","other"]},
+     {"key":"frame_size","type":"string"},
+     {"key":"wheel_size_inches","type":"number"}]',
+   'sports', '{}'::text[])
+) AS s(name, description, attribute_definitions, parent, aliases)
+ON CONFLICT (name) DO UPDATE SET
+  description           = EXCLUDED.description,
+  attribute_definitions = EXCLUDED.attribute_definitions,
+  parent                = EXCLUDED.parent,
+  aliases               = EXCLUDED.aliases;
 
 -- Approximate nearest neighbour index; safe to create before rows exist
 CREATE INDEX IF NOT EXISTS items_embedding_idx
@@ -250,7 +469,8 @@ CREATE TABLE IF NOT EXISTS orders (
                                                             -- visible only to order parties (§4.1)
   carrier             TEXT,
   tracking_code       TEXT,
-  tracker_id          TEXT UNIQUE,     -- carrier-aggregator tracker id (EasyPost result.id) —
+  tracker_id          TEXT UNIQUE,     -- provider tracker id (EasyPost "trk_…" or the active
+                                       -- provider's namespaced id, THI-1246) —
                                        -- PRIMARY webhook event-resolution key (F4, §5.2)
   label_url           TEXT,            -- https-only; stored and returned as data, never a link (F16)
   shipping_address_shared_at TIMESTAMPTZ,  -- off_platform only: when the buyer agreed to show the seller
@@ -292,6 +512,30 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address_shared_at TIMESTAMP
 -- unchanged. bought_at (ISO UTC) is the A2 daily-budget aggregation key.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_purchase JSONB;
 -- {shipment_id, rate_id, carrier, service, cost_cents, currency, bought_at}
+-- Order-time address verification (docs/specs/order-address-verification.md):
+-- the advisory EasyPost delivery-check outcome, stored once at creation (the
+-- createOrder INSERT) and never transition-set. NULL = not_checked: every
+-- pre-rollout row, pickups, unset EASYPOST_API_KEY, provider error/timeout,
+-- over-cap days — degraded mode is byte-identical to pre-rollout. Any record
+-- inside is platform-authored ({status, checked_at} plus the F2-validated
+-- suggestion only when the buyer kept a correction) — never the provider's
+-- raw response, never error bodies.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_verification JSONB;
+-- Buyer-paid shipping (spec docs/specs/buyer-paid-shipping.md, data model): the
+-- order-time label quote snapshot. Present only on label-quote-mode orders
+-- (Stripe + shippable + EasyPost configured + listing weight + seller default
+-- address + live EUR quote under the per-label cap, spec §1); NULL = flat
+-- mode and every pre-deploy order, which keep their exact current semantics.
+-- destination is the buyer address the quote was computed for — it equals
+-- orders.shipping_address at creation and is re-checked at label purchase
+-- (spec §5.3). line_refund_id / line_refunded_at are written once, when the
+-- labelrefund:{order_id} partial refund fires (spec §6) — the durable
+-- settle-awareness state the refund helper reads. No CHECK constraint, same
+-- as label_purchase (shape enforced in code where it is read).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_quote JSONB;
+-- {shipment_id, rate_id, carrier, service, amount_cents, currency,
+--  weight_grams, dimensions_mm, origin{...}, destination{...}, quoted_at,
+--  line_refund_id?, line_refunded_at?}
 DO $$
 BEGIN
   -- Widen the status CHECK with 'completed' (off_platform terminal state, §11.2).
@@ -347,6 +591,13 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 -- webhook when capabilities.transfers = 'active' (known connected accounts only, F5).
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_id TEXT;           -- Express connected account
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_onboarded_at TIMESTAMPTZ;  -- transfers capability active
+-- THI-1625 B-1 (card-only native listings, thi1611 spec §B2/D4): the seller's
+-- payout country (ISO 3166-1 alpha-2), persisted from account.updated
+-- (account.country) for known connected accounts only — both webhook
+-- generations write it via flipSellerOnboarding. NULL for legacy accounts
+-- until Stripe delivers their next account event; the orderability gate
+-- reads it fail-closed (NULL ⇒ not allowed when an allowlist is set).
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_country CHAR(2);
 
 -- Seller upload quota (THI-110 / docs/security.md §6 H3): per-seller daily
 -- count + byte caps for item-image uploads. The upload path upsert-increments
@@ -555,3 +806,285 @@ CREATE INDEX IF NOT EXISTS order_messages_order_created_idx
 -- Per-account abuse review / retention sweeps scan by sender.
 CREATE INDEX IF NOT EXISTS order_messages_sender_created_idx
   ON order_messages (sender_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- THI-760 plan Phase 1 / THI-763 (board-approved plan revision aad0e354):
+-- buyer/seller notification core. Two additive tables + a one-row watermark.
+-- Derived data only — the fan-out sweep reads the append-only order_events
+-- audit log and INSERTs here with ON CONFLICT (dedupe_key) DO NOTHING, so
+-- notifications are idempotent/replay-safe by construction and the order
+-- state machine (src/orders.ts) is untouched. Payloads are PII-free (F6):
+-- ids, titles, amounts, statuses, links — never addresses or counterparty
+-- contact data. Nothing reads or writes these tables until the notify sweeps
+-- and web routes land (later PRs of the same plan): this deploy is dark.
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  recipient_id UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  order_id     UUID REFERENCES orders(id) ON DELETE CASCADE,
+  event_type   TEXT NOT NULL,          -- 'buyer.payment_received', 'seller.item_sold', ...
+  role         TEXT NOT NULL CHECK (role IN ('buyer','seller')),
+  payload      JSONB NOT NULL DEFAULT '{}'::jsonb,  -- PII-free (F6): ids, titles, amounts, statuses
+  dedupe_key   TEXT UNIQUE NOT NULL,   -- '{event_type}:{order_events.id}' → fan-out at-most-once
+  read_at      TIMESTAMPTZ,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Unread badge + ?unread=1 listing (partial, plan §2.1).
+CREATE INDEX IF NOT EXISTS notifications_recipient_unread_idx
+  ON notifications (recipient_id, created_at DESC) WHERE read_at IS NULL;
+-- Full per-recipient listing (GET /api/notifications) uses the same key
+-- shape without the partial predicate — additive extension of plan §2.1's
+-- index list so the read path needs no seq scan on the same query shape.
+CREATE INDEX IF NOT EXISTS notifications_recipient_idx
+  ON notifications (recipient_id, created_at DESC);
+
+-- Transactional email outbox (plan §2.2). One row per notification that has
+-- an email channel (dedupe_key = the notification id): the delivery sweep
+-- claims rows with a conditional UPDATE, renders the template, and drives
+-- the explicit state machine pending → sent | skipped | pending(retry) |
+-- dead (attempts ≥ 8; backoff 1m→2m→…→6h cap). sent/skipped/dead are
+-- terminal; the CHECK constraint makes illegal statuses unrepresentable and
+-- the guarded UPDATEs make illegal transitions no-ops.
+CREATE TABLE IF NOT EXISTS email_outbox (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  notification_id UUID REFERENCES notifications(id) ON DELETE CASCADE,
+  to_email     TEXT NOT NULL,          -- '' when the account has no address (NULL email)
+  subject      TEXT NOT NULL,
+  template     TEXT NOT NULL,          -- 'seller.item_sold.v1' (plan §6 key convention)
+  locale       TEXT NOT NULL DEFAULT 'en',   -- reserved for later i18n (plan §6)
+  payload      JSONB NOT NULL DEFAULT '{}'::jsonb,  -- PII-free template args (F6)
+  status       TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','sent','skipped','dead')),
+  attempts     INT NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error   TEXT,
+  provider_message_id TEXT,
+  sent_at      TIMESTAMPTZ,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  dedupe_key   TEXT UNIQUE NOT NULL    -- '{notification_id}' → one email per notification
+);
+-- Due-row claim scan (partial, plan §2.2).
+CREATE INDEX IF NOT EXISTS email_outbox_due_idx
+  ON email_outbox (next_attempt_at) WHERE status = 'pending';
+-- Per-recipient hourly send counts (rate cap, plan §4 sweep 2) — additive
+-- extension of plan §2.2's index list for the cap's count query.
+CREATE INDEX IF NOT EXISTS email_outbox_recipient_sent_idx
+  ON email_outbox (to_email, sent_at DESC) WHERE status = 'sent';
+
+-- Fan-out watermark (plan §2.1: "a last_processed watermark"). One row per
+-- sweep source; advanced transactionally with the notification INSERTs, so
+-- a crash mid-fan-out re-reads the same events and the dedupe keys absorb
+-- the replay. last_event_at/last_event_id bracket the processed prefix; the
+-- sweep re-reads a small overlap window, so late-committing transactions are
+-- picked up and replays stay idempotent (webhook-idempotency lens).
+CREATE TABLE IF NOT EXISTS notify_watermarks (
+  name          TEXT PRIMARY KEY,     -- 'order-events' (message store sources: plan §7, later)
+  last_event_id UUID,
+  last_event_at TIMESTAMPTZ,
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Order reviews (spec docs/specs/order-reviews.md). One review per order,
+-- ever (UNIQUE order_id): only the buyer of an order whose terminal state
+-- left the seller paid and the buyer keeping the item — completed
+-- (off_platform) / paid_out (stripe) — may post; eligibility is enforced in
+-- src/reviews.ts against those exact terminal states (they have no outgoing
+-- transitions, so an order can never leave eligibility after a review).
+-- seller_id/buyer_id/item_id are server-side snapshots of the order row
+-- (INSERT…SELECT FROM orders JOIN items — never client-supplied), written
+-- once at post time: the profile aggregate reads one partial index scan and
+-- the display survives item soft-deletion and later edits.
+-- buyer_first_name/item_title are display snapshots for the public meta
+-- line ("Luca · Nov 2026 · Film camera"): first token of the buyer's
+-- display_name (literal 'Buyer' fallback when empty after trim), the item
+-- title; both CHECKed to the lengths the public payload renders. status:
+-- published | hidden (moderation; hidden rows are invisible to the public
+-- list, count and average — the partial index below serves all three).
+-- ON DELETE CASCADE everywhere: reviews are attached data, not archives.
+-- Sits above `reports` because reports.target_review_id references it
+-- (order-reviews spec PR 3).
+CREATE TABLE IF NOT EXISTS order_reviews (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id         UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  seller_id        UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,  -- snapshot of orders.seller_id
+  buyer_id         UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,  -- author; snapshot of orders.buyer_id
+  item_id          UUID NOT NULL REFERENCES items(id) ON DELETE CASCADE,    -- for the meta line
+  rating           SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+  text             TEXT CHECK (text IS NULL OR char_length(text) <= 500),
+  status           TEXT NOT NULL DEFAULT 'published'
+                   CHECK (status IN ('published','hidden')),
+  buyer_first_name TEXT NOT NULL CHECK (char_length(buyer_first_name) BETWEEN 1 AND 40),
+  item_title       TEXT NOT NULL CHECK (char_length(item_title) BETWEEN 3 AND 200),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),  -- 30-day edit-window anchor; never moved
+  edited_at        TIMESTAMPTZ,
+  UNIQUE (order_id)                                     -- one review per order, ever
+);
+-- Public seller profile list + the count/average aggregate: published rows
+-- newest-first per seller. Hidden rows are excluded from the index itself.
+CREATE INDEX IF NOT EXISTS order_reviews_seller_idx
+  ON order_reviews (seller_id, created_at DESC) WHERE status = 'published';
+
+-- Item reports (spec docs/specs/item-reports.md, THI-788 step 2 / THI-617
+-- MVP; widened by order-reviews spec PR 3): a signed-in reporter flags one
+-- target — an item, or an order review — with a canned cause + required
+-- motivation; every row is one board-triage unit. Exactly one target per
+-- row (reports_one_target_check); dedupe is durable per target kind: one
+-- partial UNIQUE per (reporter, target) — a table-level UNIQUE cannot
+-- express "one of two nullable targets" because NULLs are distinct there.
+-- State machine: open → resolved | dismissed; v1 only INSERTs (open), the
+-- CHECK makes illegal values unrepresentable and no v1 path mutates status.
+-- board_issue_ref is the external triage task ref, NULL until the
+-- notification seam (THI-788 step 3) creates it after the INSERT commits.
+CREATE TABLE IF NOT EXISTS reports (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  reporter_account_id UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  target_item_id      UUID REFERENCES items(id) ON DELETE CASCADE,
+  target_review_id    UUID REFERENCES order_reviews(id) ON DELETE CASCADE,
+  reason              TEXT NOT NULL CHECK (reason IN ('explicit_images','scam_fraud','other')),
+  motivation          TEXT NOT NULL CHECK (char_length(motivation) BETWEEN 10 AND 1000),
+  status              TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
+  board_issue_ref     TEXT,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT reports_one_target_check CHECK (num_nonnulls(target_item_id, target_review_id) = 1)
+);
+
+-- Reports widening replay (order-reviews spec PR 3; the items_status_check
+-- pattern): databases created before the widening carry target_item_id
+-- NOT NULL, no target_review_id, and the two-column table UNIQUE
+-- (reporter_account_id, target_item_id). These converge an existing
+-- database to the canonical shape above; every step is idempotent and
+-- skipped (or a no-op) on fresh and already-widened databases. Expand-only:
+-- no destructive step, item reports and their endpoint are unaffected.
+-- Runs before the indexes below so the referenced columns exist on legacy
+-- databases too.
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS target_review_id UUID REFERENCES order_reviews(id) ON DELETE CASCADE;
+ALTER TABLE reports ALTER COLUMN target_item_id DROP NOT NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'reports_one_target_check'
+      AND conrelid = 'reports'::regclass
+  ) THEN
+    ALTER TABLE reports ADD CONSTRAINT reports_one_target_check
+      CHECK (num_nonnulls(target_item_id, target_review_id) = 1);
+  END IF;
+END $$;
+ALTER TABLE reports DROP CONSTRAINT IF EXISTS reports_reporter_account_id_target_item_id_key;
+
+-- One report per reporter per target, ever — partial per kind (see above).
+CREATE UNIQUE INDEX IF NOT EXISTS reports_reporter_item_unique
+  ON reports (reporter_account_id, target_item_id) WHERE target_item_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS reports_reporter_review_unique
+  ON reports (reporter_account_id, target_review_id) WHERE target_review_id IS NOT NULL;
+-- Triage read path (spec): all reports for a target, newest first.
+CREATE INDEX IF NOT EXISTS reports_target_created_idx
+  ON reports (target_item_id, created_at);
+CREATE INDEX IF NOT EXISTS reports_review_created_idx
+  ON reports (target_review_id, created_at);
+
+-- Report-moderation spec PR 3: resolution metadata (additive, nullable,
+-- replay-idempotent). A report leaving 'open' carries when and (for
+-- moderation actions) which action resolved it: 'suspended' | 'deleted'
+-- set by the admin suspend/takedown side effect in the same transaction as
+-- the item status change. Dismissed rows keep resolution_action NULL —
+-- the moderator's optional note rides dismiss_note (route-capped 500;
+-- PII-free discipline: stored, never emailed). No backfill: existing rows
+-- are history. No destructive step; old code ignores the extra columns.
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolution_action TEXT;
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS dismiss_note TEXT;
+
+-- Review-notify backfill state (spec docs/specs/item-reports.md §backfill;
+-- the email_outbox delivery-sweep pattern applied to reports): NULL-ref
+-- misses get bounded retry with attempts + exponential backoff; permanent
+-- failures dead-letter visibly. Success is NOT a status here —
+-- board_issue_ref NOT NULL is the success marker, and the claim path
+-- filters ref IS NULL, so the off-path initial notify and the sweep share
+-- one success representation. review_notify_status covers only the retry
+-- lifecycle of not-yet-delivered rows: 'pending' (retryable) | 'dead'
+-- (attempts exhausted — terminal) | 'skipped' (terminal without exhausting
+-- attempts: stale past the max-age window, or a conflict answer; the
+-- reason rides review_notify_last_error with 'skipped:'/'conflict:'
+-- prefixes). Expand-only and idempotent: fresh databases get these from the
+-- ALTERs right after CREATE TABLE; the 10-minute next-attempt default is a
+-- grace window that keeps the sweep from racing the in-flight off-path
+-- initial notify right after COMMIT, and backfills pre-existing NULL rows
+-- to "due 10 minutes after migration" (now() is transaction-stable, so one
+-- ALTER timestamps every existing row identically).
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS review_notify_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS review_notify_next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now() + interval '10 minutes';
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS review_notify_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS review_notify_last_error TEXT;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'reports_review_notify_status_check'
+      AND conrelid = 'reports'::regclass
+  ) THEN
+    ALTER TABLE reports ADD CONSTRAINT reports_review_notify_status_check
+      CHECK (review_notify_status IN ('pending','dead','skipped'));
+  END IF;
+END $$;
+-- Claim path only: due rows among open, undelivered, still-retryable
+-- reports (spec §backfill sweep mechanics).
+CREATE INDEX IF NOT EXISTS reports_review_backfill_due_idx
+  ON reports (review_notify_next_attempt_at)
+  WHERE board_issue_ref IS NULL AND status = 'open' AND review_notify_status = 'pending';
+
+-- Saved shipping addresses (spec docs/specs/saved-addresses.md, rollout
+-- step 1). One store per account (the sellers table holds buyers and
+-- sellers alike): at most 10 rows per account — enforced in
+-- src/addresses.ts with a race-safe single-statement INSERT…SELECT —
+-- owner-only reads, hard delete, and ON DELETE CASCADE so account deletion
+-- (when it exists) removes them. Orders keep their own snapshot in
+-- orders.shipping_address: an edit here never rewrites a past order.
+-- PII minimization (docs/security.md): no address content ever reaches
+-- logs, security events, emails or notifications — ids and statuses only.
+-- `verification` is the advisory EasyPost result (rollout step 4): status
+-- verified | suggested | unverified | not_checked, default not_checked; the
+-- CHECK makes illegal statuses unrepresentable, and the raw provider
+-- response is never stored. `country` is ISO 3166-1 alpha-2, validated in
+-- code (src/countries.ts) — CHAR(2) is only the shape, not the check.
+CREATE TABLE IF NOT EXISTS account_addresses (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id    UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  label         TEXT NOT NULL CHECK (char_length(label) BETWEEN 1 AND 40),  -- "Home", "Work"
+  name          TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 120),
+  line1         TEXT NOT NULL CHECK (char_length(line1) BETWEEN 1 AND 200),
+  line2         TEXT CHECK (line2 IS NULL OR char_length(line2) <= 200),
+  city          TEXT NOT NULL CHECK (char_length(city) BETWEEN 1 AND 80),
+  postal_code   TEXT NOT NULL CHECK (char_length(postal_code) BETWEEN 1 AND 20),
+  country       CHAR(2) NOT NULL,
+  is_default    BOOLEAN NOT NULL DEFAULT false,
+  verification  JSONB NOT NULL DEFAULT '{"status":"not_checked"}'::jsonb
+                CHECK (verification->>'status' IN ('verified','suggested','unverified','not_checked')),
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_used_at  TIMESTAMPTZ
+);
+-- Owner listing (list_addresses summary + the web settings screen).
+CREATE INDEX IF NOT EXISTS account_addresses_account_idx
+  ON account_addresses (account_id, created_at);
+-- At most one default per account. Setting a default clears the previous
+-- one in the same transaction (src/addresses.ts, review note N5) so the
+-- partial unique index can never reject a legal write with a 500.
+CREATE UNIQUE INDEX IF NOT EXISTS account_addresses_one_default
+  ON account_addresses (account_id) WHERE is_default;
+
+-- Persistent assistant chat history per signed-in account. One continuous
+-- conversation per account, capped to the latest 80 rows on write and wiped
+-- by DELETE /api/chat/history ("New chat"). Anonymous chats stay client-side
+-- in sessionStorage. Confirmation tokens are never stored here.
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id          BIGSERIAL PRIMARY KEY,
+  seller_id   UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content     TEXT NOT NULL CHECK (char_length(content) BETWEEN 1 AND 8000),
+  tools       TEXT[] NOT NULL DEFAULT '{}',
+  suggestions TEXT[] NOT NULL DEFAULT '{}',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS chat_messages_seller_id_idx
+  ON chat_messages (seller_id, id DESC);

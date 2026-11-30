@@ -5,6 +5,7 @@
 // match reads. Mirrors src/items.ts conventions throughout.
 
 import { pool, type ItemRow } from "./db.js";
+import { categoryClosureForItem } from "./categories.js";
 import { embedText } from "./embed.js";
 import { logSecurityEvent } from "./security-events.js";
 import type { Attributes } from "./attributes.js";
@@ -219,7 +220,7 @@ export interface MatchRow {
   read: boolean;
   created_at: Date;
   intent: IntentRow;
-  item: ItemRow & { seller_payout_ready?: boolean };
+  item: ItemRow & { seller_payout_ready?: boolean; seller_stripe_country?: string | null };
 }
 
 /** Reads the caller's match inbox newest-first (spec THI-360 §5 tool 5).
@@ -248,13 +249,13 @@ export async function listMatches(
             i.shipping_tier, i.shipping_price_cents, i.images, i.attributes, i.status,
             i.photo_required, i.created_at,
             (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL)
-              AS seller_payout_ready
+              AS seller_payout_ready, s.stripe_account_country AS seller_stripe_country
      FROM intent_matches m
      JOIN buyer_intents bi ON bi.id = m.intent_id
      JOIN items i ON i.id = m.item_id
      JOIN sellers s ON s.id = i.seller_id
      WHERE m.buyer_id = $1
-       AND i.status <> 'deleted'
+       AND i.status = 'active' -- ADR 0010: offers to buy must be live; stored inventory never matches
        ${opts.unreadOnly ? "AND m.read_at IS NULL" : ""}
      ORDER BY m.created_at DESC
      LIMIT $2`,
@@ -301,6 +302,10 @@ export async function listMatches(
       photo_required: r.photo_required as boolean,
       created_at: r.created_at as Date,
       seller_payout_ready: r.seller_payout_ready as boolean,
+      // THI-1798 F1: itemToPublic's card-only predicate reads the country —
+      // without it every match fail-closes to seller_country_not_allowed
+      // under an allowlist. Never serialized to buyers (itemToPublic strips it).
+      seller_stripe_country: (r.seller_stripe_country as string | null) ?? null,
     },
   }));
   let markedRead = 0;
@@ -345,6 +350,13 @@ export async function listMatches(
  * when either side has no embedding.
  */
 export async function evaluateListingForIntents(item: ItemRow): Promise<number> {
+  // THI-734 §5.6: an intent's category matches the item's CLOSURE — the item's
+  // own slug plus its department — via one shared code path with search
+  // expansion (categories.ts). A 'fashion' intent matches a 'sneakers'
+  // listing; a 'sneakers' intent never matches a 'fashion'-assigned listing
+  // (unspecified leaf). With no parents seeded yet (PR 1 content) the closure
+  // is [category] and behavior is byte-identical to the old equality check.
+  const itemCategories = await categoryClosureForItem(item.category);
   const { rows } = await pool.query(
     `WITH capped AS (
        SELECT bi.id, bi.buyer_id,
@@ -355,7 +367,7 @@ export async function evaluateListingForIntents(item: ItemRow): Promise<number> 
        ) e
        WHERE bi.muted = false
          AND bi.buyer_id <> $1
-         AND (bi.category IS NULL OR bi.category = $2)
+         AND (bi.category IS NULL OR bi.category = ANY($2::text[]))
          AND (bi.condition IS NULL OR bi.condition = $3)
          AND (bi.shipping_tier IS NULL OR bi.shipping_tier = $4)
          AND bi.currency = $5
@@ -379,7 +391,7 @@ export async function evaluateListingForIntents(item: ItemRow): Promise<number> 
      RETURNING intent_id`,
     [
       item.seller_id,
-      item.category,
+      itemCategories,
       item.condition,
       item.shipping_tier,
       item.currency,

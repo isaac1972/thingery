@@ -13,15 +13,23 @@ import { startWantedSweepTimer } from "./wanted-sweep.js";
 import { RateLimiter } from "./rate-limit.js";
 import { pool } from "./db.js";
 import { mountApiRoutes } from "./routes.js";
+import { mountBodyParsers } from "./body-parsers.js";
 import { mountOpenaiAppsChallenge } from "./openai-apps-challenge.js";
-import { stripeWebhookRouter } from "./webhooks-stripe.js";
+import { stripeWebhookRouter, stripeV2WebhookRouter } from "./webhooks-stripe.js";
 import { carrierWebhookRouter } from "./webhooks-carrier.js";
-import { logConfigBootReport, orderFlowConfig } from "./config.js";
+import { resendWebhookRouter } from "./webhooks-resend.js";
+import { logConfigBootReport, notifyConfig, orderFlowConfig } from "./config.js";
 import { startSweepScheduler } from "./orders-sweep.js";
+import { startNotifyFanoutTimer } from "./notify/fanout.js";
+import { startNotifyDeliveryTimer } from "./notify/delivery.js";
+import { startNotifyDigestTimer } from "./notify/digest.js";
+import { startReportReviewBackfillTimer } from "./report-review-backfill.js";
+import { buildMailer } from "./mailer.js";
 import { statsHandler } from "./stats.js";
 import { homeSearchHandler } from "./home-search.js";
 import {
   itemPage,
+  orderPageRateLimit,
   orderReturnPage,
   payoutSetupReturnPage,
   rootRedirect,
@@ -98,13 +106,29 @@ function runHttp(): void {
   const cfg = logConfigBootReport();
   app.use(stripeWebhookRouter(cfg));
 
+  // Accounts v2 event destination (THI-1681): same raw-body-before-JSON
+  // constraint; fail-closed 503 stub until STRIPE_EVENT_DESTINATION_SECRET
+  // is set (config boot report). v2 capability events never arrive on the
+  // v1 endpoints — this is the payout-ready path for v2 seller accounts.
+  app.use(stripeV2WebhookRouter(cfg));
+
   // Carrier webhook (spec THI-3 §4.3/§5): same raw-body-before-JSON
-  // constraint; fail-closed 503 stub until EASYPOST_WEBHOOK_SECRET is set.
+  // constraint; fail-closed 503 stub until the selected shipping provider's
+  // webhook secret (e.g. EASYPOST_WEBHOOK_SECRET) is set.
   app.use(carrierWebhookRouter(cfg));
 
+  // Resend bounce webhook (THI-760 plan Phase 2 / THI-780): raw-body HMAC,
+  // fail-closed 503 stub until RESEND_WEBHOOK_SECRET is set — bounce →
+  // email_bounced_at + pending-outbox suppression (delivery sweep gates the
+  // rest). Config knob lives in notifyConfig, not OrderFlowConfig.
+  app.use(resendWebhookRouter());
+
   // Browser API (accounts + chat). /mcp above consumes the raw body stream,
-  // so the JSON parser starts here and never touches MCP traffic.
-  app.use(express.json({ limit: "256kb" }));
+  // so the JSON parsers start here and never touch MCP traffic.
+  // THI-1197: mountBodyParsers adds the scoped 8 MiB parser for the
+  // draft-listing photo route BEFORE the global 256kb parser (one shared
+  // mount list for prod + HTTP tests — the drift that hid THI-1196 F1).
+  mountBodyParsers(app);
   mountOauthRoutes(app); // OAuth discovery + DCR (spec THI-11 §4.1) — after the JSON parser, like /api
   // /api router + its app-level terminal JSON error middleware (spec THI-58
   // PR-1): mount position unchanged, right where the router sat before.
@@ -162,7 +186,9 @@ function runHttp(): void {
   // Order return pages (spec THI-3 §4.3 F15). The literal payout-setup route
   // must be registered before the :id pattern to not be captured as an id.
   app.get("/order/payout-setup", asyncHandler(payoutSetupReturnPage));
-  app.get("/order/:id", asyncHandler(orderReturnPage));
+  // THI-1616: per-IP limiter in front of the page (spec docs/specs/order-page-rate-limit.md)
+  // — caps the DB read + Stripe retrieve each pending-stripe hit costs.
+  app.get("/order/:id", orderPageRateLimit, asyncHandler(orderReturnPage));
 
   // Uploaded item images (files under UPLOADS_DIR, served at /img/...)
   app.use("/img", express.static(uploadsDir(), { maxAge: "30d", immutable: true }));
@@ -190,6 +216,22 @@ function runHttp(): void {
     // Order deadline sweeps + webhook reprocessing (spec THI-3 §4.5):
     // boot run + every SWEEP_INTERVAL_MINUTES (10 default), unref'd.
     startSweepScheduler(orderFlowConfig());
+    // Notification fan-out (THI-760 plan Phase 1 / THI-763): order_events →
+    // notifications + email outbox, watermark-driven; boot run + every
+    // NOTIFY_SWEEP_INTERVAL_MINUTES (1 default), unref'd.
+    startNotifyFanoutTimer();
+    // Delivery sweep: walks email_outbox pending→sent|skipped|dead. Claims
+    // nothing while NOTIFY_EMAIL_ENABLED=false (dark deploy — THI-760 §4).
+    startNotifyDeliveryTimer(notifyConfig(), buildMailer());
+    // Review-notify backfill (spec docs/specs/item-reports.md §backfill):
+    // bounded retry for open reports with NULL board_issue_ref — attempts,
+    // backoff, dead-letter, staleness cutoff. Claims nothing while the
+    // triage seam is disabled (URL/token unset).
+    startReportReviewBackfillTimer();
+    // Digest sweep (THI-780 PR 2): opt-in daily/weekly digests planned as
+    // account-less outbox rows; hourly scan, dedupe key enforces at-most-once
+    // per recipient per period.
+    startNotifyDigestTimer(notifyConfig());
     console.log(`Thingery MCP server listening on http://localhost:${PORT}`);
     console.log(`  MCP endpoint:     http://localhost:${PORT}/mcp`);
     console.log(`  Health check:     http://localhost:${PORT}/healthz`);

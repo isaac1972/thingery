@@ -44,7 +44,7 @@ export const ConnectPanel = ({ url = "https://thingery.dev/mcp" }) => {
       rows: [
         {
           title: "Claude app",
-          body: "Opens claude.ai with the connector filled in. Add it, then sign in. It works in Claude Desktop and the mobile apps too.",
+          body: "Opens claude.ai with the connector filled in. Under Authentication, choose Sign in when needed, add it, then sign in. It works in Claude Desktop and the mobile apps too.",
           action: {
             label: "Add connector",
             href: `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Thingery&connectorUrl=${encodeURIComponent(url)}`,
@@ -97,6 +97,23 @@ export const ConnectPanel = ({ url = "https://thingery.dev/mcp" }) => {
           body: "Opens VS Code and adds the Thingery server.",
           action: { label: "Add to VS Code", href: `vscode:mcp/install?${encodeURIComponent(vscodeConfig)}` },
           code: `code --add-mcp '${vscodeConfig}'`,
+        },
+        {
+          title: "OpenCode",
+          body: "Add this to opencode.json. OpenCode signs in with OAuth when the server asks for it.",
+          code: JSON.stringify(
+            {
+              "$schema": "https://opencode.ai/config.json",
+              mcp: { servers: { thingery: { type: "remote", url } } },
+            },
+            null,
+            2,
+          ),
+        },
+        {
+          title: "Pi",
+          body: "Run this once in your terminal, then sign in: /mcp login thingery in a session, or pi mcp login thingery from the shell.",
+          code: `pi mcp add thingery --url ${url}`,
         },
         {
           title: "Any MCP client",
