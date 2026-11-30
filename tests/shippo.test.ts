@@ -21,6 +21,7 @@ import {
   isPickupPointOnlyRate,
   shippoTrackerId,
   SHIPPO_SIG_HEADER,
+  ShippoError,
   validateShippoAddressRaw,
   verifyShippoSignature,
   withSenderContact,
@@ -336,32 +337,51 @@ describe("buyShippoLabel", () => {
     });
   });
 
-  it("throws on non-SUCCESS transaction statuses (queued/error are exceptional, never swallowed)", async () => {
+  it("transaction status ERROR → ProviderError (code transaction_error): nothing was bought, §5.3 re-quote may engage (THI-1756)", async () => {
     setEnv("SHIPPO_API_KEY", "shippo_test_KEY");
-    const fetchMock = purchaseFetch({ ...TRANSACTION_SUCCESS, status: "QUEUED" });
-    await expect(buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch })).rejects.toThrow(
-      /transaction status QUEUED/,
+    const fetchMock = purchaseFetch({ ...TRANSACTION_SUCCESS, status: "ERROR" });
+    const err = await buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch }).catch(
+      (e: unknown) => e,
     );
+    expect(err).toBeInstanceOf(ProviderError);
+    expect(err).not.toBeInstanceOf(ShippoError); // no HTTP request failed — the template would fabricate "HTTP {status}"
+    expect((err as Error).message).toBe("shippo label purchase failed: transaction status ERROR");
+    expect((err as ProviderError).code).toBe("transaction_error");
   });
 
-  it("throws on an incomplete success payload (missing label_url / tracking_number)", async () => {
+  it("transaction status QUEUED stays a plain terminal Error — no re-quote (outcome unknown, double-purchase guard, THI-1756)", async () => {
+    setEnv("SHIPPO_API_KEY", "shippo_test_KEY");
+    const fetchMock = purchaseFetch({ ...TRANSACTION_SUCCESS, status: "QUEUED" });
+    const err = await buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ProviderError);
+    expect((err as Error).message).toMatch(/transaction status QUEUED/);
+  });
+
+  it("throws on an incomplete success payload (missing label_url / tracking_number) — plain Error, no re-quote", async () => {
     setEnv("SHIPPO_API_KEY", "shippo_test_KEY");
     for (const omit of ["label_url", "tracking_number"] as const) {
       const body = { ...TRANSACTION_SUCCESS } as Record<string, unknown>;
       delete body[omit];
       const fetchMock = purchaseFetch(body);
-      await expect(buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch })).rejects.toThrow(
-        /incomplete success payload/,
+      const err = await buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch }).catch(
+        (e: unknown) => e,
       );
+      expect((err as Error).message).toMatch(/incomplete success payload/);
+      expect(err).not.toBeInstanceOf(ProviderError); // money may have been spent — no second buy (THI-1756)
     }
   });
 
-  it("refuses a non-https label_url (F16 discipline)", async () => {
+  it("refuses a non-https label_url (F16 discipline) — plain Error, no re-quote", async () => {
     setEnv("SHIPPO_API_KEY", "shippo_test_KEY");
     const fetchMock = purchaseFetch({ ...TRANSACTION_SUCCESS, label_url: "http://shippo-deliveries.example/label.pdf" });
-    await expect(buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch })).rejects.toThrow(
-      /label_url is not https/,
+    const err = await buyShippoLabel("shp_abc", "rate_1", { fetchImpl: fetchMock as unknown as typeof fetch }).catch(
+      (e: unknown) => e,
     );
+    expect((err as Error).message).toMatch(/label_url is not https/);
+    expect(err).not.toBeInstanceOf(ProviderError); // money may have been spent — no second buy (THI-1756)
   });
 
   it("never buys when the rate cannot be read first", async () => {
