@@ -399,9 +399,12 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
 
   /** Shippo stub (THI-1827): quotes on POST /shipments, buys via
    *  GET /rates/{id} + POST /transactions. `bodies` captures each POST body.
-   *  `txResponses` queues transaction outcomes in order ("error" first = the
-   *  §5.3 paid-rate-unbuyable trigger). */
-  function shippoFetchStub(rate: Record<string, unknown>, opts: { shipId?: string; txResponses?: Array<"error" | "success"> } = {}) {
+   *  `txResponses` queues transaction outcomes in order: "error" = HTTP-level
+   *  422 (ShippoError → ProviderError), "statusError" = HTTP 200 with
+   *  transaction status ERROR — a synchronous refusal, nothing bought
+   *  (ProviderError, code transaction_error, THI-1756 → §5.3 re-quote),
+   *  "success" = bought label. */
+  function shippoFetchStub(rate: Record<string, unknown>, opts: { shipId?: string; txResponses?: Array<"error" | "statusError" | "success"> } = {}) {
     const shipId = opts.shipId ?? `shp_${Math.random().toString(36).slice(2, 8)}`;
     const txQueue = [...(opts.txResponses ?? ["success"])];
     const calls: string[] = [];
@@ -419,6 +422,14 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
       }
       if (u.endsWith("/transactions") && method === "POST") {
         const outcome = txQueue.length > 0 ? txQueue.shift() : "success";
+        if (outcome === "statusError") {
+          // THI-1756: the request itself succeeded (HTTP 200); the transaction
+          // records a synchronous refusal — nothing was bought.
+          return new Response(
+            JSON.stringify({ object_id: "tx_err", status: "ERROR", error: { message: "purchase refused", code: "purchase_refused" } }),
+            { status: 200 },
+          );
+        }
         return new Response(
           JSON.stringify(
             outcome === "error"
@@ -435,7 +446,7 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
 
   const SHIPPO_EUR_RATE = { object_id: "rate_eur_1", provider: "USPS", servicelevel: { name: "Priority" }, amount: "7.20", currency: "EUR" };
 
-  function withShippoProvider(rate: Record<string, unknown> = SHIPPO_EUR_RATE, opts: { txResponses?: Array<"error" | "success"> } = {}) {
+  function withShippoProvider(rate: Record<string, unknown> = SHIPPO_EUR_RATE, opts: { txResponses?: Array<"error" | "statusError" | "success"> } = {}) {
     process.env.SHIPPING_PROVIDER = "shippo";
     process.env.SHIPPO_API_KEY = "shippo_test_KEY";
     const stub = shippoFetchStub(rate, opts);
@@ -989,6 +1000,78 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
       expect(body.address_from.phone).toBe("+39 02 9999");
     } finally {
       sp.restore();
+    }
+  });
+
+  it("§5.3 re-quote via Shippo transaction-ERROR (THI-1756): status ERROR on a 200 = nothing bought → snapshot-only re-quote, label_requoted, buyer_quote", async () => {
+    const order = await seedQuoteModeSoldOrder();
+    const cheaper = { object_id: "rate_new", provider: "USPS", servicelevel: { name: "Priority" }, amount: "7.00", currency: "EUR" };
+    const sp = withShippoProvider(cheaper, { txResponses: ["statusError", "success"] });
+    try {
+      const result = await buyShippingLabel(order.id, sellerId, { fromAddress: FROM_ADDR });
+      expect(result.order.status).toBe("label_issued");
+      expect(result.label.cost).toBe("EUR 7.00"); // the cheaper EUR re-quote was bought
+      const snap = result.order.label_purchase as Record<string, unknown>;
+      expect(snap.funded_by).toBe("buyer_quote");
+      // Exactly one shipment POST (the paid /transactions attempt posts none):
+      // the re-quote built solely from the snapshot — origin/destination of
+      // the quote, never re-resolved account data.
+      expect(sp.stub.bodies).toHaveLength(1);
+      const body = sp.stub.bodies[0] as { address_to: Record<string, unknown>; address_from: Record<string, unknown> };
+      expect(body.address_to.city).toBe("C"); // snapshot destination
+      expect(body.address_from.street1).toBe("Corso Buenos Aires 2"); // snapshot origin
+      const evt = await db.query("SELECT payload FROM order_events WHERE order_id = $1 AND event_type = 'label_requoted'", [order.id]);
+      expect(evt.rows).toHaveLength(1);
+      const payload = evt.rows[0].payload as Record<string, unknown>;
+      expect(payload.amount_cents).toBe(700);
+      expect(payload.paid_amount_cents).toBe(733);
+    } finally {
+      sp.restore();
+    }
+  });
+
+  it("§5.3 Shippo fallback buy also transaction-ERRORs (THI-1756): terminal shippo_error, no second fallback attempt", async () => {
+    const order = await seedQuoteModeSoldOrder();
+    const sp = withShippoProvider(undefined, { txResponses: ["statusError", "statusError"] });
+    try {
+      const err = await buyShippingLabel(order.id, sellerId, { fromAddress: FROM_ADDR }).catch((e: unknown) => e as OrderFlowError);
+      expect(err.code).toBe("shippo_error");
+      expect(err.message).toContain("refused the label purchase");
+      expect(err.message).toContain("transaction status ERROR");
+      // One re-quote shipment POST, exactly two /transactions attempts — no
+      // third buy: a transaction-ERROR fallback fails the purchase terminally.
+      expect(sp.stub.bodies).toHaveLength(1);
+      expect(sp.stub.calls.filter((c) => c.endsWith("/transactions"))).toHaveLength(2);
+      const still = await db.query<{ status: string; quota: number }>(
+        "SELECT o.status, (SELECT COALESCE(SUM(used), 0) FROM seller_label_quota) AS quota FROM orders o WHERE o.id = $1", [order.id]);
+      expect(still.rows[0].status).toBe("sold"); // no label, buyer's paid line intact (§6 refund applies)
+      expect(Number(still.rows[0].quota)).toBe(2); // path A + re-quote guards each burned a slot (fail-closed); nothing bought
+    } finally {
+      sp.restore();
+    }
+  });
+
+  it("operator-funded Shippo buy transaction-ERROR (THI-1756): terminal provider error, no re-quote — the reclassification must not add one", async () => {
+    const { order, restore } = await seedSoldOrderWithLabels(undefined, { mode: "stripe" });
+    const sp = withShippoProvider(undefined, { txResponses: ["statusError"] });
+    try {
+      const err = await buyShippingLabel(order.id, sellerId, BUY_INPUT).catch((e: unknown) => e as OrderFlowError);
+      // The unchanged operator-funded catch wraps the refusal into a terminal
+      // provider error. Its code is the pre-interface "easypost_error"
+      // hardcode (not the spec's {provider}_error scheme) — left byte-identical
+      // per THI-2128 scope; provider-aware codes live on the quote-mode paths.
+      expect(err.code).toBe("easypost_error");
+      expect(err.message).toContain("Shippo refused the label purchase");
+      expect(err.message).toContain("transaction status ERROR");
+      // Exactly one quote shipment POST and one buy attempt — no re-quote in
+      // operator-funded mode (a refusal here never re-quotes).
+      expect(sp.stub.bodies).toHaveLength(1);
+      expect(sp.stub.calls.filter((c) => c.endsWith("/transactions"))).toHaveLength(1);
+      const still = await db.query<{ status: string }>("SELECT status FROM orders WHERE id = $1", [order.id]);
+      expect(still.rows[0].status).toBe("sold");
+    } finally {
+      sp.restore();
+      restore();
     }
   });
 

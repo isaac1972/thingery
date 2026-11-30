@@ -247,18 +247,33 @@ mode, read from the order row:
 **Label-quote mode (`label_quote` present):**
 
 1. Preconditions unchanged (seller party, `sold`, shippable, address visible).
-2. Try `buyEasyPostLabel(quote.shipment_id, quote.rate_id)` — the exact paid rate.
-3. If EasyPost rejects it (rate or shipment no longer purchasable), re-create the shipment
+2. Try the provider's exact-rate buy (`buyLabel(quote.shipment_id, quote.rate_id)`) — the exact paid rate.
+3. If the buy fails with a **refusal that spent nothing** — an HTTP-level rejection (rate or
+   shipment no longer purchasable), or, on Shippo, a `/transactions` answer with status
+   `ERROR` (a synchronous refusal: the HTTP request succeeded, the transaction only records
+   the failure, no label was bought — surfaced as a `ProviderError`, code `transaction_error`) —
+   re-create the shipment
    **solely from snapshot fields** — `label_quote.origin`, `label_quote.destination`,
    `weight_grams`, `dimensions_mm` — never from re-resolved account data (saved addresses
    are editable; re-resolving could quote for address A and ship to B). Then select the
    cheapest EUR rate; a `carrier_preference` is honored only when its cheapest match does
    not exceed the paid amount, otherwise it is ignored in favor of the cheapest rate. An
    `order_events` row (`label_requoted`) records the replacement (ids + amounts only).
+   Outcome-unknown transaction states deliberately do **NOT** re-quote: a `QUEUED` or
+   unrecognized status, or a `SUCCESS` payload missing its label URL / tracking number (or
+   with a non-https label URL), may still complete asynchronously or have already spent
+   money — a second buy risks a double purchase, so these surface as terminal errors
+   instead. This is the taxonomy the old "must surface, not be swallowed" rule covered;
+   it now applies exactly to these outcome-unknown classes.
    Fail-closed invariant at purchase entry, on both buy paths: `label_quote.destination`
    must equal `orders.shipping_address` field-for-field, or the purchase refuses — new
    error `label_destination_mismatch`, no spend — belt-and-braces against any future
    feature that mutates order addresses after the quote.
+   **Test-mode caveat:** Shippo TEST mode cannot transact some carrier routes
+   (observed: IT→IT Poste Italiane), so in test mode both the exact-rate buy and the
+   re-quote can end in a transaction `ERROR` there. The taxonomy above applies unchanged:
+   an `ERROR` on the re-quote is terminal (no second fallback attempt), and the §5.4
+   remedy set is the answer.
 4. **Rate-up rule:** the purchase proceeds only if the rate to buy costs ≤
    `label_quote.amount_cents`. The deployment never supplements a buyer-funded label. If the
    live cheapest rate exceeds the paid amount, fail closed with a new error code
