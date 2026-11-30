@@ -1,0 +1,161 @@
+# Pipeline watchdogs (THI-2197)
+
+Cheap detection layer for silent pipeline failure modes. The merge gate has its
+own detector (`gate-integrity`); this one watches the **deploy path** and the
+**Actions platform**. It is ops tooling only — it never deploys anything.
+
+| Watch                          | Cadence              | Failure mode it catches                                                            | Precedent                |
+| ------------------------------ | -------------------- | ---------------------------------------------------------------------------------- | ------------------------ |
+| Deploy-variable change         | hourly (public)      | A deploy arm switch (`DEPLOY_ENABLED`, `WEB_DEPLOY_ENABLED` on `thingery/platform`) flips silently | 2026-11-29 flip of both switches, no audit trail |
+| Deployed-SHA ancestry          | hourly (both repos)  | Force-push rewrite of `main`; merges that never deploy                              | THI-640 (2026-11-11)     |
+| Actions liveness canary        | hourly + weekly      | Org-wide Actions outage / startup failures                                          | THI-640                  |
+| Actions billing probe          | weekly (Mon 06:37 UTC) | Minutes overage; failed billing reads                                            | THI-640                  |
+
+Workflows: `.github/workflows/pipeline-watchdog.yml` in **both** repos — the
+public repo covers `DEPLOY_ENABLED` + the org billing probe; `thingery/platform`
+runs the same script on the ThinkPad runner for `WEB_DEPLOY_ENABLED` and the
+web deploy chain (repo-scoped tokens cannot read across repos; billing is
+org-level, so the API probe lives in the public repo).
+
+## How it works
+
+- **Variables**: every repo variable is snapshotted as a SHA-256 map — values
+  are never stored, printed, or transmitted anywhere (host IPs would otherwise
+  land in alerts). Any change is a finding; names ending in `ENABLED` (the arm
+  switches) are critical.
+- **Deployed SHA**: the newest successful run of `deploy.yml` on `main` defines
+  "deployed". The check then:
+  - alerts immediately when the deployed SHA is **not an ancestor** of `main`
+    HEAD (or unknown to git — the force-push/rewrite signature);
+  - alerts when `main` is ahead of the deployed SHA, no deploy run is in
+    flight, and the oldest undeployed commit is older than the 2-hour grace
+    window. On the platform repo (path-filtered deploys) a gap with no
+    `apps/web/**` or workflow changes is expected lag and never alerts.
+- **State** lives in `pipeline-watchdog-state.json` on branch
+  `ops/watchdog-state` (auto-created). It contains hashes only; it is written
+  only when the snapshot actually changes, so the branch history is a change
+  log. Deleting the branch resets the baseline (next run re-baselines
+  silently).
+- **Alerts** land on the "Pipeline watchdog alerts" tracking issue in the same
+  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): a persistent
+  condition reports once; a new change, billing cycle, or calendar day (for
+  liveness) re-alerts.
+
+## Paperclip visibility
+
+The tracking issue is GitHub-side. A scheduled **Paperclip triage routine**
+(Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog run history and any open
+"Pipeline watchdog alerts" issue and posts the status into Paperclip — that is
+the Paperclip-visible signal. Worst-case detection latency for Paperclip
+therefore adds up to the triage cadence; GitHub alerts exist within ~1h of a
+change. If you see an alert issue before DevOps does, @-mention it on any
+Paperclip task.
+
+## What each alert means — first response
+
+### Deploy variable `added`/`removed`/`changed` (`ENABLED` = critical)
+
+Someone created/deleted/flipped a repo variable. **If you did not do it, treat
+it as an incident** (precedent: the 2026-11-29 flip was discovered by hand, not
+detected). First response:
+
+1. Check the audit trail: the alert shows old/new value hashes; compare with
+   intent. Check org audit log (Settings → Audit log → "variables") for who/when.
+2. If unintentional: restore the value (`gh variable set <NAME> --body <value>`)
+   and record the restoration as a follow-up comment on the tracking issue —
+   the flip-back itself produces its own alert, closing the loop.
+3. If intentional: comment who/when/why on the tracking issue. The alert stays
+   as the audit trail; that is its job.
+
+While an arm switch is `false`, pushes to `main` do **not** deploy — the
+deploy-drift alert below will fire after the grace window as a consequence.
+
+### Deployed SHA is NOT an ancestor of main
+
+Force-push rewrite of `main`, or the deployed SHA vanished from history. Treat
+any unreviewed rewrite as an incident (ADR 0007 context). First response:
+
+1. `gh api /repos/<repo>/events` or the org audit log → identify the force-push
+   actor and the orphaned commits.
+2. Verify whether the current `main` tip went through the PR gate
+   (`gate-integrity` has the merge-by-merge reconstruction; cross-check its
+   tracking issue for the window).
+3. Re-deploy the restored tip (`gh workflow run deploy.yml`) once `main` is
+   known-good, and record the incident.
+
+### main is ahead of the deployed SHA (deploy drift)
+
+Merged commits never reached production (THI-640 signature), or deploys are
+paused (arm switch off — expect a variable alert on the same issue). First
+response:
+
+1. `gh run list --workflow=deploy.yml --limit 5` — if a run failed, fix the
+   cause and re-run (`gh workflow run deploy.yml`).
+2. If no run exists at all for the drifted SHA: either the switch is off
+   (restore it) or Actions was down (see liveness/billing below).
+3. On `thingery/platform`: a gap that touches no `apps/web/**` file is
+   expected lag — the detector already excludes it; if you see this alert
+   there, a web change really did skip deploy.
+
+### Actions billing read failed
+
+The probe could not read org billing. Only fires when `ACTIONS_BILLING_TOKEN`
+is configured (or under the drill). Response: check the token's expiry/scope
+(classic PAT, `admin:billing`, org owner), rotate if needed, update the
+`ACTIONS_BILLING_TOKEN` secret in `thingery/thingery`. Without the token the
+probe intentionally degrades to canary-only (logged, never alerted).
+
+### Actions minutes overage
+
+`used > included` for the cycle. Exceeding the spending limit rejects every
+job org-wide (THI-640). Response: raise the spending limit before the cycle
+ends (org owner), or cut hosted-runner usage; note that hosted minutes only
+come from this repo (the platform repo runs on its own runner).
+
+### Actions liveness canary degraded
+
+Scheduled workflows have not completed for >6h, or runs are
+`startup_failure`/`stuck` in the last 24h — the org-wide kill signature
+(billing failure kills every job at startup). Response:
+
+1. Check the billing alert above / org Settings → Billing → Actions.
+2. Check GitHub status (githubstatus.com) for Actions incidents.
+3. Once resolved, re-run `gh workflow run pipeline-watchdog.yml` and confirm
+   the hourly schedule resumes; verify a deploy follows the next `main` push.
+
+## Drills (detection proven, production untouched)
+
+Each detector is proven by a deliberate drill (THI-2197 acceptance). All
+drills run via `workflow_dispatch` on `pipeline-watchdog.yml` and are marked
+`[DRILL]` on the tracking issue:
+
+- **Variable detector** — real flip (safe window: no merge pending; flipping
+  `DEPLOY_ENABLED=false` only skips deploys of pushes that land in the
+  window): `gh variable set DEPLOY_ENABLED -R thingery/thingery --body false`,
+  wait for the next hourly run, verify the critical alert + flip-back alert
+  after restoring. Injected variant (no production touch): dispatch with
+  `drill_var: DEPLOY_ENABLED=false`.
+- **Ancestry detector** — dispatch with `drill_deployed_sha`:
+  - an old `main` commit → proves the drift path (deployed-SHA behind main);
+  - a side-branch SHA never merged → proves the rewrite path
+    (not-an-ancestor). `main` history itself is never rewritten.
+- **Billing read failure** — dispatch `mode: billing`,
+  `drill_billing_failure: true` → proves the read-failure alert path
+  end-to-end.
+
+Drill alerts stay on the tracking issue as evidence; they dedup like any other
+finding (unique fingerprints), so they never mask later real findings.
+
+## Provisioning the billing token (optional, org owner)
+
+The API probe needs a classic PAT of an org **owner** with the
+`admin:billing` scope, stored as the `ACTIONS_BILLING_TOKEN` secret in
+`thingery/thingery`. Until then, every weekly probe logs
+`ACTIONS_BILLING_TOKEN not configured — canary-only` and the liveness canary
+(hourly) is the org-wide outage detector.
+
+## Local testing
+
+`node --test`-style unit tests live in `tests/check-pipeline-watchdog.test.ts`
+(`npx vitest run tests/check-pipeline-watchdog.test.ts`). Dry runs:
+`GITHUB_TOKEN=… GITHUB_REPOSITORY=thingery/thingery node scripts/check-pipeline-watchdog.mjs --mode watchdog --dry-run`.
