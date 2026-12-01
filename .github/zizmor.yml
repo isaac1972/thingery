@@ -10,23 +10,6 @@
 # Rules referenced:
 #   https://docs.zizmor.sh/audits/
 rules:
-  unpinned-uses:
-    # Third-party actions referenced by major tag (@v4) and bumped by
-    # Dependabot. Pinning by tag does not pin supply-chain integrity (a
-    # moved tag is a code change). SHA-pin sweep removes these entries.
-    ignore:
-      - ci.yml:28
-      - ci.yml:29
-      - ci.yml:54
-      - ci.yml:69
-      - ci.yml:83
-      - content-marker-scan.yml:30
-      - content-marker-scan.yml:43
-      - gate-integrity.yml:57
-      - no-private-paths.yml:42
-      - no-private-paths.yml:71
-      - publish-mcp.yml:52
-      - publish-mcp.yml:54
   excessive-permissions:
     # pipeline-watchdog.yml writes its own state branch (contents: write,
     # hashes only, ops/watchdog-state) and appends to the single
