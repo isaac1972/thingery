@@ -182,6 +182,24 @@ per-moderator identity is a future enhancement, deliberately not built now
 (Simplicity: the smallest design that satisfies the need; a two-person team sharing a
 rotatable key is the existing accepted posture of the admin surface).
 
+### 7. Security-event logging on moderation actions (follow-up, PR-5)
+
+Post-PR-4 security review, informational note: seller-impacting moderation actions
+left only the DB audit trail. Every action run through the shared admin cores —
+suspend / takedown / dismiss — now emits a `moderation_action` security-event line
+(docs/security.md §6 pipeline): `action` plus `report_id` (one line per
+resolved/dismissed report) and `item_id` for the item-level actions — ids only. A
+suspend/takedown with zero open reports logs a single item-only line (`report_id`
+omitted), so a direct action is never invisible to incident response. The moderator
+reason, dismiss note and reporter motivation NEVER reach the log (no-payload rule,
+§6); the DB audit trail stays the content record. Both surfaces are covered by
+construction — the cores emit, the routes only transport. Failure paths
+(401/404/429) log nothing new: their limiter/auth signals are already covered.
+Rider on the same touch (security-review nit): the PRG `?action` verb gate uses
+`Object.hasOwn(REPORT_ACTION_VERBS, action)` instead of an `in` check, so
+prototype-chain keys (`?action=toString`) render no confirmation line (output was
+escaped; this removes the garbage, not an injection).
+
 ## Data model changes (protected: `db/schema.sql`)
 
 Additive, replay-safe — shipped as the idempotent guarded DO block the schema
@@ -219,6 +237,8 @@ unchanged (`open`,`resolved`,`dismissed` already cover the new transitions).
   suspended item simply returns not_found like a deleted one (API evolution: callers
   already handle not_found). `search_items`/feeds never returned non-`active` items.
 - Admin JSON API: additive routes listed above. Admin UI: one additive page.
+- Observability (PR-5): admin moderation routes now emit `moderation_action`
+  security-event lines on stdout — no request/response contract changes, ids only.
 - Public item/report API: unchanged. The report email payload gains one key
   (`motivation`) — additive, rendering ignores unknown keys.
 
@@ -261,6 +281,13 @@ DB-backed (skip-guarded, existing suites extended):
 - Reports queue JSON: boot gate, key, open-only list carries motivation; dismiss →
   dismissed, second dismiss → 404; queue reads on the page-class bucket, POSTs on
   `adminAttemptLimiter` (spec-review note N-2).
+- Security events (PR-5): a captured-log test asserts the `moderation_action` line
+  fires for all three actions with exactly the id fields — one line per resolved
+  report on suspend/takedown, an item-only line when zero reports resolved, and no
+  reason/note/motivation text anywhere in the JSON line (JSON surface); one session-
+  surface test proves the same core emission; type-level tests pin the field
+  whitelist (no free-text field can typecheck). The `?action=toString` confirmation
+  gate is pinned to render nothing.
 
 ## Rollout + rollback
 
@@ -320,6 +347,11 @@ it. No destructive step is required at any point.
    columns + auto-resolve on suspend/takedown + `GET /admin/reports` JSON + dismiss
    route + tests.
 4. **PR-4 (protected: `src/routes.ts`):** admin UI reports queue page + tests.
+5. **PR-5 (protected: `src/routes.ts`; event registry: `src/security-events.ts`):**
+   `moderation_action` security events on the three admin cores (ids only, no free
+   text) + `Object.hasOwn` PRG verb-gate fix + tests (events fire for all three
+   actions on both surfaces with no free-text content; type-level whitelist pins).
 
 PR-2 must land before PR-3/PR-4 (they act on the states it introduces). PR-1 has no
-dependency and can merge immediately.
+dependency and can merge immediately. PR-5 follows PR-4 (it instruments the shared
+cores PR-4 extracted and fixes PR-4's verb-gate nit).

@@ -1,0 +1,109 @@
+name: pipeline-watchdog
+
+# THI-2197 pipeline watchdogs — detection layer for silent pipeline failure
+# modes (companion to gate-integrity, which watches the merge gate):
+#   1. deploy-variable change alert (DEPLOY_ENABLED etc.; values are hashed,
+#      never stored or printed) — precedent: the 2026-11-29 flip with no
+#      audit trail;
+#   2. deployed-SHA ancestry alert (force-push rewrites of main, THI-640-style
+#      "merge shipped without deploy" drift);
+#   3. Actions-liveness canary (org-wide outage / billing kill shows up as a
+#      stale schedule + startup_failure runs, THI-640 precedent).
+# The weekly cron adds the Actions billing probe (org-level; the API needs an
+# ACTIONS_BILLING_TOKEN secret — classic PAT with admin:billing, NOT stored
+# yet; without it the probe degrades to the canary, by design).
+# Runbook: docs/pipeline-watchdog.md. Ops tooling only — never deploys.
+on:
+  schedule:
+    - cron: "41 * * * *"   # hourly watchdog (variables + ancestry + canary)
+    - cron: "37 6 * * 1"   # weekly Mon: + Actions billing probe
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "watchdog | billing"
+        type: choice
+        options: [watchdog, billing]
+        default: watchdog
+      dry_run:
+        description: "Report findings in the run log only, do not write the alert issue or state"
+        type: boolean
+        default: false
+      drill_var:
+        description: "Drill: NAME=VALUE injected into the variable comparison (production variables untouched)"
+        required: false
+      drill_deployed_sha:
+        description: "Drill: SHA substituted as the deployed SHA (old main commit → drift; side-branch SHA → rewrite)"
+        required: false
+      drill_billing_failure:
+        description: "Drill (mode=billing): simulate a billing-read failure to prove the alert path"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # state branch ops/watchdog-state (hashes only, change log)
+  issues: write     # create/append the "Pipeline watchdog alerts" tracking issue
+  actions: read     # deploy-run history, canary, startup-failure scan
+
+concurrency:
+  group: pipeline-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Variables + deployed-SHA ancestry + canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event.schedule != '37 6 * * 1' && !(github.event_name == 'workflow_dispatch' && inputs.mode == 'billing')
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0 # merge-base needs full history; a shallow clone would false-positive the rewrite alert
+          persist-credentials: false
+      - name: Watchdog check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VARS_JSON: ${{ toJSON(vars) }}
+          DEPLOY_WORKFLOW: deploy.yml
+          GATE_WORKFLOW: gate-integrity.yml
+          # Dispatch inputs pass through the environment — never as shell
+          # interpolation in the run block: `${{ }}` inside `run:` is text
+          # spliced into a bash command line (command injection, CWE-78),
+          # while an env var is inert data expanded quoted at use. The
+          # script's own argument validation still runs as the second gate.
+          WATCHDOG_DRY_RUN: ${{ inputs.dry_run }}
+          WATCHDOG_DRILL_VAR: ${{ inputs.drill_var }}
+          WATCHDOG_DRILL_DEPLOYED_SHA: ${{ inputs.drill_deployed_sha }}
+        run: |
+          args=(--mode watchdog)
+          if [ "${WATCHDOG_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "${WATCHDOG_DRILL_VAR}" ]; then args+=(--drill-var "${WATCHDOG_DRILL_VAR}"); fi
+          if [ -n "${WATCHDOG_DRILL_DEPLOYED_SHA}" ]; then args+=(--drill-deployed-sha "${WATCHDOG_DRILL_DEPLOYED_SHA}"); fi
+          exec node scripts/check-pipeline-watchdog.mjs "${args[@]}"
+
+  billing:
+    name: Weekly Actions billing probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event.schedule == '37 6 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'billing')
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Billing probe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GATE_WORKFLOW: gate-integrity.yml
+          # Optional: classic PAT with admin:billing on the org. Not provisioned
+          # yet (documented in docs/pipeline-watchdog.md) — probe degrades to
+          # the canary until it exists. Never printed by the script.
+          ACTIONS_BILLING_TOKEN: ${{ secrets.ACTIONS_BILLING_TOKEN }}
+          # Same env-not-interpolation rule as the watchdog job (boolean
+          # inputs render "true"/"false" — uniform quoting keeps the class
+          # closed even if an input type ever changes).
+          WATCHDOG_DRY_RUN: ${{ inputs.dry_run }}
+          WATCHDOG_DRILL_BILLING_FAILURE: ${{ inputs.drill_billing_failure }}
+        run: |
+          args=(--mode billing)
+          if [ "${WATCHDOG_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${WATCHDOG_DRILL_BILLING_FAILURE}" = "true" ]; then args+=(--drill-billing-failure); fi
+          exec node scripts/check-pipeline-watchdog.mjs "${args[@]}"

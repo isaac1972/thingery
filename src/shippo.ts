@@ -27,6 +27,11 @@
 //   status "SUCCESS", label_url (https, signed and expiring — stored as data
 //   at purchase) and tracking_number. `rate` comes back as the rate id only,
 //   so carrier, service and cost are read from GET /rates before buying.
+//   Outcome taxonomy (THI-1756): status "ERROR" is a synchronous refusal —
+//   nothing was bought — and maps to ProviderError so the §5.3 snapshot
+//   re-quote fallback engages; QUEUED/unknown statuses and malformed SUCCESS
+//   payloads stay plain terminal Errors (outcome unknown or money possibly
+//   spent — no re-quote, see buyShippoLabel).
 // - POST /tracks { carrier, tracking_number, metadata } → a TrackingStatus
 //   object; there is NO tracker object/id (unlike EasyPost trk_…), so the
 //   adapter synthesizes one deterministically via shippoTrackerId().
@@ -372,9 +377,22 @@ export async function createShippoShipment(
 /**
  * Buys the label for a previously created shipment — the one call that
  * spends money (`POST /transactions`). Returns null in degraded mode (key
- * unset); throws ShippoError on provider errors and on a malformed or
- * non-SUCCESS transaction payload (queued/errored/unknown statuses are
- * exceptional for async:false and must surface, not be swallowed).
+ * unset). Throw taxonomy (THI-1756, explicit transaction-outcome classes):
+ * - ShippoError: an HTTP-level provider rejection (non-2xx) — the request
+ *   itself failed, nothing was bought.
+ * - ProviderError (code "transaction_error"): the transaction answered with
+ *   status "ERROR". That is the provider synchronously refusing the purchase
+ *   — the HTTP request succeeded and NOTHING was bought (the transaction is
+ *   only a record of the refusal), so the §5.3 snapshot re-quote fallback in
+ *   buyQuoteModeLabel may safely engage. Plain ProviderError, not ShippoError:
+ *   no HTTP request failed, and ShippoError's template would fabricate an
+ *   "HTTP {status}" prefix.
+ * - plain Error: QUEUED or unrecognized status, or a SUCCESS payload that is
+ *   malformed (missing label_url / tracking_number) or carries a non-https
+ *   label_url. Here the outcome is unknown (async completion still possible)
+ *   or money may already have been spent, so NO re-quote — a second buy risks
+ *   a double purchase. These are exceptional for async:false and must
+ *   surface, not be swallowed.
  */
 export async function buyShippoLabel(
   shipmentId: string,
@@ -403,6 +421,16 @@ export async function buyShippoLabel(
   const trackingCode =
     typeof body.tracking_number === "string" && body.tracking_number.length > 0 ? body.tracking_number : undefined;
 
+  // Transaction-outcome taxonomy (THI-1756, see the docstring): status
+  // "ERROR" = the provider refused synchronously, nothing was bought —
+  // ProviderError so §5.3 re-quote engages (message preserved verbatim from
+  // the plain-Error era; status 200 is the truthful HTTP outcome of the
+  // POST /transactions call, which succeeded). Every other non-SUCCESS or
+  // malformed payload stays a plain terminal Error with no re-quote:
+  // outcome unknown or money possibly spent — never risk a double purchase.
+  if (status === "ERROR") {
+    throw new ProviderError("shippo label purchase failed: transaction status ERROR", 200, "transaction_error");
+  }
   if (status !== "SUCCESS" || !labelUrl || !trackingCode) {
     throw new Error(
       status === "SUCCESS"

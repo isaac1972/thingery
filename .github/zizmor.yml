@@ -1,0 +1,22 @@
+# zizmor per-finding ignore allowlist (THI-2221).
+#
+# The Actions security lint workflow runs zizmor at
+# --min-severity=high --min-confidence=high; findings NOT ignored here
+# fail the build. Every entry below is a reviewed allowlist decision with
+# a justification. Rule format: filename.yml[:line[:column]] (base
+# filename, 1-based). Shrinking this file is always welcome; growing it
+# requires Security review of a concrete justification.
+#
+# Rules referenced:
+#   https://docs.zizmor.sh/audits/
+rules:
+  excessive-permissions:
+    # pipeline-watchdog.yml writes its own state branch (contents: write,
+    # hashes only, ops/watchdog-state) and appends to the single
+    # "Pipeline watchdog alerts" tracking issue (issues: write) — both
+    # are the workflow's documented function (docs/pipeline-watchdog.md).
+    # actions: read is the minimum for deploy-history scans. No job here
+    # can be narrowed further without breaking the alert path.
+    ignore:
+      - pipeline-watchdog.yml:43
+      - pipeline-watchdog.yml:44

@@ -18,8 +18,27 @@ task. This document exists so that never needs to happen again.
    Never reuse a previous run's account, never use a real-looking domain, and
    never use `@example.com` or the bare domain of a real mailbox provider —
    the tag + fake domain is what makes future audits easy.
-2. **Delete the account before the run ends.** The same heartbeat that created
-   the account deletes it. If the run created items, decide first:
+
+   Rule 1 is also what will hide your fixtures from the public feed once the
+   synthetic-feed exclusion ships (THI-2184,
+   `docs/specs/synthetic-feed-exclusion.md`): reserved identities
+   (`ops+…@thingery.test`, `@test.thingery.dev`, `@demo.thingery.dev`) get
+   `sellers.is_synthetic = true` set automatically at creation by a DB
+   trigger, and flagged rows are excluded from public feed surfaces. A
+   real-looking domain is never auto-flagged — it could be a real user — so
+   violating rule 1 leaves your rows publicly visible for anyone to browse,
+   and the same-run cleanup gate (rule 2), the audit sweep below, and a
+   scoped purge are then the only nets.
+2. **Delete everything the run created, in the same run — and prove it before
+   you are done.** The same heartbeat that created the account deletes it,
+   and the run is not done until the deletion is verified: run
+   `scripts/check-fixture-leaks.sh` and confirm the sweep reports no row
+   carrying your run's `ops+thiXXX` tag — a successful delete removes the
+   seller and cascades its items, so nothing with your tag survives the
+   sweep. The only accepted exception is a rule-4 skip, documented in the
+   issue. Rows the sweep reports from *other* runs are their own issues'
+   purge backlog — they do not satisfy your gate, and your rows must not
+   join them. If the run created items, decide first:
    - **Items that only exist to prove the smoke test worked** → they are
      deleted together with the account: `items.seller_id` is
      `ON DELETE CASCADE` (`db/schema.sql`), so `DELETE FROM sellers` removes
@@ -28,6 +47,13 @@ task. This document exists so that never needs to happen again.
    - **Items someone may still want** (demo/walkthrough data) → archive or
      delete the items explicitly first, then delete the seller. Record in the
      issue what was kept and why.
+
+   Verify creation the durable way, too: prove a fixture exists with
+   get-by-id on the id returned by the create response — never by finding it
+   through `search_items`. Once the feed exclusion ships, public search stops
+   returning synthetic rows entirely, so search-based verification must not
+   be relied on: for a rule-1-compliant fixture, "found it in search" then
+   means a leak (rule-1 violation), not a confirmation.
 3. **Record the cleanup in the task comment** — account email, seller id,
    item count at deletion, and the after-state. A cleanup that is not
    documented did not happen.
