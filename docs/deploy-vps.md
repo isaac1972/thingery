@@ -94,6 +94,56 @@ curl https://thingery.dev/healthz          # {"ok":true,...}
 curl https://thingery.dev/llms.txt | head
 ```
 
+### 3.1 Semantic search embeddings (optional)
+
+Without `EMBED_API_KEY` the app runs keyword-only (contiguous substring
+match). With a funded, OpenAI-compatible embeddings endpoint wired in,
+search additionally uses cosine similarity over `vector(1536)` columns, so
+multi-word and reworded queries match. Wiring (values only in `.env`, never
+committed):
+
+```bash
+EMBED_API_URL=https://api.openai.com/v1/embeddings   # or a base URL; /embeddings is appended
+EMBED_API_KEY=<key>
+EMBED_MODEL=text-embedding-3-small
+EMBED_DIMS=                                          # only when the model's default isn't 1536
+```
+
+- **Probe before wiring (THI-1743 lesson):** some OpenAI-compatible gateways
+  serve no embeddings model at all even on a funded account, and some models
+  default to dims other than 1536. Before activating, probe the endpoint and
+  require a 1536-length vector back (run from the VPS, values stay in `.env`):
+
+```bash
+set -a; . /opt/thingery/.env; set +a
+curl -s "$EMBED_API_URL" -H "Authorization: Bearer $EMBED_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$EMBED_MODEL\",\"input\":\"probe\",\"dimensions\":1536}" \
+  | jq '.data[0].embedding | length'   # must print 1536
+```
+
+  Models that accept a `dimensions` parameter (256–2048 on several providers)
+  pair with `EMBED_DIMS=1536`; endpoints that ignore the parameter must be
+  natively 1536-dim. Either way `src/embed.ts` drops wrong-dim vectors and
+  falls back to keyword search — never a failed write.
+- **Existing rows are not re-embedded on edit** — after activating keys, run
+  the idempotent backfill (covers items, buyer_intents, wanted_items; skips
+  rows that already have a vector; aborts loudly when `EMBED_API_KEY` is
+  unset):
+
+```bash
+# inside the app container's project dir, with the overlay form on the
+# flagship VPS (see warning at the top); plain form for self-hosters
+docker compose -f docker-compose.prod.yml exec app sh -c "npm run backfill:embeddings -- --dry-run"
+docker compose -f docker-compose.prod.yml exec app npm run backfill:embeddings
+# verify
+docker compose -f docker-compose.prod.yml exec -T db psql -U thingery -d thingery \
+  -c "SELECT count(*) FILTER (WHERE embedding IS NOT NULL) AS with_emb, count(*) FROM items;"
+```
+
+Rollback: empty `EMBED_API_KEY` + `up -d` returns to keyword-only (vectors
+stay in the db, unused).
+
 ## 4. Nightly backups (do not skip)
 
 The Item Graph is the asset. Backups are **encrypted before they touch disk**

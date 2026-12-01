@@ -11,7 +11,8 @@
 //   - billingFindings: overage, read-failed, drill, canary liveness, and the
 //     documented "unconfigured billing token" degradation (never a finding);
 //   - collectMarkers/selectNewFindings: fingerprint dedup on the tracking
-//     issue, same machinery as gate-integrity.
+//     issue (bot-authored entries only — quotes by humans never seed
+//     suppression), same machinery as gate-integrity.
 //
 // Pure function tests: no GitHub access, no DB.
 
@@ -156,12 +157,20 @@ describe("billingFindings", () => {
 });
 
 describe("dedup machinery", () => {
-  it("collectMarkers/selectNewFindings suppress already-reported fingerprints", () => {
+  const BOT = { login: "github-actions[bot]", type: "Bot" };
+  const HUMAN = { login: "triage-human", type: "User" };
+
+  it("collectMarkers/selectNewFindings suppress already-reported fingerprints (bot-authored markers only)", () => {
     const findings = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B });
-    const markers = collectMarkers([`body text\n<!-- watchdog-fp=${findings[0].fingerprint} -->`]);
+    const fp = findings[0].fingerprint;
+    // bot-authored entries seed suppression
+    const markers = collectMarkers([{ author: BOT, text: `body text\n<!-- watchdog-fp=${fp} -->` }]);
     expect(selectNewFindings(markers, findings)).toHaveLength(0);
     const other = varFindings({ WEB_DEPLOY_ENABLED: SHA_A }, { WEB_DEPLOY_ENABLED: SHA_B });
     expect(selectNewFindings(markers, other)).toHaveLength(1);
+    // markers pasted/quoted by anyone else never seed suppression
+    const quoted = collectMarkers([{ author: HUMAN, text: `quoted receipt\n<!-- watchdog-fp=${fp} -->` }]);
+    expect(selectNewFindings(quoted, findings)).toHaveLength(1);
   });
 });
 
