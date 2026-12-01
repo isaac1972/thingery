@@ -39,9 +39,9 @@ function fakeStripe(opts: { reversalFails?: boolean } = {}) {
   const client = {
     paymentIntents: {
       retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
+        // THI-2130 payout read: expanded PI → succeeded charge → balance
+        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+        // fee 182 → the seller receives the full 10500; the platform absorbs
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
@@ -341,9 +341,9 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     const client = {
     paymentIntents: {
       retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
+        // THI-2130 payout read: expanded PI → succeeded charge → balance
+        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+        // fee 182 → the seller receives the full 10500; the platform absorbs
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
