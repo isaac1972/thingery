@@ -243,9 +243,46 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     const r = await resolve(seed1.orderId, { outcome: "refund", note: "chargeback won by buyer" });
     expect(r.status).toBe(200);
     expect(((await r.json()) as { status: string }).status).toBe("refunding");
-    expect(calls.some((c) => c.startsWith("reversal:"))).toBe(true);
+    expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(true);
     expect(calls.some((c) => c.startsWith("refunds.create:"))).toBe(true);
-    expect(consoleError).toHaveBeenCalled(); // shortfall alert
+    // D7 (THI-1622): success logs one info line — the old unconditional
+    // "[admin] … shortfall possible" console.error fired even when the
+    // reversal landed. Success also persists the durable reversal state.
+    expect(consoleError).not.toHaveBeenCalled();
+    const rec = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rec.rows[0].reversal).toMatchObject({ status: "reversed", via: "reversal" });
+  });
+
+  it("outcome=refund with a FAILING reversal: refund proceeds + tracked debt recorded + alert (THI-1622 §A4)", async () => {
+    const { client, calls } = fakeStripe({ reversalFails: true });
+    setStripeForTests(client);
+    const seed1 = await seedDisputed("stripe", true, false);
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    const { runSweeps } = await import("../src/orders-sweep.js");
+    const { orderFlowConfig } = await import("../src/config.js");
+    const idle = { ...orderFlowConfig(), disputeStaleDays: 999, disputeAutorefundHours: 999, staleSoldDays: 999, inTransitStuckDays: 999, pickupAutoconfirmDays: 999, stuckMoneyAlertDays: 999 };
+    await runSweeps(idle);
+    await applyTransition({ orderId: seed1.orderId, trigger: "chargeback", actor: { type: "stripe", id: "dp_" }, restoreTo: "delivered" });
+    process.env.OPERATOR_ALERT_EMAIL = "thi1622@example.test";
+    consoleError.mockClear();
+    try {
+      const r = await resolve(seed1.orderId, { outcome: "refund", note: "chargeback won by buyer" });
+      expect(r.status).toBe(200); // buyer-first: the refund proceeds regardless
+      expect(((await r.json()) as { status: string }).status).toBe("refunding");
+      expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(true); // same §6.6 idempotency key
+      expect(calls.some((c) => c.startsWith("refunds.create:"))).toBe(true);
+      // The gap is now tracked debt, not a lost log line: durable state +
+      // deduped audit row + operator alert.
+      const rec = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+      expect(rec.rows[0].reversal).toMatchObject({ status: "failed", attempts: 1 });
+      const ev = await db.query("SELECT dedupe_key FROM order_events WHERE order_id = $1 AND dedupe_key = $2", [seed1.orderId, `reversal:${seed1.orderId}:failed:1`]);
+      expect(ev.rows.length).toBe(1);
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:reversal_failed:${seed1.orderId}`]);
+      expect(box.rows[0].c).toBe(1);
+      expect(consoleError).toHaveBeenCalled(); // console floor on failure
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
   });
 
   it("outcome=release (stripe): payout_pending + transfer created", async () => {
