@@ -48,7 +48,10 @@ internal ops tracker (Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog
 run history and any open "Pipeline watchdog alerts" issue and posts the
 status to the internal board — that is the operator-visible signal. Worst-case
 detection latency for the board therefore adds up to the triage cadence;
-GitHub alerts exist within ~1h of a change. If you see an alert issue before
+GitHub alerts exist within ~1h of a change the watchdog detects; detecting a
+dead scheduled pipeline itself can take longer (staleness threshold plus the
+time until the next run actually executes — see the liveness canary below).
+If you see an alert issue before
 DevOps does, flag it on the internal task.
 
 ## What each alert means — first response
