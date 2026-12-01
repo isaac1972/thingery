@@ -221,4 +221,41 @@ describe("watchdog full runs (state-write discipline)", () => {
     expect(await script.main(["--drill-var", "noequals"])).toBe(2);
     expect(calls).toHaveLength(0);
   });
+
+  // THI-2271 Finding 3 regression (same hang class as the #354 review-submit
+  // fix): a hung billing read must degrade to the read-failed ALERT within the
+  // fetch timeout, never stall the run until timeout-minutes kills it blind.
+  // Against the pre-fix script (no signal) this test hangs and fails on the
+  // vitest timeout; with the fix the AbortSignal fires and billingProbe
+  // returns read-failed (http 0).
+  it("billing run with a hung billing read: read-failed alert instead of hanging forever", async () => {
+    process.env.ACTIONS_BILLING_TOKEN = "test-billing-token";
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "50";
+    const hangUrl = "/orgs/thingery/settings/billing/actions";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url, init) => {
+        if (String(url).includes(hangUrl)) {
+          // Compliant-fetch hang: never resolves on its own, but honors the
+          // abort signal (the old script passes none → true hang → test fails
+          // on timeout; the fixed script aborts at 50ms).
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")));
+          });
+        }
+        if (String(url).includes("/actions/")) return Promise.resolve(jsonResponse(true, { workflow_runs: [] }));
+        throw new Error(`unexpected fetch in test harness: ${url}`);
+      }),
+    );
+    gitBehavior.impl = () => {
+      throw new Error("unexpected git call in billing mode");
+    };
+    const t0 = Date.now();
+    const code = await script.main(["--mode", "billing", "--dry-run", "--fail-on-findings"]);
+    const elapsed = Date.now() - t0;
+    delete process.env.ACTIONS_BILLING_TOKEN;
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+    expect(elapsed).toBeLessThan(5000);
+    expect(code).toBe(1); // the read-failed finding surfaced (instead of a blind hang or exit 2)
+  });
 });

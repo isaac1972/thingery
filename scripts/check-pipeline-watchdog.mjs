@@ -94,6 +94,13 @@ const CANARY_MAX_AGE_MS = 6 * 60 * 60 * 1000; // scheduled workflow staleness th
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
+/** Hard fetch timeout in ms. WATCHDOG_FETCH_TIMEOUT_MS override; zero,
+ * garbage or negative → 30s fallback / abort, fail-closed either way
+ * (house pattern: review-submit's REVIEW_SUBMIT_FETCH_TIMEOUT_MS). */
+export function fetchTimeoutMs() {
+  return Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS) || 30_000;
+}
+
 // ---------------------------------------------------------------- helpers
 
 /** Pure: SHA-256 hex of a string (values are hashed, never stored/printed). */
@@ -104,6 +111,11 @@ export function sha256hex(s) {
 function api(path, opts = {}) {
   return fetch(`${API}${path}`, {
     ...opts,
+    // Hard timeout (THI-2271 Finding 3, same hang class as the #354
+    // review-submit fix): a hung connection must fail the run fast (exit 2,
+    // retried by the next schedule) instead of stalling blind until
+    // timeout-minutes kills the run.
+    signal: AbortSignal.timeout(fetchTimeoutMs()),
     headers: {
       Authorization: `Bearer ${TOKEN}`,
       Accept: "application/vnd.github+json",
@@ -415,9 +427,19 @@ async function startupFailures24h() {
 
 async function billingProbe(token) {
   if (!token) return { status: "unconfigured" };
-  const res = await fetch(`${API}${ORG_BILLING_PATH}`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-  });
+  let res;
+  try {
+    res = await fetch(`${API}${ORG_BILLING_PATH}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(fetchTimeoutMs()),
+    });
+  } catch {
+    // A timeout/hung read IS a failed billing read: degrade to the alerting
+    // branch (http 0) instead of bubbling an abort that would kill the whole
+    // run without any alert.
+    console.error("pipeline-watchdog: billing read failed (timeout or unreachable)");
+    return { status: "read-failed", json: { http: 0 } };
+  }
   if (!res.ok) {
     console.error(`pipeline-watchdog: billing read failed (HTTP ${res.status})`);
     return { status: "read-failed", json: { http: res.status } };

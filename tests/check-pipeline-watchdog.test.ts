@@ -21,6 +21,7 @@ import {
   collectMarkers,
   deployFindings,
   driftDecision,
+  fetchTimeoutMs,
   hashShort,
   isDeployablePath,
   parseArgs,
@@ -223,6 +224,19 @@ describe("dedup machinery", () => {
 });
 
 describe("drill plumbing and small helpers", () => {
+  // THI-2271 Finding 3: hard fetch timeouts (house pattern: review-submit's
+  // REVIEW_SUBMIT_FETCH_TIMEOUT_MS — #354).
+  it("fetchTimeoutMs: 30s default, env override, zero/garbage falls back (fail-closed)", () => {
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+    expect(fetchTimeoutMs()).toBe(30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "1234";
+    expect(fetchTimeoutMs()).toBe(1234);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "0";
+    expect(fetchTimeoutMs()).toBe(30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "garbage";
+    expect(fetchTimeoutMs()).toBe(30_000);
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+  });
   it("parseArgs accepts repeated drill vars and rejects malformed ones", () => {
     const args = parseArgs(["--mode", "watchdog", "--drill-var", "DEPLOY_ENABLED=false", "--drill-var", "OTHER=x", "--dry-run"]);
     expect(args.drillVars).toEqual({ DEPLOY_ENABLED: "false", OTHER: "x" });
