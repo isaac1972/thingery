@@ -16,8 +16,9 @@ COPY db ./db
 COPY public ./public
 CMD ["npx", "tsx", "watch", "src/index.ts"]
 
-# --- runtime stage ---
-FROM node:22-alpine
+# --- runtime stage (the image docker-compose.prod.yml deploys; named so CI
+# can gate PRs on building exactly this stage — THI-2333) ---
+FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
