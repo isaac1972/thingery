@@ -118,14 +118,23 @@ come from this repo (the platform repo runs on its own runner).
 
 ### Actions liveness canary degraded
 
-Scheduled workflows have not completed for >6h, or runs are
+A scheduled workflow has had no successful run for >24h, or runs are
 `startup_failure`/`stuck` in the last 24h — the org-wide kill signature
-(billing failure kills every job at startup). Response:
+(billing failure kills every job at startup). The 24h threshold (THI-2287)
+matches observed scheduler reality: GitHub delivers `schedule` events
+best-effort with no SLA — on the */30 cron only ~2-3 of the nominal 48 daily
+slots materialize (quiet gaps median ~8.8h, max 13.8h over
+2026-11-24..12-01) — so a quiet gap is healthy, and the canary counts the
+last success of ANY trigger: a day with merges never pages. Response:
 
 1. Check the billing alert above / org Settings → Billing → Actions.
 2. Check GitHub status (githubstatus.com) for Actions incidents.
 3. Once resolved, re-run `gh workflow run pipeline-watchdog.yml` and confirm
    the hourly schedule resumes; verify a deploy follows the next `main` push.
+4. If a day-scale heartbeat is ever too slow for a workflow, give it an
+   explicit trigger instead (`repository_dispatch` from a pinger on the VPS)
+   — do not shrink this threshold back under the observed 13.8h worst
+   healthy gap (THI-2287).
 
 ## Drills (detection proven, production untouched)
 

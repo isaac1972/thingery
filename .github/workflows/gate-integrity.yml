@@ -11,7 +11,22 @@ name: gate-integrity
 # require_last_push_approval, enforce_admins).
 #
 # Runs every 30 minutes, on every push to main, and on demand (with optional
-# explicit window for manual backfills). Uses only the built-in GITHUB_TOKEN;
+# explicit window for manual backfills).
+#
+# Cadence reality (THI-2287): GitHub `schedule` events are best-effort with no
+# SLA — on this repo's */30 slots, only ~2-3 events/day materialize (quiet-
+# window gaps of 5-14h are normal; median ~8.8h, max 13.8h over
+# 2026-11-24..12-01, 20 events in 319 slots), independent of minute offset
+# (the hourly watchdog at :41 dropped identically), and an event that does
+# arrive starts its run instantly — the drop is scheduler-side, never the
+# runner. The push trigger below is the primary detection path: every merge
+# to main is scanned within minutes and the incremental window covers runs
+# lost to concurrency cancels. The schedule is a liveness heartbeat only; the
+# pipeline watchdog's Actions-liveness canary alerts after 24h without ANY
+# successful run of this workflow, sized to observed scheduler behavior
+# rather than the nominal 30-minute cadence.
+#
+# Uses only the built-in GITHUB_TOKEN;
 # no secrets, no PATs.
 on:
   schedule:
