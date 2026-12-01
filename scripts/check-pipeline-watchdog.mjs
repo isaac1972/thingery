@@ -98,7 +98,7 @@ const TRACKING_TITLE = "Pipeline watchdog alerts";
 // schedule events the next run (and so the alert) can land well after 24h of
 // silence, and if the runner is offline or Actions itself is down no watchdog
 // run happens at all, so nothing pages from Actions until runs resume. The
-// Mon/Thu Paperclip triage routine (reads run history via the API) is the
+// Mon/Thu ops triage routine (reads run history via the API) is the
 // Actions-independent backstop for those gaps (THI-2287).
 const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
