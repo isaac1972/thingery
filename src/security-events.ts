@@ -220,7 +220,17 @@ export type SecurityEvent =
       call_cap?: number;
       daily_tokens?: number;
       token_budget?: number;
-    };
+    }
+  /** Report-moderation spec PR-5 (post-PR-4 security review follow-up): one
+   *  line per seller-impacting moderation action run through the shared admin
+   *  cores — suspend / takedown / dismiss (Bearer JSON + session UI surfaces
+   *  emit identically because the cores own the state machine). Ids only: one
+   *  line per resolved/dismissed report (report_id) plus the item uuid for
+   *  the item-level actions; a suspend/takedown with zero open reports logs
+   *  a single item-only line so a direct action is never invisible to
+   *  incident response. The moderator reason, dismiss note and reporter
+   *  motivation NEVER reach the log (no-payload rule, §6). */
+  | { type: "moderation_action"; action: "suspend" | "takedown" | "dismiss"; report_id?: string; item_id?: string };
 export interface SecurityEventContext {
   sellerId?: string;
   ip?: string;
@@ -289,6 +299,12 @@ export function logSecurityEvent(event: SecurityEvent, ctx: SecurityEventContext
           ...(event.call_cap !== undefined ? { call_cap: event.call_cap } : {}),
           ...(event.daily_tokens !== undefined ? { daily_tokens: event.daily_tokens } : {}),
           ...(event.token_budget !== undefined ? { token_budget: event.token_budget } : {}),
+        }
+      : {}),
+    ...(event.type === "moderation_action"
+      ? {
+          ...(event.report_id !== undefined ? { report_id: event.report_id } : {}),
+          ...(event.item_id !== undefined ? { item_id: event.item_id } : {}),
         }
       : {}),
     sellerId: ctx.sellerId ?? null,

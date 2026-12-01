@@ -157,6 +157,28 @@ describe("listing_write limit field (GH #212 / THI-542, THI-543 Q4)", () => {
   });
 });
 
+describe("moderation_action event (report-moderation spec PR-5)", () => {
+  it("accepts the three action literals with optional uuid ids only", () => {
+    const suspend: SecurityEvent = { type: "moderation_action", action: "suspend", report_id: "uuid", item_id: "uuid" };
+    const takedown: SecurityEvent = { type: "moderation_action", action: "takedown", item_id: "uuid" };
+    const dismiss: SecurityEvent = { type: "moderation_action", action: "dismiss", report_id: "uuid" };
+    expectTypeOf(suspend).toBeObject();
+    expectTypeOf(takedown).toBeObject();
+    expectTypeOf(dismiss).toBeObject();
+  });
+
+  it("the action union is exactly suspend | takedown | dismiss", () => {
+    // @ts-expect-error reinstate is not a moderation_action verb
+    const event: SecurityEvent = { type: "moderation_action", action: "reinstate" };
+    expectTypeOf(event).toBeObject();
+  });
+
+  it("no free-text fields exist — the whitelist is exact (ids only)", () => {
+    // @ts-expect-error excess property: moderator reason never reaches the log
+    logSecurityEvent({ type: "moderation_action", action: "dismiss", report_id: "uuid", reason: "looked fine" });
+  });
+});
+
 describe("chatgpt_oauth_error reason union (THI-193 §3.3)", () => {
   it("accepts only the fixed terminal-refresh slugs", () => {
     expectTypeOf<ChatgptOauthErrorReason>().toEqualTypeOf<
