@@ -177,6 +177,18 @@ describe("watchdog full runs (state-write discipline)", () => {
     expect(body).toContain("watchdog-fp=");
     expect(body).toContain("DEPLOY_ENABLED");
     expect(body).toContain("Deployed SHA is NOT an ancestor");
+
+    // THI-2271 (THI-2263 Finding 2): the posted markers must be drill-namespace
+    // hashes — never the production fingerprints an identical real event would
+    // compute (a burned production marker would permanently suppress the real
+    // alert: drill DEPLOY_ENABLED flip == a real false→true arm switch).
+    const drillValueHash = sha256hex("drill-secret-value");
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|var|OTHER|added||${drillValueHash}`)}`);
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|var|DEPLOY_ENABLED|changed|${sha256hex("false")}|${sha256hex("true")}`)}`);
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|deploy-sha|${DEPLOYED_DRILL}|${HEAD}`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`var|OTHER|added||${drillValueHash}`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`var|DEPLOY_ENABLED|changed|${sha256hex("false")}|${sha256hex("true")}`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`deploy-sha|${DEPLOYED_DRILL}|${HEAD}`)}`);
   });
 
   it("dry-run drill: findings surface but NOTHING is written", async () => {

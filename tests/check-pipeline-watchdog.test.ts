@@ -19,6 +19,7 @@ import { describe, expect, it } from "vitest";
 import {
   billingFindings,
   collectMarkers,
+  deployFindings,
   driftDecision,
   hashShort,
   isDeployablePath,
@@ -74,6 +75,69 @@ describe("varFindings", () => {
     const flipOn = varFindings({ DEPLOY_ENABLED: SHA_B }, { DEPLOY_ENABLED: SHA_A })[0].fingerprint;
     expect(flipOff).toBe(varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B })[0].fingerprint);
     expect(flipOff).not.toBe(flipOn);
+  });
+
+  // THI-2271 (THI-2263 Finding 2): drill findings used to compute PRODUCTION
+  // fingerprints, so a drill burned the exact marker a later real event of the
+  // same shape would need to alert — an alert-suppression primitive.
+  it("THE THI-2271 regression: drill findings are namespaced and never collide with production fingerprints", () => {
+    const prev = { DEPLOY_ENABLED: SHA_A, GONE: SHA_B };
+    const next = { DEPLOY_ENABLED: SHA_B, NEW: SHA_C };
+    const prod = varFindings(prev, next);
+    const drill = varFindings(prev, next, { drill: true });
+    for (const f of drill) {
+      expect(f.fingerprint).toBe(sha256hex(`drill|var|${f.name}|${f.change}|${f.from ?? ""}|${f.to ?? ""}`));
+    }
+    for (const f of prod) {
+      expect(f.fingerprint).toBe(sha256hex(`var|${f.name}|${f.change}|${f.from ?? ""}|${f.to ?? ""}`));
+    }
+    const prodSet = new Set(prod.map((f) => f.fingerprint));
+    for (const f of drill) expect(prodSet.has(f.fingerprint)).toBe(false);
+  });
+
+  it("THE burn scenario: a reported drill marker does not suppress the later real alert", () => {
+    const drillFp = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, { drill: true })[0].fingerprint;
+    const markers = collectMarkers([`<!-- watchdog-fp=${drillFp} -->`]);
+    const realFinding = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B })[0];
+    expect(selectNewFindings(markers, [realFinding])).toHaveLength(1);
+  });
+});
+
+describe("deployFindings", () => {
+  const HEAD = "a".repeat(40);
+  const DRILL_SHA = "c".repeat(40);
+
+  it("maps a not-ancestor decision to a production fingerprint, carrying the ancestor fact", () => {
+    const [f] = deployFindings({ kind: "deploy-sha-not-on-main", ancestor: "not-ancestor" }, {
+      drill: false,
+      deployedSha: DRILL_SHA,
+      head: HEAD,
+    });
+    expect(f).toMatchObject({ kind: "deploy-sha-not-on-main", ancestor: "not-ancestor" });
+    expect(f.fingerprint).toBe(sha256hex(`deploy-sha|${DRILL_SHA}|${HEAD}`));
+  });
+
+  it("THI-2271: SHA drills are namespaced (drill|deploy-sha / drill|deploy-drift) and never equal the production fingerprint", () => {
+    const drillRewrite = deployFindings({ kind: "deploy-sha-not-on-main", ancestor: "not-ancestor" }, {
+      drill: true,
+      deployedSha: DRILL_SHA,
+      head: HEAD,
+    })[0];
+    expect(drillRewrite.fingerprint).toBe(sha256hex(`drill|deploy-sha|${DRILL_SHA}|${HEAD}`));
+    const prodRewrite = deployFindings({ kind: "deploy-sha-not-on-main", ancestor: "not-ancestor" }, {
+      drill: false,
+      deployedSha: DRILL_SHA,
+      head: HEAD,
+    })[0];
+    expect(prodRewrite.fingerprint).toBe(sha256hex(`deploy-sha|${DRILL_SHA}|${HEAD}`));
+    expect(drillRewrite.fingerprint).not.toBe(prodRewrite.fingerprint);
+
+    const drillDrift = deployFindings({ kind: "deploy-drift" }, { drill: true, deployedSha: DRILL_SHA, head: HEAD })[0];
+    expect(drillDrift.fingerprint).toBe(sha256hex(`drill|deploy-drift|${DRILL_SHA}|${HEAD}`));
+  });
+
+  it("a null decision yields no findings", () => {
+    expect(deployFindings(null, { drill: true, deployedSha: DRILL_SHA, head: HEAD })).toHaveLength(0);
   });
 });
 

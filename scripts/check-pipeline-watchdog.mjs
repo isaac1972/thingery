@@ -62,6 +62,10 @@
  * the stored snapshot; --drill-deployed-sha substitutes a chosen "deployed"
  * SHA (an old main commit → drift path, a side-branch commit → rewrite
  * path); --drill-billing-failure forces the billing-read failure branch.
+ * Drill findings are fingerprint-namespaced (drill|var|…, drill|deploy-sha|…,
+ * drill|deploy-drift|…; billing drills were already billing-drill|…) so a
+ * drill can never burn a production dedupe marker and suppress the later
+ * real alert of the same shape (THI-2271, THI-2263 Finding 2).
  *
  * Exit codes: 0 ok (findings delivered or none), 1 findings with
  * --fail-on-findings, 2 operational error (bad args, API failure).
@@ -175,20 +179,25 @@ export function snapshotVars(varsJson) {
 }
 
 /** Pure: diff two snapshots. `drill` overrides the CURRENT values (drill
- * only — production variables are untouched). Critical = deploy arm switch. */
-export function varFindings(prev, next) {
+ * only — production variables are untouched). Critical = deploy arm switch.
+ * Drill findings carry their own fingerprint namespace (`drill|var|…`): a
+ * drill must never produce the marker a later REAL change of the same shape
+ * would compute, or the drill's alert would permanently dedupe it away
+ * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2). */
+export function varFindings(prev, next, { drill = false } = {}) {
   const out = [];
+  const fpns = drill ? "drill|var" : "var";
   const names = [...new Set([...Object.keys(prev), ...Object.keys(next)])].sort();
   for (const name of names) {
     const from = prev[name];
     const to = next[name];
     const critical = /ENABLED$/i.test(name);
     if (from === undefined && to !== undefined) {
-      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`var|${name}|added||${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}`) });
     } else if (from !== undefined && to === undefined) {
-      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`var|${name}|removed|${from}|`) });
+      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|`) });
     } else if (from !== to) {
-      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`var|${name}|changed|${from}|${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}`) });
     }
   }
   return out;
@@ -209,6 +218,19 @@ export function driftDecision({ ancestor, aheadBy, oldestAgeMs, inFlight, deploy
   if (!deployable && !truncated) return null; // expected lag: no deployable changes in the gap
   if (oldestAgeMs === null || oldestAgeMs >= graceMs || truncated) return { kind: "deploy-drift" };
   return null;
+}
+
+/** Pure: deploy-check findings from a driftDecision, drill-namespaced
+ * (`drill|deploy-sha|…` / `drill|deploy-drift|…`) so a SHA drill can never
+ * burn the production fingerprint a real rewrite/drift of the same shape
+ * would later compute (THI-2271, THI-2263 Finding 2). */
+export function deployFindings(decision, { drill = false, deployedSha, head }) {
+  if (!decision) return [];
+  const ns = drill ? "drill|" : "";
+  if (decision.kind === "deploy-sha-not-on-main") {
+    return [{ kind: decision.kind, ancestor: decision.ancestor, fingerprint: sha256hex(`${ns}deploy-sha|${deployedSha}|${head}`) }];
+  }
+  return [{ kind: decision.kind, fingerprint: sha256hex(`${ns}deploy-drift|${deployedSha}|${head}`) }];
 }
 
 /** Pure: billing/canary findings. Billing states: 'ok' | 'read-failed' |
@@ -525,9 +547,10 @@ async function modeWatchdog(args) {
   // 1. variable snapshot diff (drill injection compares without touching prod)
   const realSnap = snapshotVars(process.env.VARS_JSON ?? "{}");
   const snap = { ...realSnap, ...Object.fromEntries(Object.entries(args.drillVars ?? {}).map(([k, v]) => [k, sha256hex(v)])) };
-  // the drill override participates in the diff (drill findings get reported)
-  // but NEVER in the saved baseline — the state must track reality only
-  const findings = prior ? varFindings(prior.vars, snap) : [];
+  // the drill override participates in the diff (drill findings get reported,
+  // in the drill fingerprint namespace) but NEVER in the saved baseline — the
+  // state must track reality only
+  const findings = prior ? varFindings(prior.vars, snap, { drill: Object.keys(args.drillVars ?? {}).length > 0 }) : [];
   if (!prior) console.log("pipeline-watchdog: no prior state — recording baseline (no variable alerts this run)");
   if (Object.keys(args.drillVars ?? {}).length) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);
@@ -572,11 +595,7 @@ async function modeWatchdog(args) {
         graceMs: DRIFT_GRACE_MS,
       })
     : null;
-  if (decision?.kind === "deploy-sha-not-on-main") {
-    findings.push({ kind: decision.kind, ancestor, fingerprint: sha256hex(`deploy-sha|${deployedSha}|${head}`) });
-  } else if (decision?.kind === "deploy-drift") {
-    findings.push({ kind: decision.kind, fingerprint: sha256hex(`deploy-drift|${deployedSha}|${head}`) });
-  }
+  findings.push(...deployFindings(decision, { drill: Boolean(args.drillDeployedSha), deployedSha, head }));
 
   // 3. liveness canary (cheap; org-wide outage shows up here)
   const startup = await startupFailures24h();
