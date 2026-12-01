@@ -43,9 +43,11 @@ jobs:
         with:
           fetch-depth: 0 # need the merge-base with the base branch
       - name: Deny company-private paths (THI-565)
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          base="origin/${{ github.base_ref }}"
+          base="origin/$BASE_REF"
           deny=("apps/" "deploy/" "billing/" "ops/" "website/")
           rc=0
           while IFS= read -r f; do

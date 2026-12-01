@@ -54,6 +54,21 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash scripts/check-ignore-matrix.sh
 
+  # Workflow script-injection guard (THI-2220): GitHub Actions substitutes
+  # expressions into run:/script: strings before the shell sees them, so any
+  # non-repo-controlled context value becomes shell code (CWE-78 — the class
+  # #470 eliminated from pipeline-watchdog.yml). Sanctioned channel is a
+  # step-level env: entry. This job fails the exact PR that reintroduces the
+  # pattern; also self-tests the scanner. (Job name avoids expression syntax
+  # on purpose — name: values are expression-evaluated too.) Runs on every
+  # CI run; milliseconds.
+  workflow-interpolation:
+    name: Workflow script-injection guard (CWE-78)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-workflow-interpolation.sh
+
   # Secret scanning: gitleaks (official release binary, pinned by SHA-256) over
   # the full git history, with the default ruleset plus a custom rule for the
   # `thg_` seller-key prefix (.gitleaks.toml). We run the pinned binary instead
