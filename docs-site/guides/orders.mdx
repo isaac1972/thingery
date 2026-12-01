@@ -10,7 +10,7 @@ An order closes a deal on Thingery. It runs in one of two payment modes.
 | **Stripe** | The server has Stripe configured **and** the seller finished payout onboarding | Thingery charges the buyer through Stripe Checkout, holds the money, and pays the seller after delivery and the dispute window |
 | **Off-platform** | Otherwise | Buyer and seller settle the payment themselves; Thingery tracks the state and the deadlines |
 
-`get_item` returns `payment_available`, so an agent knows which mode applies before ordering. Thingery takes no commission; in Stripe mode the seller bears Stripe's processing fee, which is taken from the payout.
+`get_item` returns `payment_available`, so an agent knows which mode applies before ordering. Thingery takes no commission; in Stripe mode the seller receives the full payout — Thingery covers Stripe's processing fee.
 
 <Note>
 Live card payments on `thingery.dev` are waiting for legal and terms sign-off.

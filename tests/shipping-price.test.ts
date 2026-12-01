@@ -331,10 +331,10 @@ describe("money path includes shipping", () => {
     expect(params!.payment_intent_data!.metadata).toEqual({ order_id: "o1", label_quote_amount_cents: "733" });
   });
 
-  it("pays the seller price plus shipping minus the Stripe fee on the whole charge", async () => {
+  it("pays the seller the full price plus shipping — the platform covers the Stripe fee (THI-2130)", async () => {
     const { client, transfers } = stripeWithCharge(12700, 216);
     await createTransferForOrder(order, "acct_1", client);
-    expect(transfers[0].amount).toBe(12700 - 216);
+    expect(transfers[0].amount).toBe(12700);
   });
 
   it("refuses to pay out when the charge excludes shipping", async () => {
@@ -387,15 +387,15 @@ describe("money path includes shipping", () => {
   });
 
 
-  it("§4 quote-mode payout: balance must equal the full charge; fee share is proportional, rounded up", async () => {
+  it("§4 quote-mode payout: balance must equal the full charge; the seller receives the full base (no fee share)", async () => {
     // Charge 12733 (12000 item + 733 label), payout base 12000, fee 216 on
-    // the whole charge: seller share = ceil(216 × 12000 / 12733) = 204 — the
-    // label line's fee slice stays with the operator, and the seller is
-    // never charged a fee on the buyer's label money.
+    // the whole charge: the seller receives the full 12000 base — the
+    // platform absorbs the whole fee including the label line's slice
+    // (THI-2130). The label line itself is still never transferable.
     const { client, transfers } = stripeWithCharge(12733, 216);
     await createTransferForOrder({ ...order, shipping_price_cents: 0, label_quote: { amount_cents: 733 } }, "acct_1", client);
     expect(transfers).toHaveLength(1);
-    expect(transfers[0].amount).toBe(11796); // 12000 − 204
+    expect(transfers[0].amount).toBe(12000);
   });
 
   it("§4 rule 1: a balance transaction that omits the label line fails closed (no wrong transfer)", async () => {
@@ -573,7 +573,7 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
 
     const snapshot = (await db.query("SELECT * FROM orders WHERE id = $1", [orderId])).rows[0];
     await createTransferForOrder(snapshot, "acct_x", client);
-    expect(transferred).toBe(12700 - 216);
+    expect(transferred).toBe(12700); // full gross — the platform covers the fee (THI-2130)
 
     await cancelOrder(orderId, buyerId, "changed mind");
     expect(refunded).toBe(12700);

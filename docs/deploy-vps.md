@@ -94,6 +94,56 @@ curl https://thingery.dev/healthz          # {"ok":true,...}
 curl https://thingery.dev/llms.txt | head
 ```
 
+### 3.1 Semantic search embeddings (optional)
+
+Without `EMBED_API_KEY` the app runs keyword-only (contiguous substring
+match). With a funded, OpenAI-compatible embeddings endpoint wired in,
+search additionally uses cosine similarity over `vector(1536)` columns, so
+multi-word and reworded queries match. Wiring (values only in `.env`, never
+committed):
+
+```bash
+EMBED_API_URL=https://api.openai.com/v1/embeddings   # or a base URL; /embeddings is appended
+EMBED_API_KEY=<key>
+EMBED_MODEL=text-embedding-3-small
+EMBED_DIMS=                                          # only when the model's default isn't 1536
+```
+
+- **Probe before wiring (THI-1743 lesson):** some OpenAI-compatible gateways
+  serve no embeddings model at all even on a funded account, and some models
+  default to dims other than 1536. Before activating, probe the endpoint and
+  require a 1536-length vector back (run from the VPS, values stay in `.env`):
+
+```bash
+set -a; . /opt/thingery/.env; set +a
+curl -s "$EMBED_API_URL" -H "Authorization: Bearer $EMBED_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$EMBED_MODEL\",\"input\":\"probe\",\"dimensions\":1536}" \
+  | jq '.data[0].embedding | length'   # must print 1536
+```
+
+  Models that accept a `dimensions` parameter (256–2048 on several providers)
+  pair with `EMBED_DIMS=1536`; endpoints that ignore the parameter must be
+  natively 1536-dim. Either way `src/embed.ts` drops wrong-dim vectors and
+  falls back to keyword search — never a failed write.
+- **Existing rows are not re-embedded on edit** — after activating keys, run
+  the idempotent backfill (covers items, buyer_intents, wanted_items; skips
+  rows that already have a vector; aborts loudly when `EMBED_API_KEY` is
+  unset):
+
+```bash
+# inside the app container's project dir, with the overlay form on the
+# flagship VPS (see warning at the top); plain form for self-hosters
+docker compose -f docker-compose.prod.yml exec app sh -c "npm run backfill:embeddings -- --dry-run"
+docker compose -f docker-compose.prod.yml exec app npm run backfill:embeddings
+# verify
+docker compose -f docker-compose.prod.yml exec -T db psql -U thingery -d thingery \
+  -c "SELECT count(*) FILTER (WHERE embedding IS NOT NULL) AS with_emb, count(*) FROM items;"
+```
+
+Rollback: empty `EMBED_API_KEY` + `up -d` returns to keyword-only (vectors
+stay in the db, unused).
+
 ## 4. Nightly backups (do not skip)
 
 The Item Graph is the asset. Backups are **encrypted before they touch disk**
@@ -482,6 +532,27 @@ cd /opt/thingery && git pull && \
   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
 ```
 
+**Structural immunity for bare compose commands (THI-2305).** `/opt/thingery/.env`
+pins the compose file set:
+
+```bash
+COMPOSE_FILE=docker-compose.prod.yml:/opt/thingery-web/docker-compose.web.yml
+COMPOSE_PATH_SEPARATOR=:
+```
+
+A **bare** `docker compose …` (no `-f`) run from `/opt/thingery` therefore always
+resolves both files — its merged config is identical to the wrapper command above
+(verify with `docker compose config`). This closes the accident class where a quick
+plain `docker compose up -d` recreated an overlay-less caddy (THI-1536 / THI-1668 /
+THI-2302). Two boundaries to know: an explicit `-f` still overrides the pin, so a
+bare `docker compose -f docker-compose.prod.yml …` remains an overlay-less caddy
+recreation — always use the full two-file form or the wrappers; and the pin is only
+read by shells that can read the 0600 `.env` (root/`deploy` — the `debian` operator
+account fails loudly with a permission error instead of drifting). Do **not** copy
+or symlink the overlay into `/opt/thingery`: a stray `docker-compose.web.yml` there
+produces non-canonical container labels; the canonical overlay path is
+`/opt/thingery-web/docker-compose.web.yml` only.
+
 Known failure mode on that first recreation (seen on Docker 29.10.1,
 2026-11-26): recreating the network can drop the compose service-name DNS
 aliases of some services (`db`, `web`, `caddy`, `goatcounter` lost theirs;
@@ -608,9 +679,12 @@ Setup:
    After the `up`, the **tripwire** (THI-1671) re-reads the `com.docker.compose.project.config_files`
    label the deploy just wrote; if the web overlay is missing it immediately re-runs the documented
    restore (`up -d caddy` **with** the overlay, per the §5 note above) and exits non-zero, so the
-   Actions run fails visibly instead of silently depublishing the platform routes. The nightly
-   `thingery-web-drift-check` cron (04:17 UTC, VPS-side) is the standing watchdog for the same
-   signature between deploys.
+   Actions run fails visibly instead of silently depublishing the platform routes. The
+   `thingery-web-drift-check` cron (every 5 minutes on the VPS root crontab since
+   THI-2302; formerly nightly-only at 04:17 UTC) is the standing watchdog for the same
+   signature between deploys, and since THI-2305 its first-occurrence alerts and
+   recovery notices also POST to the ops alert webhook (runbook in the private
+   platform repo) instead of landing in the log only.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
@@ -957,19 +1031,21 @@ becomes payout-ready. Confirm one seller onboarding (flag flips in `sellers`)
 before declaring live mode operational; the test-mode rehearsal step with its
 evidence checklist is `stripe-live-rehearsal.md` in thingery/platform (THI-571).
 
-**Payout verification (seller-borne fees).** Sellers bear the Stripe processing
-fee (ADR 0003 amendment): the seller transfer is **gross − fee**
-(`src/stripe.ts` `sellerNetTransferCents`), with the fee read at payout time
-from the PaymentIntent's latest-charge **balance transaction** (settlement
-source of truth). Expected €1 verification order: buyer pays €1.00, seller
-receives ~€0.73 (~€0.27 standard EEA fee) — that is correct behavior under the
-model, not a bug; platform net cost per completed order is €0. When verifying a
-payout (read-only, e.g. Stripe CLI `payment_intents retrieve … --expand
-latest_charge.balance_transaction`): the transfer amount must equal
-`bt.amount − bt.fee`, and `bt.amount` must equal the order gross (Security
-THI-375 R1 invariant — a mismatch fails closed, never nets against a wrong
-base). If the platform account settles in a currency ≠ the item currency,
-payouts fail closed by design (currency invariant): the order stays
+**Payout verification (platform-covered fees, THI-2130).** The platform covers
+the Stripe processing fee (ADR 0003 amendment 2): the seller transfer is the
+**full gross payout base** (`src/stripe.ts` `sellerNetTransfer`), with the
+buyer's latest-charge **balance transaction** still read and invariant-checked
+at payout time (settlement source of truth; it proves the `source_transaction`
+binding). Expected €1 verification order: buyer pays €1.00, seller receives
+**€1.00**; ~€0.27 (standard EEA fee) stays on the platform balance as the
+absorbed fee — that is correct behavior under the model, not a bug. When
+verifying a payout (read-only, e.g. Stripe CLI `payment_intents retrieve …
+--expand latest_charge.balance_transaction`): the transfer amount must equal
+the order's payout base (item + shipping), and `bt.amount` must equal the
+order's full charge total (Security THI-375 R1 invariant — a mismatch fails
+closed, never transfers against a wrong base). If the platform account settles
+in a currency ≠ the item currency, payouts fail closed by design (currency
+invariant): the order stays
 `payout_pending`, the deadline sweep retries, and the rule-7 alert fires —
 that is a funding-setup signal (platform payout currency), not a code bug.
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the

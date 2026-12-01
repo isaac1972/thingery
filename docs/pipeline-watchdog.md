@@ -37,9 +37,13 @@ org-level, so the API probe lives in the public repo).
   log. Deleting the branch resets the baseline (next run re-baselines
   silently).
 - **Alerts** land on the "Pipeline watchdog alerts" tracking issue in the same
-  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): a persistent
-  condition reports once; a new change, billing cycle, or calendar day (for
-  liveness) re-alerts.
+  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): variable-change
+  alerts are per-occurrence (fingerprint includes the workflow run id), so a
+  repeat of the same change re-alerts and a rerun of the same run never
+  double-reports; a persistent condition reports once, and a new change,
+  billing cycle, or calendar day (for liveness) re-alerts. Only alerts posted
+  by the workflow bot count toward dedupe — quoted or pasted markers in
+  follow-up comments never suppress a future alert.
 
 ## Internal ops visibility
 
@@ -48,7 +52,10 @@ internal ops tracker (Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog
 run history and any open "Pipeline watchdog alerts" issue and posts the
 status to the internal board — that is the operator-visible signal. Worst-case
 detection latency for the board therefore adds up to the triage cadence;
-GitHub alerts exist within ~1h of a change. If you see an alert issue before
+GitHub alerts exist within ~1h of a change the watchdog detects; detecting a
+dead scheduled pipeline itself can take longer (staleness threshold plus the
+time until the next run actually executes — see the liveness canary below).
+If you see an alert issue before
 DevOps does, flag it on the internal task.
 
 ## What each alert means — first response
@@ -152,8 +159,9 @@ drills run via `workflow_dispatch` on `pipeline-watchdog.yml` and are marked
   `drill_billing_failure: true` → proves the read-failure alert path
   end-to-end.
 
-Drill alerts stay on the tracking issue as evidence; they dedup like any other
-finding (unique fingerprints), so they never mask later real findings.
+Drill alerts stay on the tracking issue as evidence; their fingerprints are
+per-run like any other variable-change finding, so they never mask later real
+findings.
 
 ## Provisioning the billing token (optional, org owner)
 
