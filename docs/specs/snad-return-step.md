@@ -1,24 +1,24 @@
-# SNAD return step — seller may require the item back before the refund (THI-2259)
+# SNAD return step — seller may require the item back before the refund
 
-**Status:** SPEC, awaiting Security review + CEO sign-off (protected paths: `src/orders.ts`, `src/routes.ts`, `src/tools.ts`, `db/schema.sql` — THI-36). Written against `origin/main` and THI-1913 terms-draft **rev 4** (1 Dec 2026), Part B/C "Returning the item." This spec is a named precondition of the rev 4 **built-state publication gate** (terms Part D.7): the terms cannot publish until this ships.
+**Status:** SPEC, awaiting Security review + product sign-off (protected paths: `src/orders.ts`, `src/routes.ts`, `src/tools.ts`, `db/schema.sql`). Written against `origin/main` and the publication-pending revision of the Terms of Service (section "Returning the item."). This spec is a named precondition of the **built-state publication gate**: the revised terms cannot publish until this ships.
 
 ---
 
 ## 1. Problem
 
-For a significantly-not-as-described (SNAD) or damaged-in-transit claim, the operator's only refund decision today is `admin_refund` #18: the Stripe refund fires immediately and the buyer keeps the item. The terms (rev 4) promise a Vinted-like alternative: the seller may require the item to be sent back before the refund is paid; the buyer pays return shipping (never refunded); the return must be shipped within 14 days of the decision; the refund is paid once the return shows tracking as handed to the carrier; if the window lapses, the claim closes and the payment is released to the seller. None of this exists in the order flow.
+For a significantly-not-as-described (SNAD) or damaged-in-transit claim, the operator's only refund decision today is `admin_refund` #18: the Stripe refund fires immediately and the buyer keeps the item. The revised terms promise a Vinted-like alternative: the seller may require the item to be sent back before the refund is paid; the buyer pays return shipping (never refunded); the return must be shipped within 14 days of the decision; the refund is paid once the return shows tracking as handed to the carrier; if the window lapses, the claim closes and the payment is released to the seller. None of this exists in the order flow.
 
 ## 2. Context
 
-- **Terms (binding text, rev 4 Part B/C "Returning the item."):** "For a claim about an item significantly not as described or damaged, the seller may require the item to be sent back before the refund is paid. If a return is required, the buyer must ship the item back — the buyer pays the return shipping unless the seller agrees otherwise, and the buyer's return-shipping cost is not refunded — and the refund is paid once the return shipment shows tracking as handed to the carrier. The return must be sent within **14 days** of the decision; if it is not, the claim is closed and the payment is released to the seller."
+- **Terms (binding text, publication-pending revision, "Returning the item."):** "For a claim about an item significantly not as described or damaged, the seller may require the item to be sent back before the refund is paid. If a return is required, the buyer must ship the item back — the buyer pays the return shipping unless the seller agrees otherwise, and the buyer's return-shipping cost is not refunded — and the refund is paid once the return shipment shows tracking as handed to the carrier. The return must be sent within **14 days** of the decision; if it is not, the claim is closed and the payment is released to the seller."
 - **Current machine** (`src/orders.ts` TRANSITIONS, normative conditional-UPDATE protocol): `disputed` is terminal-facing with exactly three exits — `admin_refund` #18 (stripe: → `refunding` → #21 `refunded`; off_platform: #18b → `cancelled`), `dispute_autoresolve` #18a/#18c (never-shipped, 72h), `admin_release` #19/#19b (→ `payout_pending`/`completed`), plus chargeback #22/#22r/#22l.
-- **Current admin surface** (`src/routes.ts`): `resolveDisputeCore(orderId, outcome: "refund"|"release", note)` — shared by the Bearer-key JSON endpoint `POST /admin/orders/:id/resolve-dispute` and the session+CSRF admin form. `refundAfterTransfer()` (routes.ts) creates the Stripe refund with `refund:{order_id}` idempotency, `exclude_label` policy, and persists `refund_id` **before** the transition (THI-70 A1(a)); the cross-outcome guard A1(b) fails `admin_release` closed once a `refund_id` exists.
+- **Current admin surface** (`src/routes.ts`): `resolveDisputeCore(orderId, outcome: "refund"|"release", note)` — shared by the Bearer-key JSON endpoint `POST /admin/orders/:id/resolve-dispute` and the session+CSRF admin form. `refundAfterTransfer()` (routes.ts) creates the Stripe refund with `refund:{order_id}` idempotency, `exclude_label` policy, and persists `refund_id` **before** the transition (the refund is persisted before the transition — the refund-ordering guard); the cross-outcome guard fails `admin_release` closed once a `refund_id` exists.
 - **Refund math** (`src/stripe.ts`): `refundCents(order, policy)` = charge total − retained label line (exclude_label) − already line-refunded label. The admin default is `exclude_label`. No `createRefundForOrder` change is needed for this feature.
 - **Carrier webhooks** (`src/webhooks-carrier.ts`): events resolve to orders **tracker_id-first** (`orders.tracker_id`, UNIQUE), then `(carrier, tracking_code)` over live statuses; EasyPost statuses normalized to `pre_transit | in_transit | out_for_delivery | delivered | failure/lost | return_to_sender | unknown`.
 - **Sweeps** (`src/orders-sweep.ts`): deadline rules act via `applyTransition` with `dedupeKey: sweep:{rule}:{order_id}`; rule 7 alerts stuck money; rule 9 alerts stale disputes at `DISPUTE_STALE_DAYS` (7d).
 - **Live-order invariants:** `one_live_order_per_item` partial unique index and `LIVE_ORDER_ITEM_STATUSES` (items.ts ADR 0010 guard) define which statuses keep the item locked; `SOLD_COUNT_STATUSES` feeds the public seller summary.
 
-**In scope:** the operator decision option, the buyer ship-back with tracking, the 14-day window (`RETURN_SHIP_DAYS`, default 14), refund-on-handover trigger, window-lapse release, explicit state machine, admin UI + MCP tool descriptions, label-policy interaction. **Out of scope:** platform-procured return labels (the buyer buys their own return shipping — YAGNI), post-payout claw-back (A3/A4, THI-1621/1622, untouched), seller netting change (THI-2130, untouched), platform website/UI work (that is `platform` repo, THI-1913 D.7 surfaces).
+**In scope:** the operator decision option, the buyer ship-back with tracking, the 14-day window (`RETURN_SHIP_DAYS`, default 14), refund-on-handover trigger, window-lapse release, explicit state machine, admin UI + MCP tool descriptions, label-policy interaction. **Out of scope:** platform-procured return labels (the buyer buys their own return shipping — YAGNI), post-payout claw-back (the specified repay/set-off design, untouched), the seller-netting change (pending, untouched), consumer website/UI work (separate website workstream).
 
 ## 3. Proposed design
 
@@ -57,14 +57,14 @@ Changed sets: `NON_TERMINAL_EXCEPT_REFUNDING += return_pending` (chargeback #22)
 
 - **#18r (decision):** no Stripe call. The captured charge stays on the platform (`payment_intent_id`); nothing new is persisted beyond `return_deadline` + the note.
 - **#18s (handover → refund):** exactly one refund, created via the existing `refundAfterTransfer()` + `createRefundForOrder(order, pi, stripe, "exclude_label")` with Stripe idempotency key `refund:{order_id}`, then `settleNothingDueRefund` for the zero-remainder case, then the existing `charge.refunded` webhook lands #21 → `refunded`.
-  - **Ordering guard (THI-70 A1(a) analog):** the *admin* paths (forced refund, admin-confirmed handover) persist `refund_id` **before** the transition. The *carrier webhook* path wins its transition first (CAS), then creates the refund and persists `refund_id`; a refund-call failure leaves the order in `refunding`, where sweep rule 7's stuck-money alert already recovers it (operator reconcile, F3). The A1(b) cross-outcome guard (`admin_release` fails closed once `refund_id` exists) is unchanged and already covers the forced-release-vs-refund race.
+  - **Ordering guard (analog of the existing refund-ordering guard in `resolveDisputeCore`):** the *admin* paths (forced refund, admin-confirmed handover) persist `refund_id` **before** the transition. The *carrier webhook* path wins its transition first (CAS), then creates the refund and persists `refund_id`; a refund-call failure leaves the order in `refunding`, where sweep rule 7's stuck-money alert already recovers it (operator reconcile, F3). The A1(b) cross-outcome guard (`admin_release` fails closed once `refund_id` exists) is unchanged and already covers the forced-release-vs-refund race.
   - During `return_pending` a `transfer_id` cannot exist (payout requires #19/#17/#16, all incompatible with the current status), so `refundAfterTransfer`'s reversal arm never fires — it is reused unchanged for safety.
 - **#18t (lapse) / #19 from `return_pending` (release):** `releaseWithReconcile()` unchanged → `createTransferForOrder` (Stripe idempotency `payout:{order_id}`, `source_transaction` bound) → #20 → `paid_out`.
 - **`src/stripe.ts` needs no code change.** `refundCents`, `LabelLinePolicy`, `sellerNetTransfer*` are untouched; the interactions are:
-  - **Label policy:** return-step refunds always run with `exclude_label` (the admin default): a platform-bought outbound label's line is retained against the EasyPost spend. This is exactly the terms rev 4 statement (D.6): a label bought through the platform is **not** refunded unless the carrier lost/failed the delivery — and carrier-failure refunds do not route through the return path (they stay #14 → `include_label`-with-platform-label). `include_label` gains **no** new call site.
+  - **Label policy:** return-step refunds always run with `exclude_label` (the admin default): a platform-bought outbound label's line is retained against the EasyPost spend. This is exactly the revised terms' statement (buyer-protection money flows): a label bought through the platform is **not** refunded unless the carrier lost/failed the delivery — and carrier-failure refunds do not route through the return path (they stay #14 → `include_label`-with-platform-label). `include_label` gains **no** new call site.
   - **Buyer's return-shipping cost:** never platform money; not represented in any refund computation (D7).
-  - **THI-2130 netting change (pending):** orthogonal — this spec only ever *releases* the full item price via the existing transfer helper or refunds the buyer via the existing refund helper; `sellerNetTransferCents` semantics are consumed, not changed.
-  - **A3/A4 post-payout repayment (THI-1621/1622):** untouched — return-step refunds are pre-payout by construction.
+  - **The pending seller-netting change:** orthogonal — this spec only ever *releases* the full item price via the existing transfer helper or refunds the buyer via the existing refund helper; `sellerNetTransferCents` semantics are consumed, not changed.
+  - **Post-payout repayment/set-off (specified, not built):** untouched — return-step refunds are pre-payout by construction.
 
 ### 3.4 Admin surfaces (`src/routes.ts`, protected)
 
@@ -89,7 +89,7 @@ Changed sets: `NON_TERMINAL_EXCEPT_REFUNDING += return_pending` (chargeback #22)
 
 ### 3.7 Terms ↔ machine mapping (built-state gate evidence)
 
-| Terms sentence (rev 4) | Machine |
+| Terms sentence (publication-pending revision) | Machine |
 |---|---|
 | "the seller may require the item to be sent back before the refund is paid" | #18r `refund_with_return` → `return_pending`, no refund fires yet |
 | "the buyer pays the return shipping unless the seller agrees otherwise, and the buyer's return-shipping cost is not refunded" | D5/D7: buyer-bought label; platform never procures; "agrees otherwise" = admin force-refund / release |
@@ -130,21 +130,21 @@ Expand-contract, additive only, no destructive step:
 
 ## 7. Rollout + rollback
 
-- **Rollout:** single deploy (schema+app). The feature is opt-in per claim by operator choice; `RETURN_SHIP_DAYS` defaults to 14 (the terms number). No flag needed — the admin decision **is** the gate. After deploy: verify with a test-mode order (dispute → refund-with-return → record tracking → confirm handover → refund) in the THI-1782 staging posture before first production use; DevOps executes per the standard runbook (agent authority, THI-705).
+- **Rollout:** single deploy (schema+app). The feature is opt-in per claim by operator choice; `RETURN_SHIP_DAYS` defaults to 14 (the terms number). No flag needed — the admin decision **is** the gate. After deploy: verify with a staging test-mode order (dispute → refund-with-return → record tracking → confirm handover → refund) before first production use; the deploy follows the standard runbook.
 - **Rollback:** redeploy the previous image. All schema changes are additive and unused by old code (old code never writes `return_pending`; the widened CHECK/index predicate is harmless in both directions). An order already in `return_pending` at rollback time keeps its held funds and is resolved manually (refund or release) by the operator via the old endpoints if needed — recorded in the rollback note.
 - **Blast radius:** registry-listed MCP installs see one new tool and an additive `get_order` field (no signature mutated — API-evolution lens); npm/self-host users get an idempotent migration and a config knob documented in the README table; live sessions and existing disputed orders are untouched; the public seller summary's `SOLD_COUNT_STATUSES` gains a post-payment state (same approximation class as `disputed` — stats stay truthful).
 
 ## 8. Open questions
 
 1. **→ Security:** D2/D5 — confirm that buyer-supplied tracking must never fire money alone (carrier-handover or admin-confirm as the only triggers) and that the admin-correction-only posture for return-tracking codes is acceptable audit-wise.
-2. **→ CEO (sign-off point):** confirm D3's deadline interpretation — "sent within 14 days" is evidenced by **recorded tracking**, not by the carrier scan (the scan still gates the refund). The terms sentence is satisfied; this records how the machine evidences "sent".
-3. **→ CEO:** pickup-fulfilment SNAD claims enter the same return path (item is with the buyer, mode stripe) — no special case; confirm no objection.
+2. **→ Product sign-off point:** confirm D3's deadline interpretation — "sent within 14 days" is evidenced by **recorded tracking**, not by the carrier scan (the scan still gates the refund). The terms sentence is satisfied; this records how the machine evidences "sent".
+3. **→ Product sign-off:** pickup-fulfilment SNAD claims enter the same return path (item is with the buyer, mode stripe) — no special case; confirm no objection.
 4. **→ Docs:** tool-description copy + `llms.txt` + docs-site order-status list update rides with PR-5 (content supplied there).
-5. **Platform-side (separate, `platform` repo):** consumer-facing order page rendering of the return block and deadline — THI-1913 D.7 surfaces; out of scope here.
+5. **Consumer website (separate website workstream):** order-page rendering of the return block and deadline; out of scope here.
 
 ## 9. PR-sized implementation steps
 
-Every PR: feature branch + green CI; description states *"Protected paths per THI-36 — spec: docs/specs/snad-return-step.md; Security review: <link>; CEO sign-off: <link>"*. No PR merges without both statements.
+Every PR: feature branch + green CI; the description states the protected paths and links this spec plus the Security review and product sign-off records. No implementation PR merges without both statements.
 
 | PR | Content | Protected paths touched | ~size |
 |----|---------|--------------------------|-------|
