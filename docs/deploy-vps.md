@@ -1073,6 +1073,41 @@ WON after a reversal pulled the payout back, compensate the seller with a
 manual Stripe-dashboard transfer — there is no re-release transition from
 `paid_out` by design.
 
+**Failed transfer reversals — tracked debt (THI-1611 A4).** The §6.6
+refund-after-transfer path and the sweep retry (rule 11) share one core
+(`src/reversal.ts`) and one durable record: the `orders.reversal` JSONB
+column plus deduped `transfer_reversal` `order_events` rows. The A3
+post-payout recovery records its own deduped `transfer_reversal` audit row
+and shares the same §6.6 idempotency key and `reversal_failed` alert ref —
+adopting the shared core there is the next step. A FAILED reversal never
+blocks the buyer refund (buyer-first: the platform carries the gap as
+tracked debt, not a lost log line). Operator-visible signal
+(`OPERATOR_ALERT_EMAIL` set):
+
+- `operator.reversal_failed.v1` — first failure per order (at-most-once
+  dedupe, shared across paths). Real money is still with the seller; the
+  sweep (rule 11) retries automatically — 5 attempts, backoff
+  min(15min·2ⁿ, 6h). No action needed until escalation.
+- `operator.reversal_escalated.v1` — retries exhausted (terminal for
+  automation). **Action: reverse the transfer manually via the Stripe
+  dashboard; the seller's future earnings carry the negative balance.** The
+  order row stays `reversal = failed` until the debt is closed.
+
+Tracked-debt listing query (any failed reversal not yet closed):
+
+```sql
+SELECT id, created_at, reversal->>'attempts' AS attempts,
+       reversal->>'last_error' AS last_error
+FROM orders WHERE reversal->>'status' = 'failed'
+ORDER BY created_at;
+```
+
+The retry arm reconciles before every attempt (a reversal whose response was
+lost shows up via `transfers.retrieve` as already `amount_reversed` — marked
+reversed without a second money movement) and reuses the §6.6 idempotency
+key `reversal:{order_id}`, so manual dashboard actions and automatic retries
+never double-reverse.
+
 **Rollback (documented path back to the kill switch).** Comment out or remove the
 `STRIPE_*` lines in `/opt/thingery/.env`, then
 `cd /opt/thingery && docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d`. The app
