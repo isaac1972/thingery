@@ -96,8 +96,13 @@ const TRACKING_TITLE = "Pipeline watchdog alerts";
 // does arrive — the drop is scheduler-side, not runner-side (THI-2287). A 6h
 // threshold paged on healthy pipelines. 24h clears every observed healthy gap
 // with margin; the canary measures the last success of ANY trigger, so
-// merge-driven days stay fresh and a dead detector (workflow disabled, runner
-// offline, Actions outage) still alerts within a day.
+// merge-driven days stay fresh. This is a staleness threshold evaluated when a
+// watchdog run executes — not an end-to-end page-time bound: with dropped
+// schedule events the next run (and so the alert) can land well after 24h of
+// silence, and if the runner is offline or Actions itself is down no watchdog
+// run happens at all, so nothing pages from Actions until runs resume. The
+// Mon/Thu ops triage routine (reads run history via the API) is the
+// Actions-independent backstop for those gaps (THI-2287).
 const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
