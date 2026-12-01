@@ -264,6 +264,66 @@ describe.skipIf(!available)("admin reports queue + resolution side effects (DB +
     expect((await bareRes.json()).reports_resolved).toBe(0);
   });
 
+  it("security-event lines fire on the JSON surface: one per resolved report, ids only, no reason text (spec PR-5)", async () => {
+    const seller = await seedSeller();
+    const reason = `secret reason ${runTag}`;
+    const logged: Array<Record<string, unknown>> = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      for (const a of args) {
+        if (typeof a === "string" && a.startsWith("{")) {
+          try {
+            logged.push(JSON.parse(a) as Record<string, unknown>);
+          } catch {
+            /* not a security event line */
+          }
+        }
+      }
+    });
+    try {
+      // Suspend with two open reports → one line per resolved report,
+      // each carrying action + report_id + item_id and no free text.
+      const item = await seedItem(seller);
+      const r1 = await seedReport(item, `secret motivation ${runTag}`);
+      const r2 = await seedReport(item);
+      const res = await post(`${base}/api/admin/items/${item}/suspend`, JSON.stringify({ reason }));
+      expect(res.status).toBe(200);
+      const suspendLines = logged.filter((l) => l.type === "moderation_action" && l.action === "suspend");
+      expect(suspendLines).toHaveLength(2);
+      expect(new Set(suspendLines.map((l) => l.report_id))).toEqual(new Set([r1, r2]));
+      for (const line of suspendLines) {
+        expect(line).toMatchObject({ type: "moderation_action", item_id: item });
+      }
+      expect(JSON.stringify(suspendLines)).not.toContain(reason);
+      expect(JSON.stringify(suspendLines)).not.toContain(`secret motivation ${runTag}`);
+
+      // Takedown with zero open reports → exactly one item-only line:
+      // a direct action is never invisible to incident response.
+      logged.length = 0;
+      const bare = await seedItem(seller);
+      const bareRes = await post(`${base}/api/admin/items/${bare}/takedown`, JSON.stringify({ reason }));
+      expect(bareRes.status).toBe(200);
+      const takedownLines = logged.filter((l) => l.type === "moderation_action" && l.action === "takedown");
+      expect(takedownLines).toHaveLength(1);
+      expect(takedownLines[0]).toMatchObject({ type: "moderation_action", action: "takedown", item_id: bare });
+      expect(takedownLines[0].report_id).toBeUndefined();
+
+      // Dismiss → report id + action; the note never reaches the line.
+      logged.length = 0;
+      const dItem = await seedItem(seller);
+      const reportId = await seedReport(dItem);
+      const note = `secret note ${runTag}`;
+      const dRes = await post(`${base}/api/admin/reports/${reportId}/dismiss`, JSON.stringify({ note }));
+      expect(dRes.status).toBe(200);
+      const dismissLines = logged.filter((l) => l.type === "moderation_action" && l.action === "dismiss");
+      expect(dismissLines).toHaveLength(1);
+      expect(dismissLines[0]).toMatchObject({ type: "moderation_action", action: "dismiss", report_id: reportId });
+      expect(dismissLines[0].item_id).toBeUndefined();
+      expect(JSON.stringify(dismissLines)).not.toContain(note);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("queue reads stay off the strict attempt budget: 10 GETs, then a dismiss POST still allowed (N-2)", async () => {
     const seller = await seedSeller();
     const item = await seedItem(seller);

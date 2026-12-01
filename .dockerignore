@@ -7,6 +7,7 @@ dist
 .git
 .github
 tests
-scripts
+# scripts/ ships in the runtime image (Dockerfile COPY scripts — backfill
+# tooling, docs/deploy-vps.md §3.1); only env snapshots and metrics stay out.
 *.log
 .DS_Store

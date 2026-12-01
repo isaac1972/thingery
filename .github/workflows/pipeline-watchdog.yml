@@ -65,11 +65,20 @@ jobs:
           VARS_JSON: ${{ toJSON(vars) }}
           DEPLOY_WORKFLOW: deploy.yml
           GATE_WORKFLOW: gate-integrity.yml
+          # Dispatch inputs pass through the environment — never as shell
+          # interpolation in the run block: `${{ }}` inside `run:` is text
+          # spliced into a bash command line (command injection, CWE-78),
+          # while an env var is inert data expanded quoted at use. The
+          # script's own argument validation still runs as the second gate.
+          WATCHDOG_DRY_RUN: ${{ inputs.dry_run }}
+          WATCHDOG_DRILL_VAR: ${{ inputs.drill_var }}
+          WATCHDOG_DRILL_DEPLOYED_SHA: ${{ inputs.drill_deployed_sha }}
         run: |
-          node scripts/check-pipeline-watchdog.mjs --mode watchdog \
-            ${{ inputs.dry_run == true && '--dry-run' || '' }} \
-            ${{ inputs.drill_var && format('--drill-var {0}', inputs.drill_var) || '' }} \
-            ${{ inputs.drill_deployed_sha && format('--drill-deployed-sha {0}', inputs.drill_deployed_sha) || '' }}
+          args=(--mode watchdog)
+          if [ "${WATCHDOG_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "${WATCHDOG_DRILL_VAR}" ]; then args+=(--drill-var "${WATCHDOG_DRILL_VAR}"); fi
+          if [ -n "${WATCHDOG_DRILL_DEPLOYED_SHA}" ]; then args+=(--drill-deployed-sha "${WATCHDOG_DRILL_DEPLOYED_SHA}"); fi
+          exec node scripts/check-pipeline-watchdog.mjs "${args[@]}"
 
   billing:
     name: Weekly Actions billing probe
@@ -88,7 +97,13 @@ jobs:
           # yet (documented in docs/pipeline-watchdog.md) — probe degrades to
           # the canary until it exists. Never printed by the script.
           ACTIONS_BILLING_TOKEN: ${{ secrets.ACTIONS_BILLING_TOKEN }}
+          # Same env-not-interpolation rule as the watchdog job (boolean
+          # inputs render "true"/"false" — uniform quoting keeps the class
+          # closed even if an input type ever changes).
+          WATCHDOG_DRY_RUN: ${{ inputs.dry_run }}
+          WATCHDOG_DRILL_BILLING_FAILURE: ${{ inputs.drill_billing_failure }}
         run: |
-          node scripts/check-pipeline-watchdog.mjs --mode billing \
-            ${{ inputs.dry_run == true && '--dry-run' || '' }} \
-            ${{ inputs.drill_billing_failure == true && '--drill-billing-failure' || '' }}
+          args=(--mode billing)
+          if [ "${WATCHDOG_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${WATCHDOG_DRILL_BILLING_FAILURE}" = "true" ]; then args+=(--drill-billing-failure); fi
+          exec node scripts/check-pipeline-watchdog.mjs "${args[@]}"

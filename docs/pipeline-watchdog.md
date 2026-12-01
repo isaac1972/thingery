@@ -37,9 +37,13 @@ org-level, so the API probe lives in the public repo).
   log. Deleting the branch resets the baseline (next run re-baselines
   silently).
 - **Alerts** land on the "Pipeline watchdog alerts" tracking issue in the same
-  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): a persistent
-  condition reports once; a new change, billing cycle, or calendar day (for
-  liveness) re-alerts.
+  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): variable-change
+  alerts are per-occurrence (fingerprint includes the workflow run id), so a
+  repeat of the same change re-alerts and a rerun of the same run never
+  double-reports; a persistent condition reports once, and a new change,
+  billing cycle, or calendar day (for liveness) re-alerts. Only alerts posted
+  by the workflow bot count toward dedupe — quoted or pasted markers in
+  follow-up comments never suppress a future alert.
 
 ## Internal ops visibility
 
@@ -114,14 +118,23 @@ come from this repo (the platform repo runs on its own runner).
 
 ### Actions liveness canary degraded
 
-Scheduled workflows have not completed for >6h, or runs are
+A scheduled workflow has had no successful run for >24h, or runs are
 `startup_failure`/`stuck` in the last 24h — the org-wide kill signature
-(billing failure kills every job at startup). Response:
+(billing failure kills every job at startup). The 24h threshold (THI-2287)
+matches observed scheduler reality: GitHub delivers `schedule` events
+best-effort with no SLA — on the */30 cron only ~2-3 of the nominal 48 daily
+slots materialize (quiet gaps median ~8.8h, max 13.8h over
+2026-11-24..12-01) — so a quiet gap is healthy, and the canary counts the
+last success of ANY trigger: a day with merges never pages. Response:
 
 1. Check the billing alert above / org Settings → Billing → Actions.
 2. Check GitHub status (githubstatus.com) for Actions incidents.
 3. Once resolved, re-run `gh workflow run pipeline-watchdog.yml` and confirm
    the hourly schedule resumes; verify a deploy follows the next `main` push.
+4. If a day-scale heartbeat is ever too slow for a workflow, give it an
+   explicit trigger instead (`repository_dispatch` from a pinger on the VPS)
+   — do not shrink this threshold back under the observed 13.8h worst
+   healthy gap (THI-2287).
 
 ## Drills (detection proven, production untouched)
 
@@ -143,8 +156,9 @@ drills run via `workflow_dispatch` on `pipeline-watchdog.yml` and are marked
   `drill_billing_failure: true` → proves the read-failure alert path
   end-to-end.
 
-Drill alerts stay on the tracking issue as evidence; they dedup like any other
-finding (unique fingerprints), so they never mask later real findings.
+Drill alerts stay on the tracking issue as evidence; their fingerprints are
+per-run like any other variable-change finding, so they never mask later real
+findings.
 
 ## Provisioning the billing token (optional, org owner)
 

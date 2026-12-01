@@ -31,6 +31,10 @@ jobs:
         # SHA-pinned (deploy-workflow discipline, THI-224 F2): this workflow can
         # touch production, so its actions are pinned, not floating tags.
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # THI-2225: deploy job carries secrets; do not leave the job token
+          # persisted in .git/config for any injected/lifecycle code to read.
+          persist-credentials: false
       - name: Deploy over SSH
         uses: appleboy/ssh-action@823bd89e131d8d508129f9443cad5855e9ba96f0 # v1.2.4, SHA-pinned (THI-224 F2)
         with:

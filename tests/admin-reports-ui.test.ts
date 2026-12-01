@@ -237,6 +237,58 @@ describe.skipIf(!available)("admin reports queue UI (spec report-moderation §5,
     expect(reportRow.rows[0]?.resolution_action).toBe("deleted");
   });
 
+  it("security-event line fires on the session surface too — same core, ids only (spec PR-5)", async () => {
+    const seller = await seedSeller();
+    const item = await seedItem(seller);
+    const motivation = `Ui secret motivation ${runTag}`;
+    const report = await seedReport(item, motivation);
+    const reason = `Ui secret reason ${runTag}`;
+    const logged: Array<Record<string, unknown>> = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      for (const a of args) {
+        if (typeof a === "string" && a.startsWith("{")) {
+          try {
+            logged.push(JSON.parse(a) as Record<string, unknown>);
+          } catch {
+            /* not a security event line */
+          }
+        }
+      }
+    });
+    try {
+      const res = await postForm(`/admin/reports/${report}/suspend`, { csrf, reason });
+      expect(res.status).toBe(303);
+      const lines = logged.filter((l) => l.type === "moderation_action" && l.action === "suspend");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ type: "moderation_action", report_id: report, item_id: item });
+      // No seller- or reporter-controlled text ever reaches the log.
+      const flat = JSON.stringify(lines);
+      expect(flat).not.toContain(reason);
+      expect(flat).not.toContain(motivation);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("PRG verb gate is an own-property check: ?action=toString renders no confirmation", async () => {
+    const seller = await seedSeller();
+    const item = await seedItem(seller);
+    const report = await seedReport(item);
+    const res = await postForm(`/admin/reports/${report}/dismiss`, { csrf });
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe(`/admin/reports?done=${report}&action=dismiss`);
+    // A known verb (own property): the confirmation line renders.
+    const ok = await get(res.headers.get("location") as string);
+    expect(await ok.text()).toContain("It has left the queue.");
+    // A prototype-chain key must fail the gate — no confirmation line and no
+    // escaped function source (`String(Object.prototype.toString)` contains
+    // "native code"); the security-review nit, fixed with Object.hasOwn.
+    const bad = await get(`/admin/reports?done=${report}&action=toString`);
+    const badBody = await bad.text();
+    expect(badBody).not.toContain("It has left the queue.");
+    expect(badBody).not.toContain("native code");
+  });
+
   it("dismiss via form stores the note; resolution_action stays NULL", async () => {
     const seller = await seedSeller();
     const item = await seedItem(seller);
