@@ -482,6 +482,27 @@ cd /opt/thingery && git pull && \
   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
 ```
 
+**Structural immunity for bare compose commands (THI-2305).** `/opt/thingery/.env`
+pins the compose file set:
+
+```bash
+COMPOSE_FILE=docker-compose.prod.yml:/opt/thingery-web/docker-compose.web.yml
+COMPOSE_PATH_SEPARATOR=:
+```
+
+A **bare** `docker compose …` (no `-f`) run from `/opt/thingery` therefore always
+resolves both files — its merged config is identical to the wrapper command above
+(verify with `docker compose config`). This closes the accident class where a quick
+plain `docker compose up -d` recreated an overlay-less caddy (THI-1536 / THI-1668 /
+THI-2302). Two boundaries to know: an explicit `-f` still overrides the pin, so a
+bare `docker compose -f docker-compose.prod.yml …` remains an overlay-less caddy
+recreation — always use the full two-file form or the wrappers; and the pin is only
+read by shells that can read the 0600 `.env` (root/`deploy` — the `debian` operator
+account fails loudly with a permission error instead of drifting). Do **not** copy
+or symlink the overlay into `/opt/thingery`: a stray `docker-compose.web.yml` there
+produces non-canonical container labels; the canonical overlay path is
+`/opt/thingery-web/docker-compose.web.yml` only.
+
 Known failure mode on that first recreation (seen on Docker 29.10.1,
 2026-11-26): recreating the network can drop the compose service-name DNS
 aliases of some services (`db`, `web`, `caddy`, `goatcounter` lost theirs;
@@ -608,9 +629,12 @@ Setup:
    After the `up`, the **tripwire** (THI-1671) re-reads the `com.docker.compose.project.config_files`
    label the deploy just wrote; if the web overlay is missing it immediately re-runs the documented
    restore (`up -d caddy` **with** the overlay, per the §5 note above) and exits non-zero, so the
-   Actions run fails visibly instead of silently depublishing the platform routes. The nightly
-   `thingery-web-drift-check` cron (04:17 UTC, VPS-side) is the standing watchdog for the same
-   signature between deploys.
+   Actions run fails visibly instead of silently depublishing the platform routes. The
+   `thingery-web-drift-check` cron (every 5 minutes on the VPS root crontab since
+   THI-2302; formerly nightly-only at 04:17 UTC) is the standing watchdog for the same
+   signature between deploys, and since THI-2305 its first-occurrence alerts and
+   recovery notices also POST to the ops alert webhook (runbook in the private
+   platform repo) instead of landing in the log only.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
