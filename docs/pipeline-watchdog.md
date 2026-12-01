@@ -52,8 +52,10 @@ internal ops tracker (Mon/Thu 08:00 UTC, DevOps) reads both repos' watchdog
 run history and any open "Pipeline watchdog alerts" issue and posts the
 status to the internal board — that is the operator-visible signal. Worst-case
 detection latency for the board therefore adds up to the triage cadence;
-GitHub alerts exist within ~1h of a change. If you see an alert issue before
-DevOps does, flag it on the internal task.
+GitHub alerts for variable/ancestry findings exist within ~1h of a change,
+while liveness-canary alerts add the 24h threshold plus schedule/runner
+delivery gaps on top (not hard-bounded — see the canary section below). If
+you see an alert issue before DevOps does, flag it on the internal task.
 
 ## What each alert means — first response
 
@@ -125,7 +127,18 @@ matches observed scheduler reality: GitHub delivers `schedule` events
 best-effort with no SLA — on the */30 cron only ~2-3 of the nominal 48 daily
 slots materialize (quiet gaps median ~8.8h, max 13.8h over
 2026-11-24..12-01) — so a quiet gap is healthy, and the canary counts the
-last success of ANY trigger: a day with merges never pages. Response:
+last success of ANY trigger: a day with merges never pages.
+
+**Bound caveat (THI-2308):** 24h bounds the canary *threshold*, not
+end-to-end detection latency — the canary only evaluates when the watchdog
+itself runs, and those runs ride the same best-effort `schedule` delivery
+plus runner availability. Worst case is threshold + delivery gaps and is not
+hard-bounded; a total Actions outage can silence this GitHub-side detector
+entirely (the operator-visible backstop is then the scheduled ops triage
+routine's run-history read). If a tighter bound is ever required, escalate to
+an external pinger (response item 4) — do not shrink this threshold.
+
+Response:
 
 1. Check the billing alert above / org Settings → Billing → Actions.
 2. Check GitHub status (githubstatus.com) for Actions incidents.

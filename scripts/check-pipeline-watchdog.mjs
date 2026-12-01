@@ -96,8 +96,14 @@ const TRACKING_TITLE = "Pipeline watchdog alerts";
 // does arrive — the drop is scheduler-side, not runner-side (THI-2287). A 6h
 // threshold paged on healthy pipelines. 24h clears every observed healthy gap
 // with margin; the canary measures the last success of ANY trigger, so
-// merge-driven days stay fresh and a dead detector (workflow disabled, runner
-// offline, Actions outage) still alerts within a day.
+// merge-driven days stay fresh. 24h bounds the canary THRESHOLD, not
+// end-to-end detection: the canary only evaluates when this watchdog itself
+// runs, and those runs ride the same schedule delivery plus runner
+// availability — worst-case detection latency is threshold + delivery gaps
+// and is not hard-bounded (a total Actions outage can silence the GitHub-side
+// detector entirely; THI-2308). If a tighter bound is ever required, escalate
+// to an external pinger (repository_dispatch / API healthcheck) — do not
+// shrink this threshold back under the observed 13.8h healthy gap.
 const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;

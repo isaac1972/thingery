@@ -8,7 +8,10 @@ name: pipeline-watchdog
 #   2. deployed-SHA ancestry alert (force-push rewrites of main, THI-640-style
 #      "merge shipped without deploy" drift);
 #   3. Actions-liveness canary (org-wide outage / billing kill shows up as a
-#      stale schedule + startup_failure runs, THI-640 precedent).
+#      stale schedule + startup_failure runs, THI-640 precedent). 24h bounds
+#      the canary threshold, not end-to-end detection: the canary only runs
+#      when this watchdog runs (same schedule/runner delivery), so worst-case
+#      latency is threshold + delivery gaps, not hard-bounded (THI-2308).
 # The weekly cron adds the Actions billing probe (org-level; the API needs an
 # ACTIONS_BILLING_TOKEN secret — classic PAT with admin:billing, NOT stored
 # yet; without it the probe degrades to the canary, by design).
