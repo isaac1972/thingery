@@ -43,6 +43,12 @@ services:
       EMBED_API_URL: ${EMBED_API_URL:-https://api.openai.com/v1/embeddings}
       EMBED_API_KEY: ${EMBED_API_KEY:-}
       EMBED_MODEL: ${EMBED_MODEL:-text-embedding-3-small}
+      # Optional dimensions override for providers whose embedding model does
+      # not default to 1536 (src/embed.ts requestedDimensions). THI-1743:
+      # without this passthrough EMBED_DIMS in .env never reached the
+      # container, so a provider defaulting to non-1536 dims had every vector
+      # dropped by the EXPECTED_EMBEDDING_DIMS guard.
+      EMBED_DIMS: ${EMBED_DIMS:-}
       # Chat assistant (docs/security.md §6 H2.3). Empty LLM_API_KEY keeps chat
       # dark (503); MCP and signup are unaffected. Key value lives only in the
       # VPS .env, never in this repo.

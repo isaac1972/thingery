@@ -16,13 +16,18 @@ COPY db ./db
 COPY public ./public
 CMD ["npx", "tsx", "watch", "src/index.ts"]
 
-# --- runtime stage ---
-FROM node:22-alpine
+# --- runtime stage (the image docker-compose.prod.yml deploys; named so CI
+# can gate PRs on building exactly this stage — THI-2333) ---
+FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
+# Operator tooling (e.g. npm run backfill:embeddings, THI-1743 runbook step
+# in docs/deploy-vps.md §3.1) runs in the shipped container via tsx, so
+# scripts/ ships and tsx is a runtime dependency, not dev-only.
+COPY scripts ./scripts
 # Build metadata baked in at deploy time (THI-68). The runtime image has no
 # .git, so these args are the only commit source. Defaults to "unknown" when
 # built without args (local builds) rather than guessing at runtime.
