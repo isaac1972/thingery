@@ -31,6 +31,7 @@ import { planAccountNotification } from "./notify/items.js";
 import { planOperatorAlert } from "./notify/operator.js";
 import { notifyConfig } from "./config.js";
 import { refundLabelLineForOrder } from "./fulfillment.js";
+import { reverseTransferForOrder } from "./reversal.js";
 
 const SYSTEM = { type: "system" as const };
 
@@ -707,12 +708,57 @@ async function rule10(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
   void now;
 }
 
+// --- Rule 11: failed transfer-reversal retry (THI-1611 §A4, THI-1622 PR-2).
+// A FAILED reversal recorded in orders.reversal (src/reversal.ts — single
+// writer; today the §6.6 refund-after-transfer path; the A2/A3 webhook arm
+// still records its own transfer_reversal audit row + alert and adopts the
+// shared core as a follow-up) is tracked debt; this rule retries it bounded
+// through the same core: reconcile first (D3), then createReversal with the
+// SAME §6.6 idempotency key — replay-safe, never a second money movement.
+// Backoff min(15min·2^n, 6h) on last_attempt_at (rule-6 curve, bounds
+// hardcoded — no new env knobs); 5 attempts terminal (escalated rows are
+// excluded up front — escalation is the core's exactly-once business).
+// Buyer-first is untouched: a reversal failure never blocks or retries the
+// buyer refund — this rule only chases the platform-balance debt.
+async function rule11(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
+  open(report, "11-reversal-retry");
+  const { rows } = await pool.query<OrderRow>(
+    `SELECT * FROM orders
+      WHERE payment_mode = 'stripe' AND transfer_id IS NOT NULL
+        AND reversal->>'status' = 'failed'
+        AND (reversal->>'escalated') IS NULL
+      ORDER BY created_at LIMIT 100`,
+  );
+  const stripe = getStripe();
+  for (const order of rows) {
+    try {
+      const st = (order.reversal ?? {}) as { attempts?: unknown; last_attempt_at?: unknown };
+      const attempts = typeof st.attempts === "number" ? st.attempts : 0;
+      const backoffMs = Math.min(15 * 60_000 * 2 ** attempts, hours(6));
+      const lastAt = typeof st.last_attempt_at === "string" ? Date.parse(st.last_attempt_at) : 0;
+      if (Number.isFinite(lastAt) && now.getTime() - lastAt < backoffMs) {
+        tally(report, "11-reversal-retry", "skipped");
+        continue;
+      }
+      if (!stripe) throw new Error("payments_not_configured");
+      const outcome = await reverseTransferForOrder(order, { stripe });
+      if (outcome.outcome === "reversed") tally(report, "11-reversal-retry", "acted");
+      else if (outcome.outcome === "failed") tally(report, "11-reversal-retry", "errored");
+      else tally(report, "11-reversal-retry", "skipped");
+    } catch (err) {
+      console.error(`[sweep:11] reversal retry failed for order ${order.id}:`, err);
+      tally(report, "11-reversal-retry", "errored");
+    }
+  }
+}
+
 /** One pass of every rule. A rule failure never blocks the others. */
 export async function runSweeps(cfg: OrderFlowConfig = orderFlowConfig(), now: Date = new Date()): Promise<SweepReport> {
   const report: SweepReport = {};
   const rules: Array<[string, (r: SweepReport, c: OrderFlowConfig, n: Date) => Promise<void>]> = [
     ["1", rule1], ["2", rule2], ["3", rule3], ["4", rule4],
     ["5", rule5], ["6", rule6], ["7", rule7], ["8", rule8], ["9", rule9], ["10", rule10],
+    ["11", rule11],
   ];
   for (const [name, fn] of rules) {
     try {
