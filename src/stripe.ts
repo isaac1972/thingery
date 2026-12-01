@@ -6,9 +6,11 @@
 // seller's Express account. application_fee_amount is always 0 — Thingery
 // never charges the users who create liquidity (any fee change is the
 // human's call, never introduced here). The Stripe processing fee on the
-// buyer's charge is borne by the SELLER via payout netting (board decision
-// 2026-10-27, THI-374; ADR 0003 amendment 2026-10-27): the transfer is
-// gross − fee, so a completed order costs the platform €0 net.
+// buyer's charge is covered by the PLATFORM (owner decision 2026-11-30,
+// THI-2130; spec docs/specs/platform-covered-stripe-fees.md; ADR 0003
+// amendment 2 — supersedes the 2026-10-27 THI-374 seller-borne netting):
+// the seller receives the full payout base and the absorbed fee is funded
+// by the buyer-protection fee pool (THI-1782).
 //
 // Money-path idempotency (THI-8 F3): every transfers.create uses the Stripe
 // idempotency key `payout:{order_id}` and every refunds.create uses
@@ -214,19 +216,23 @@ export interface RefundOrder {
 }
 
 /**
- * Seller net payout = gross − the Stripe processing fee on the buyer's
- * charge (THI-374; spec docs/specs/seller-borne-stripe-fees.md). The fee is
- * read from the PaymentIntent's latest-charge balance transaction — the
- * settlement source of truth — and is fixed once the charge settles, so
- * repeated attempts under the same payout:{order_id} idempotency key carry
- * identical params (F3 stays sound; drift can only produce an
- * idempotency_error, never a second or different transfer).
+ * Seller payout = the FULL gross base (item + shipping). The Stripe
+ * processing fee on the buyer's charge is covered by the platform (owner
+ * decision 2026-11-30, THI-2130; spec
+ * docs/specs/platform-covered-stripe-fees.md; ADR 0003 amendment 2 —
+ * supersedes the THI-374 seller-borne netting). The balance transaction is
+ * still read and invariant-checked: it is the settlement source of truth
+ * proving that the transfer's source_transaction (A5) is bound to THIS
+ * order's charge, and it is fixed once the charge settles, so repeated
+ * attempts under the same payout:{order_id} idempotency key carry identical
+ * params (F3 stays sound; drift can only produce an idempotency_error,
+ * never a second or different transfer).
  *
  * Fails closed on ANY unknown — missing payment intent, non-succeeded or
  * unexpanded charge, missing/unexpanded balance transaction, currency or
- * amount mismatch, or a net below 1 cent — so the order stays payout_pending
- * for the sweep retry + rule-7 alert (§6.6). It never falls back to gross:
- * a gross fallback would silently reinstate the board-rejected cost model
+ * amount mismatch, or a base below 1 cent — so the order stays payout_pending
+ * for the sweep retry + rule-7 alert (§6.6). It never guesses: transferring
+ * against an unverified charge would silently move money on the wrong base
  * (Security review THI-375: fail-securely).
  */
 export interface SellerNetTransfer {
@@ -263,22 +269,12 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
       `payout_charge_mismatch: balance transaction ${bt.amount} ${bt.currency} ≠ charge ${chargeTotal} ${order.currency.toLowerCase()}`,
     );
   }
-  // §4 rule 2 — fee allocation: the seller bears the fee on their own money
-  // only. The Stripe fee covers item + flat + label lines together, so the
-  // seller's share is proportional, rounded UP (the operator never absorbs
-  // rounding). In flat mode base = charge, so the share is the whole fee and
-  // this is byte-identical to the pre-quote netting.
-  const sellerFeeShareCents = Math.ceil((bt.fee * gross) / chargeTotal);
-  const net = Math.min(gross - sellerFeeShareCents, gross); // clamp pathological fees (negative); never overpay
-  if (net < 1) throw new Error(`payout_netting_unavailable: net ${net}c after fee share ${sellerFeeShareCents}c of ${bt.fee}c (payout base ${gross}c)`);
-  return { amountCents: net, sourceChargeId: charge.id };
-}
-
-/** The net amount alone — retained for callers/tests that only need the
- *  figure; createTransferForOrder uses sellerNetTransfer (charge id + net)
- *  so one Stripe read feeds both the netting and the source_transaction. */
-export async function sellerNetTransferCents(order: PayoutOrder, stripe: Stripe): Promise<number> {
-  return (await sellerNetTransfer(order, stripe)).amountCents;
+  // THI-2130: the seller receives the FULL base — no fee share, no netting.
+  // The platform absorbs bt.fee (funded by the buyer-protection fee pool,
+  // THI-1782); the fee's size is irrelevant to the amount, so the transfer
+  // is deterministic and retries carry identical params.
+  if (gross < 1) throw new Error(`payout_netting_unavailable: payout base ${gross}c`);
+  return { amountCents: gross, sourceChargeId: charge.id };
 }
 
 /** B1-sibling (Security review THI-1013): a legal zero payout base — a
@@ -338,8 +334,9 @@ export async function createTransferForOrder(
   const { amountCents, sourceChargeId } = await sellerNetTransfer(order, stripe);
   await ensureTransferable(destination, stripe);
   // application_fee_amount is omitted → 0: the platform takes no cut (§6.1).
-  // The seller bears the Stripe processing fee by netting (THI-374) — a
-  // pass-through of Stripe's own processing cost, not platform revenue.
+  // The Stripe processing fee is covered by the platform (THI-2130; ADR 0003
+  // amendment 2) — the seller receives the full base; the absorbed fee is
+  // funded by the buyer-protection fee pool (THI-1782).
   return stripe.transfers.create(
     {
       amount: amountCents,
@@ -352,7 +349,7 @@ export async function createTransferForOrder(
       // transfer lands immediately and its funds become spendable by the
       // seller when the source charge settles, instead of failing with
       // balance_insufficient while card funds are still pending. The amount
-      // is bounded by netting: amount ≤ gross − fee share ≤ charge net.
+      // is bounded by the payout base: amount = gross ≤ charge total.
       source_transaction: sourceChargeId,
     },
     { idempotencyKey: `payout:${order.id}` },
