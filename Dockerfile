@@ -23,6 +23,10 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
+# Operator tooling (e.g. npm run backfill:embeddings, THI-1743 runbook step
+# in docs/deploy-vps.md §3.1) runs in the shipped container via tsx, so
+# scripts/ ships and tsx is a runtime dependency, not dev-only.
+COPY scripts ./scripts
 # Build metadata baked in at deploy time (THI-68). The runtime image has no
 # .git, so these args are the only commit source. Defaults to "unknown" when
 # built without args (local builds) rather than guessing at runtime.
