@@ -98,7 +98,7 @@ jobs:
             # already on npm must not block the registry publish. Only the
             # "already published" case is tolerated; any other failure fails.
             # (Restored after eef9e1a/THI-335 dropped it — THI-410.)
-            if [ "$(npm view thingery@${VERSION} version 2>/dev/null)" = "${VERSION}" ]; then
+            if [ "$(npm view "thingery@${VERSION}" version 2>/dev/null)" = "${VERSION}" ]; then
               echo "::notice::thingery@${VERSION} already on npm — treating publish as done"
             else
               echo "::error::npm publish failed and thingery@${VERSION} not found on the registry"

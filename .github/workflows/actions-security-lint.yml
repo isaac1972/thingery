@@ -26,7 +26,11 @@ on:
     paths:
       - ".github/**"
 
-permissions: {} # read-only audit — the job never touches repo state
+# contents: read = minimum grant that can clone the repo; the job never
+# writes repo state. (An empty map also works on a public repo via
+# anonymous fetch — but it silently breaks the day the repo goes private.)
+permissions:
+  contents: read
 
 jobs:
   lint:
