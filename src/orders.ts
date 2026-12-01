@@ -223,6 +223,12 @@ export interface OrderRow {
    *  suggested record carries only the F2-validated suggestion, never the
    *  provider's raw response. */
   shipping_verification: ShippingVerificationRecord | null;
+  /** Transfer-reversal retry state (THI-1611 §A4, THI-1622) — written only by
+   *  src/reversal.ts (single writer), never transition-set. NULL = never
+   *  attempted. {status:'failed', attempts, last_error, last_attempt_at,
+   *  escalated?} | {status:'reversed', reversal_id, reversed_at, via}. A
+   *  failed row is the tracked platform-balance debt (§6.6 buyer-first). */
+  reversal: Record<string, unknown> | null;
   shipping_address_shared_at: Date | null;
   checkout_session_id: string | null;
   payment_intent_id: string | null;
