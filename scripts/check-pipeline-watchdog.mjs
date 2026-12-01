@@ -42,9 +42,12 @@
  * change log. The file contains hashes, never values.
  *
  * Alerts are appended to a "Pipeline watchdog alerts" tracking issue,
- * deduplicated per fingerprint marker so recurring runs never double-report
- * (same machinery as gate-integrity). Internal-ops visibility: a scheduled
- * ops triage routine reads the tracking issue + run history; see
+ * deduplicated per fingerprint marker (same machinery as gate-integrity):
+ * variable-change findings carry a per-run occurrence in their fingerprint,
+ * so a repeat of the same change re-alerts while a rerun of the same run
+ * never double-reports; other findings report once per change/cycle/day;
+ * only bot-authored markers count toward dedupe. Internal-ops visibility: a
+ * scheduled ops triage routine reads the tracking issue + run history; see
  * docs/pipeline-watchdog.md.
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs
@@ -169,6 +172,14 @@ export function parseArgs(argv) {
 
 // ---------------------------------------------------------------- pure core
 
+/** Pure: per-run occurrence identity for variable-change fingerprints — the
+ * workflow run id (stable across attempts of one run, so a rerun dedupes
+ * against its own posted marker), or a timestamp for manual/local runs. */
+export function occurrenceId(now = new Date()) {
+  const run = process.env.GITHUB_RUN_ID ?? "";
+  return run || now.toISOString();
+}
+
 /** Pure: {name: sha256(value)} over the repo variables JSON (the workflow
  * passes `${{ toJSON(vars) }}`). Values never leave this function unhashed. */
 export function snapshotVars(varsJson) {
@@ -184,8 +195,12 @@ export function snapshotVars(varsJson) {
 }
 
 /** Pure: diff two snapshots. `drill` overrides the CURRENT values (drill
- * only — production variables are untouched). Critical = deploy arm switch. */
-export function varFindings(prev, next) {
+ * only — production variables are untouched). Critical = deploy arm switch.
+ * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
+ * occurrence of a change alerts once — a later repeat of the same flip gets
+ * a fresh fingerprint and alerts again — while a rerun of the same run
+ * reuses the fingerprint and stays deduplicated. */
+export function varFindings(prev, next, occurrence = "") {
   const out = [];
   const names = [...new Set([...Object.keys(prev), ...Object.keys(next)])].sort();
   for (const name of names) {
@@ -193,11 +208,11 @@ export function varFindings(prev, next) {
     const to = next[name];
     const critical = /ENABLED$/i.test(name);
     if (from === undefined && to !== undefined) {
-      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`var|${name}|added||${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`var|${name}|added||${to}|${occurrence}`) });
     } else if (from !== undefined && to === undefined) {
-      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`var|${name}|removed|${from}|`) });
+      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`var|${name}|removed|${from}|${occurrence}`) });
     } else if (from !== to) {
-      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`var|${name}|changed|${from}|${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`var|${name}|changed|${from}|${to}|${occurrence}`) });
     }
   }
   return out;
@@ -265,12 +280,21 @@ export function billingFindings({ billingStatus, billingJson, drill, canary }) {
   return out;
 }
 
+/** Pure: is this tracking-issue author the workflow bot? */
+export function isBotAuthor(author) {
+  return Boolean(author) && (author.type === "Bot" || author.login === "github-actions[bot]");
+}
+
 /** Pure: marker extraction from tracking-issue texts (same machinery as
- * gate-integrity). */
-export function collectMarkers(texts) {
+ * gate-integrity). `entries` are `{author, text}`; only bot-authored entries
+ * contribute markers — follow-up prose by anyone else (quotes, receipts,
+ * triage notes) must never seed suppression of a future alert. The tracking
+ * issue body counts: the issue is bot-created (see findTrackingIssue). */
+export function collectMarkers(entries) {
   const fps = new Set();
-  for (const text of texts) {
-    for (const m of text.matchAll(/watchdog-fp=([0-9a-f]{64})/g)) fps.add(m[1]);
+  for (const { author, text } of entries) {
+    if (!isBotAuthor(author)) continue;
+    for (const m of String(text ?? "").matchAll(/watchdog-fp=([0-9a-f]{64})/g)) fps.add(m[1]);
   }
   return { fps };
 }
@@ -486,7 +510,7 @@ export function alertBody(findings, opts) {
     }
   }
   out.push("");
-  out.push("Alerts deduplicate per fingerprint (`watchdog-fp=…`): a persistent condition is reported once; a new fingerprint (new change, new cycle, new day for liveness) re-alerts. Runbook: docs/pipeline-watchdog.md.");
+  out.push("Alerts deduplicate per fingerprint (`watchdog-fp=…`): variable-change alerts are per-occurrence (one fingerprint per run), so a repeat of the same change re-alerts; persistent conditions report once per change/cycle/day. Only alerts posted by this workflow count toward dedupe. Runbook: docs/pipeline-watchdog.md.");
   return out.join("\n");
 }
 
@@ -522,7 +546,10 @@ async function deliver(findings, opts, dryRun) {
 
 async function collectMarkersPaged(issue) {
   const comments = await paged(`/repos/${REPO}/issues/${issue.number}/comments`, (j) => j);
-  return collectMarkers([issue.body ?? "", ...comments.map((c) => c.body ?? "")]);
+  return collectMarkers([
+    { author: issue.user, text: issue.body ?? "" },
+    ...comments.map((c) => ({ author: c.user, text: c.body ?? "" })),
+  ]);
 }
 
 // ---------------------------------------------------------------- modes
@@ -536,7 +563,7 @@ async function modeWatchdog(args) {
   const snap = { ...realSnap, ...Object.fromEntries(Object.entries(args.drillVars ?? {}).map(([k, v]) => [k, sha256hex(v)])) };
   // the drill override participates in the diff (drill findings get reported)
   // but NEVER in the saved baseline — the state must track reality only
-  const findings = prior ? varFindings(prior.vars, snap) : [];
+  const findings = prior ? varFindings(prior.vars, snap, occurrenceId()) : [];
   if (!prior) console.log("pipeline-watchdog: no prior state — recording baseline (no variable alerts this run)");
   if (Object.keys(args.drillVars ?? {}).length) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);
