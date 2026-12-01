@@ -37,9 +37,13 @@ org-level, so the API probe lives in the public repo).
   log. Deleting the branch resets the baseline (next run re-baselines
   silently).
 - **Alerts** land on the "Pipeline watchdog alerts" tracking issue in the same
-  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): a persistent
-  condition reports once; a new change, billing cycle, or calendar day (for
-  liveness) re-alerts.
+  repo, deduplicated per fingerprint marker (`watchdog-fp=…`): variable-change
+  alerts are per-occurrence (fingerprint includes the workflow run id), so a
+  repeat of the same change re-alerts and a rerun of the same run never
+  double-reports; a persistent condition reports once, and a new change,
+  billing cycle, or calendar day (for liveness) re-alerts. Only alerts posted
+  by the workflow bot count toward dedupe — quoted or pasted markers in
+  follow-up comments never suppress a future alert.
 
 ## Internal ops visibility
 
@@ -143,8 +147,9 @@ drills run via `workflow_dispatch` on `pipeline-watchdog.yml` and are marked
   `drill_billing_failure: true` → proves the read-failure alert path
   end-to-end.
 
-Drill alerts stay on the tracking issue as evidence; they dedup like any other
-finding (unique fingerprints), so they never mask later real findings.
+Drill alerts stay on the tracking issue as evidence; their fingerprints are
+per-run like any other variable-change finding, so they never mask later real
+findings.
 
 ## Provisioning the billing token (optional, org owner)
 
