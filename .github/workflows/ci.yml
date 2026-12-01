@@ -64,6 +64,40 @@ jobs:
           persist-credentials: false
       - run: bash scripts/check-ignore-matrix.sh
 
+  # Runtime-image build gate (THI-2333): on 2026-12-01 two merges passed PR
+  # CI and then failed the production deploy only at image-build time
+  # (`COPY scripts ./scripts` against a .dockerignore that still excluded
+  # scripts/ → "/scripts": not found). The deploy builds the image on the
+  # VPS, so that whole failure class was invisible to PR CI — and while it
+  # stood, every subsequent deploy kept dying before any container swap.
+  # Building the runtime stage here — the exact stage docker-compose.prod.yml
+  # deploys — fails the PR that breaks the image instead of failing main
+  # deploys. Blast radius: CI only; no push, no registry, nothing leaves the
+  # runner. gha cache (mode=max keeps the build stage cached too) makes
+  # repeat builds near-incremental; unconditional by design — the build
+  # context is repo-wide, so path filtering would be how this gate gets
+  # silently skipped.
+  docker-runtime:
+    name: Docker build (runtime stage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # SHA-pinned to match ci.yml hygiene (THI-224 F2 discipline), even
+      # though this job carries no secrets and cannot touch production.
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          # Named target, not "last stage": stays correct if a non-deployed
+          # stage is ever appended after runtime.
+          target: runtime
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   # Workflow script-injection guard (THI-2220): GitHub Actions substitutes
   # expressions into run:/script: strings before the shell sees them, so any
   # non-repo-controlled context value becomes shell code (CWE-78 — the class
