@@ -402,7 +402,8 @@ phishing concerns — threat-model them before building, not after.
   headers are emitted (fail-closed for cross-origin browser callers).
 - Network: only Caddy publishes ports; DB and app are `expose`-only; UFW SSH/80/443.
 - CI (typecheck, build, test) runs on every PR/push to `main`; deploys are SSH-gated
-  behind `DEPLOY_ENABLED` + GitHub Secrets.
+  behind `DEPLOY_ENABLED` + GitHub Secrets. Since THI-2221 the workflow surface itself
+  is machine-audited on every PR/push touching `.github/**` — see §4f.
 - Branch protection on `main` (updated 2026-11-06 per ADR-0007 / THI-225 / THI-446):
   PRs required before merging with **1 approving review** from an identity other than
   the PR author (`dismiss_stale_reviews: true` — new pushes dismiss stale approvals;
@@ -761,6 +762,49 @@ can WRITE each value before sweeping readers:
 - [ ] no new sitemap/RSS/export surface (or a row added for it)
 - [ ] regression tests on per-item surfaces, failing against old code
 ```
+
+## 4f. GitHub Actions security gate (THI-2205 / THI-2221)
+
+**The class this closes:** CWE-78 GitHub Actions template injection — `${{ }}`
+expressions inside `run:`/`script:` blocks are text-spliced into a shell command
+line by the runner, so any attacker-influenced expression (event payloads,
+PR titles, dispatch inputs) becomes executable code. Instances existed in both
+repos (this repo: `no-private-paths.yml`, fixed in #470/#471; platform:
+`ci.yml` changes-gate event context + `pipeline-watchdog.yml` drill inputs,
+fixed in platform PRs #360/#361, 2026-12-01). Instance fixes don't prevent
+regressions, so the class is now structurally and mechanically banned:
+
+1. **Structural gate** — `scripts/check-workflow-interpolation.sh` (platform
+   mirror: `.github/scripts/`): no `${{ }}` anywhere inside a `run:` or
+   `script:` block, block-scalar aware, with inline self-tests that run first
+   (a broken guard fails closed). Env indirection is the sanctioned pattern:
+   pass event/dispatch context through step-level `env:` keys and expand them
+   **quoted** at use. The guard runs in ci.yml on every push/PR (this repo)
+   and inside the platform lint workflow (platform repo).
+2. **zizmor** (offline, `--min-severity=high --min-confidence=high`) — any
+   surviving audit finding at that bar fails CI. Per-finding exceptions live
+   in `.github/zizmor.yml` as a reviewed allowlist with written
+   justifications; **policy: shrinking the allowlist is always welcome,
+   growing it requires Security review of a concrete justification.** The
+   platform repo carries no entries at that bar. Findings below the bar are
+   backlog, not silent ignores (triaged in THI-2225: artipacked and
+   excessive-permissions fixed, setup-node cache-poisoning residual accepted
+   — SHA-pinned v4.4.0 has no cache input — platform dependabot-cooldown in
+   platform PR #363).
+3. **actionlint + shellcheck** — workflow schema, expression, and run-block
+   shell lint (shellcheck integration is why SC2086-class quoting defects
+   now fail CI).
+
+**Supply-chain posture:** all third-party actions are pinned to immutable
+commit SHAs with the release tag in a trailing comment (Dependabot bumps
+against SHA refs); the gate's own tooling (zizmor 1.33.1, actionlint 1.7.12)
+is downloaded as sha256-verified release tarballs; lint jobs run read-only
+(`permissions: contents: read`, `persist-credentials: false`).
+
+**Responding to a gate failure:** do not add allowlist entries to make a PR
+pass. Fix the instance (env indirection / quoting / pinning); if you believe
+a finding is a true positive that cannot be fixed, raise it to Security with
+the workflow, the failing rule, and the blast radius.
 
 ## 5. Secrets hygiene policy
 
