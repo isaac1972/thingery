@@ -1,0 +1,64 @@
+name: Actions security lint
+
+# THI-2221 — repo-wide Actions security enforcement (zizmor + actionlint).
+#
+# The CWE-78 template-injection class is already structurally banned on
+# every CI run by scripts/check-workflow-interpolation.sh (THI-2220,
+# `workflow-interpolation` job in ci.yml). This workflow adds the audit
+# layer on top:
+#
+#   1. zizmor (offline) — GitHub Actions security audit. Findings at
+#      severity=high AND confidence=high fail the build. Per-finding
+#      exceptions live in .github/zizmor.yml as a reviewed allowlist:
+#      every entry carries a justification, findings not listed fail CI.
+#      Findings below this bar are tracked as backlog hardening in
+#      docs/security.md, not silently ignored.
+#   2. actionlint — workflow schema/syntax and expression sanity.
+#
+# Runs on every PR and main push touching .github/**.
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+  push:
+    branches: [main]
+    paths:
+      - ".github/**"
+
+permissions: {} # read-only audit — the job never touches repo state
+
+jobs:
+  lint:
+    name: zizmor (high/high) + actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor 1.33.1 (release tarball, sha256-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o zizmor.tar.gz \
+            "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  zizmor.tar.gz" | sha256sum --check
+          tar -xzf zizmor.tar.gz zizmor
+
+      # --no-online-audits: no network lookups (known-vulnerable-actions needs
+      # online data; it is below the gate's bar and stays out of scope here).
+      # Per-finding ignores: .github/zizmor.yml (reviewed allowlist).
+      - name: zizmor audit (offline, severity=high and confidence=high fail)
+        run: ./zizmor --no-online-audits --min-severity=high --min-confidence=high .
+
+      - name: Install actionlint 1.7.12 (release tarball, sha256-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o actionlint.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tgz" | sha256sum --check
+          tar -xzf actionlint.tgz actionlint
+
+      - name: actionlint (schema + expressions)
+        run: ./actionlint -color
