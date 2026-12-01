@@ -86,7 +86,16 @@ const DEPLOY_PATHS = (process.env.DEPLOY_PATHS ?? "")
 const STATE_BRANCH = "ops/watchdog-state";
 const STATE_PATH = "pipeline-watchdog-state.json";
 const TRACKING_TITLE = "Pipeline watchdog alerts";
-const CANARY_MAX_AGE_MS = 6 * 60 * 60 * 1000; // scheduled workflow staleness threshold
+// Liveness staleness threshold. GitHub generates `schedule` events best-effort
+// with no SLA: observed 2026-11-24..12-01 on this script's repos' */30 cron,
+// only ~2-3 events/day materialize (quiet gaps median ~8.8h, max 13.8h, ~79%
+// of gaps >6h) at any minute offset, and a run starts instantly when an event
+// does arrive — the drop is scheduler-side, not runner-side (THI-2287). A 6h
+// threshold paged on healthy pipelines. 24h clears every observed healthy gap
+// with margin; the canary measures the last success of ANY trigger, so
+// merge-driven days stay fresh and a dead detector (workflow disabled, runner
+// offline, Actions outage) still alerts within a day.
+const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
@@ -467,8 +476,8 @@ export function alertBody(findings, opts) {
       out.push("### Actions liveness canary degraded");
       out.push("");
       const bits = [];
-      if (f.gateStale) bits.push("scheduled workflow success is stale (>6h)");
-      if (f.watchdogStale) bits.push("watchdog own success is stale (>6h)");
+      if (f.gateStale) bits.push("scheduled workflow success is stale (>24h)");
+      if (f.watchdogStale) bits.push("watchdog own success is stale (>24h)");
       if (f.startupFailures > 0) bits.push(`${f.startupFailures} startup_failure/stuck run(s) in the last 24h`);
       out.push(`- ${bits.join("; ")}`);
       out.push(marker);
