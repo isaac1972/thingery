@@ -1056,6 +1056,17 @@ verifying a payout (read-only, e.g. Stripe CLI `payment_intents retrieve …
   `bt.currency`, persisted on the order (`payout_amount_cents`/`payout_currency`),
   with one structured `[payout] … FX settlement accepted …` log line per payout.
 
+**Configuration surface (settlement payouts).** The settlement change adds no
+configuration: no new env keys, no mode flags, and no TEST/LIVE branch — one
+code path, identical in both Stripe modes. The only schema delta is two
+nullable `orders` columns (`payout_amount_cents BIGINT`, `payout_currency
+CHAR(3)`) recording what the seller transfer actually moved; the standard
+idempotent schema step applies them on the next deploy (additive, no
+backfill, no down-migration). They are written in the same UPDATE as
+`transfer_id` at the two payout write sites (inline release, sweep retry);
+rows predating the deploy and zero-base orders (no transfer exists) stay
+NULL. Surfacing them in order payloads is a later, read-side change.
+
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the
 platform's exposure per refunded order is bounded by that fee.
 
