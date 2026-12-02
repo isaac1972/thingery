@@ -548,6 +548,19 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_quote JSONB;
 -- A 'failed' row IS the tracked platform-balance debt (§6.6 buyer-first):
 -- the buyer refund always proceeded; sweep rule 11 retries it bounded.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS reversal JSONB;
+-- Payout settlement actuals (spec THI-2467 §7 rev e48920e3, PR-1b; Security
+-- review THI-2471 APPROVE): what the seller transfer actually moved,
+-- persisted in the same UPDATE that writes transfer_id — exactly two
+-- writers, src/fulfillment.ts (releaseFunds) and src/orders-sweep.ts
+-- (attemptPayout). Same-currency payouts carry the gross base and the order
+-- currency; FX settlement (A1, probe THI-2473) carries the derived amount
+-- and the balance transaction's settlement currency. NULL for every
+-- pre-deploy row and for zero-base orders (THI-1013: no transfer exists).
+-- Additive expand-only: no backfill, no read-side change in this PR
+-- (get_order surfacing is spec §12.4, a later PR). payout_currency is
+-- CHAR(3) to match orders.currency (N1).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_amount_cents BIGINT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_currency CHAR(3);
 DO $$
 BEGIN
   -- Widen the status CHECK with 'completed' (off_platform terminal state, §11.2).

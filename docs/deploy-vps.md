@@ -1031,23 +1031,31 @@ becomes payout-ready. Confirm one seller onboarding (flag flips in `sellers`)
 before declaring live mode operational; the test-mode rehearsal step with its
 evidence checklist is `stripe-live-rehearsal.md` in thingery/platform (THI-571).
 
-**Payout verification (platform-covered fees, THI-2130).** The platform covers
+**Payout verification (platform-covered fees, THI-2130; A1 settlement, THI-2479).** The platform covers
 the Stripe processing fee (ADR 0003 amendment 2): the seller transfer is the
-**full gross payout base** (`src/stripe.ts` `sellerNetTransfer`), with the
-buyer's latest-charge **balance transaction** still read and invariant-checked
-at payout time (settlement source of truth; it proves the `source_transaction`
-binding). Expected €1 verification order: buyer pays €1.00, seller receives
+**full gross payout base** (`src/stripe.ts` `sellerNetTransfer`) in the charge's
+**settlement currency** (ADR 0003 amendment 3, spec THI-2467 §7). The buyer's latest-charge
+**balance transaction** is the settlement source of truth, checked against two
+invariants before any money moves: the charge must present the order currency
+for the order's full total (**presentment exactness**), and the balance
+transaction must name that charge as its `source` (**structural settlement
+binding**) — any mismatch fails closed, never transfers against a wrong base.
+Expected €1 verification order: buyer pays €1.00, seller receives
 **€1.00**; ~€0.27 (standard EEA fee) stays on the platform balance as the
 absorbed fee — that is correct behavior under the model, not a bug. When
 verifying a payout (read-only, e.g. Stripe CLI `payment_intents retrieve …
---expand latest_charge.balance_transaction`): the transfer amount must equal
-the order's payout base (item + shipping), and `bt.amount` must equal the
-order's full charge total (Security THI-375 R1 invariant — a mismatch fails
-closed, never transfers against a wrong base). If the platform account settles
-in a currency ≠ the item currency, payouts fail closed by design (currency
-invariant): the order stays
-`payout_pending`, the deadline sweep retries, and the rule-7 alert fires —
-that is a funding-setup signal (platform payout currency), not a code bug.
+--expand latest_charge.balance_transaction`):
+
+- **Same-currency settlement** (`bt.currency` = order currency): the transfer
+  amount must equal the order's payout base (item + shipping), and `bt.amount`
+  must equal the order's full charge total — the pre-A1 invariants, unchanged.
+- **FX settlement** (`bt.currency` ≠ order currency; probe-confirmed live for
+  GBP→EUR at current rates — THI-2473; other pairs rely on fail-closed retry +
+  rule-7 alerting, never generalized): the transfer amount is the **derived
+  settlement share** `round(payout base × bt.amount / charge total)` in
+  `bt.currency`, persisted on the order (`payout_amount_cents`/`payout_currency`),
+  with one structured `[payout] … FX settlement accepted …` log line per payout.
+
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the
 platform's exposure per refunded order is bounded by that fee.
 
