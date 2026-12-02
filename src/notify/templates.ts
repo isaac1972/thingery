@@ -1036,7 +1036,13 @@ export function renderOrderEmail(
     case "operator.dead_letter":
     case "operator.payout_failed":
     case "operator.suppression_self":
-    case "operator.suppression_volume": {
+    case "operator.suppression_volume":
+    // THI-1611 §A3/A4: clawback alerts. post_payout_chargeback existed since
+    // the A3 webhook arm but its case was never registered — unknown keys
+    // throw, so those rows dead-lettered at render until this fix.
+    case "operator.post_payout_chargeback":
+    case "operator.reversal_failed": // §A4: a transfer reversal failed — tracked debt, rule 11 retries
+    case "operator.reversal_escalated": { // §A4: bounded retries exhausted — manual recovery
       const lines = Array.isArray(payload.lines)
         ? (payload.lines as unknown[]).map(String)
         : [];
