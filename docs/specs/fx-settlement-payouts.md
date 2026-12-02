@@ -1,19 +1,19 @@
 # Spec: Payouts under cross-currency (FX) settlement
 
-- **Status:** Proposed (THI-2470; Product Hunt launch blocker for non-EUR volume)
+- **Status:** Proposed (P2P launch, December 2026 — launch blocker for non-EUR volume)
 - **Date:** 2026-12-02
 - **Author:** Architect
-- **Decision:** the seller payout transfer is issued in the **balance transaction's settlement currency** with the FX-converted payout base, and the THI-375 R1 anti-manipulation invariant is checked in the **presentment currency** (the charge itself), where it is actually verifiable. A cross-currency balance transaction (charge in GBP, platform settles in EUR) is accepted as Stripe's settlement source of truth; a presentment mismatch still fails closed exactly as before.
+- **Decision:** the seller payout transfer is issued in the **balance transaction's settlement currency** with the FX-converted payout base, and the payout-netting anti-manipulation invariant (the 2026-11 hardening, R1 — see `src/stripe.ts` comments) is checked in the **presentment currency** (the charge itself), where it is actually verifiable. A cross-currency balance transaction (charge in GBP, platform settles in EUR) is accepted as Stripe's settlement source of truth; a presentment mismatch still fails closed exactly as before.
 
 ## Problem
 
-The platform's Stripe account settles in EUR. Any charge presented in another currency (today: GBP listings in TEST mode; any non-EUR currency generally) produces a balance transaction in the **settlement** currency with Stripe's FX conversion applied. `sellerNetTransfer` (`src/stripe.ts`, THI-375 hardening) compares `bt.currency` against `order.currency` and `bt.amount` against `chargeTotalCents` — both comparisons are invalid across currencies — so every non-EUR order fails closed with:
+The platform's Stripe account settles in EUR. Any charge presented in another currency (today: GBP listings in TEST mode; any non-EUR currency generally) produces a balance transaction in the **settlement** currency with Stripe's FX conversion applied. `sellerNetTransfer` (`src/stripe.ts` payout-netting hardening, 2026-11) compares `bt.currency` against `order.currency` and `bt.amount` against `chargeTotalCents` — both comparisons are invalid across currencies — so every non-EUR order fails closed with:
 
 ```
 payout_charge_mismatch: balance transaction 2277 eur ≠ charge 1899 gbp
 ```
 
-Consequences (verified on prod TEST, THI-2450 leg): GBP orders wedge in `payout_pending` (sweep rule 4 retries forever, rule-7 alerts spam), and because reviews are gated on order completion (`REVIEW_ELIGIBLE_STATUSES = ["completed","paid_out"]`, `src/reviews.ts`), **non-EUR orders can never reach reviews** — the THI-1731 trade flow cannot complete for non-EUR. This blocks any non-EUR launch volume.
+Consequences (verified on prod TEST, 2026-12-02 GBP leg): GBP orders wedge in `payout_pending` (sweep rule 4 retries forever, rule-7 alerts spam), and because reviews are gated on order completion (`REVIEW_ELIGIBLE_STATUSES = ["completed","paid_out"]`, `src/reviews.ts`), **non-EUR orders can never reach reviews** — the list → pay → payout → review trade flow cannot complete for non-EUR. This blocks any non-EUR launch volume.
 
 Verified prod-TEST data for the stuck order (charge `pi_3UiDVMLJcNkAlHEj0GabtO9z` / `ch_3UiDVMLJcNkAlHEj0iCWoDc9`, 2026-12-02):
 
@@ -33,7 +33,7 @@ Verified prod-TEST data for the stuck order (charge `pi_3UiDVMLJcNkAlHEj0GabtO9z
 - One payout funnel: `createTransferForOrder` (`src/stripe.ts`), three call sites (`releaseFunds` src/fulfillment.ts #17, `attemptPayout` src/orders-sweep.ts rule 4, `releaseWithReconcile` src/routes.ts admin #19). All pass the full order row; none touch the transfer currency.
 - `sellerNetTransfer` returns `{ amountCents, sourceChargeId }`; guards: R1 (`bt.currency === order.currency && bt.amount === chargeTotal`), R2 (expanded `latest_charge` is a succeeded charge object), gross ≥ 1. Fail-closed → `payout_pending` + sweep retry + rule-7 alert.
 - `createTransferForOrder` sends `currency: order.currency.toLowerCase()` — under FX settlement this contradicts Stripe's `source_transaction` requirement (the transfer must be in the source BT's settlement currency; a GBP transfer against an EUR-settled charge would be rejected by Stripe even without our guard).
-- Fee model (THI-2130, ADR 0003 amendment 2): seller receives the full base (`payoutBaseCents` = item + flat shipping; label line excluded); platform absorbs `bt.fee`. Unchanged by this spec.
+- Fee model (`docs/specs/platform-covered-stripe-fees.md`, ADR 0003 amendment 2): seller receives the full base (`payoutBaseCents` = item + flat shipping; label line excluded); platform absorbs `bt.fee`. Unchanged by this spec.
 - Idempotency: `payout:{order_id}` Stripe key (F3). The BT is fixed at charge time (`bt.status: pending` still pins `amount`/`currency`), so FX-derived transfer params are deterministic across retries.
 - Settlement side: `transfer.created`/`transfer.updated` webhooks → transition #20 key on `transfer.id` only (`src/webhooks-stripe.ts`); `releaseWithReconcile` reconciles by `transfer_id`. **All currency-agnostic — no changes needed downstream.**
 - No order column stores transfer amount/currency (`db/schema.sql`: `transfer_id TEXT` only) — nothing recorded can become stale or mislabeled.
@@ -42,7 +42,7 @@ Verified prod-TEST data for the stuck order (charge `pi_3UiDVMLJcNkAlHEj0GabtO9z
 ## Rejected alternatives
 
 1. **GBP-source transfer (keep funds in GBP; transfer in order currency).** Requires the platform account to settle GBP (account-level settlement currency change — affects ALL orders and payouts, FX per-conversion costs, cross-currency payouts configuration) or destination charges (`transfer_data`/`on_behalf_of` at PaymentIntent creation — a redesign of charge creation, refunds, reporting, and connected-account onboarding, touching the buyer checkout path weeks before launch). Rejected: blast radius vs. a one-function fix; revisit only if live-mode economics force it (open question below).
-2. **Accept BT without any charge check (trust `bt.amount` alone).** Loses THI-375 R1's anti-manipulation value entirely (partial capture, dashboard tampering). Rejected: R1 is checkable in the presentment currency, so keep it there.
+2. **Accept BT without any charge check (trust `bt.amount` alone).** Loses the anti-manipulation value of the 2026-11 hardening entirely (partial capture, dashboard tampering). Rejected: the invariant is checkable in the presentment currency, so keep it there.
 3. **Block non-EUR listings until live settlement is EUR-only-by-policy.** Fails the launch requirement (GBP volume is expected on day one) and abandons verified TEST-mode evidence. Rejected.
 4. **Per-deployment settlement-currency config.** YAGNI — the settlement currency is derivable from the BT itself (`bt.currency`); a config knob would only add a way to be wrong.
 
@@ -54,7 +54,7 @@ Verified prod-TEST data for the stuck order (charge `pi_3UiDVMLJcNkAlHEj0GabtO9z
    `charge.amount !== chargeTotalCents(order) || charge.currency !== order.currency.toLowerCase()` → throw `payout_charge_mismatch: charge <amount> <ccy> ≠ charge total <chargeTotal> <orderCcy>`.
    This preserves R1's semantics in the currency where equality is verifiable: the charge must be exactly this order's charge (catches partial capture, dashboard manipulation, wrong-currency charges). For same-currency-settlement installs this check is implied by the old one (it always held there), so behavior is preserved.
 2. **Settlement conversion:**
-   - `bt.currency === charge.currency` (same-currency settlement): keep the exact check `bt.amount === chargeTotal` (THI-375 R1 verbatim). `transferAmount = gross`.
+   - `bt.currency === charge.currency` (same-currency settlement): keep the exact check `bt.amount === chargeTotal` (the 2026-11 hardening invariant, verbatim). `transferAmount = gross`.
    - else (FX settlement): the BT is Stripe's conversion of THIS charge (already proven by step 1 and the expansion path). `transferAmount = round(gross × bt.amount / chargeTotal)`. Since `gross ≤ chargeTotal` (payout base excludes the label line) and `bt.amount > 0`, `transferAmount ≤ bt.amount` — the transfer never draws more than the settled charge (Stripe's `source_transaction` bound). Integer math, deterministic, sub-unit rounding residue stays on the platform balance.
 3. **Fail-closed floors (unchanged posture, now also on the derived amount):** `bt.amount < 1`, `transferAmount < 1`, or `transferAmount > bt.amount` (defensive invariant; unreachable by construction) → throw `payout_netting_unavailable: …` — order stays `payout_pending`, sweep retries, rule-7 alerts. Never guess.
 4. **Return shape extends:** `{ amountCents: transferAmount, currency: bt.currency, sourceChargeId }` — `currency` is the **settlement** currency (the BT's, i.e. the only currency a `source_transaction` transfer may use).
@@ -71,7 +71,7 @@ Worked example (the stuck order): presentment check `1899 gbp === 1899 gbp` ✓ 
 - **Expand-contract:** purely behavioral inside one function; no schema step, no feature flag — the old behavior is the rollback.
 - **API evolution:** no tool signature change; error strings keep their codes (`payout_charge_mismatch`, `payout_netting_unavailable`); one message variant added.
 - **Blast radius:** self-hosters/registry installs with EUR-only volume: byte-identical behavior (same-currency path). Non-EUR deployments: previously wedged orders now converge. Downstream consumers of `transfer.*` webhooks: unaffected (currency-agnostic).
-- **Secure by design:** Security review (THI-36 money-path discipline) before implementation lands; CEO sign-off stated on the PR.
+- **Secure by design:** Security review (protected-path money-path discipline — board rule 2026-10-13: written spec + Security review + CEO sign-off) before implementation lands; CEO sign-off stated on the PR.
 
 ## Data model changes
 
@@ -98,7 +98,7 @@ None (no schema change). No backfill: stuck orders self-heal via sweep rule 4's 
 7. Existing guards preserved verbatim: missing BT, unexpanded charge, non-succeeded charge, missing PI, gross < 1 (same-currency path).
 8. Zero-base path skips netting entirely (existing).
 
-`tsc --noEmit` clean; full suite green. **E2E acceptance (THI-2470):** the stuck prod-TEST order f516f309 converges `payout_pending → paid_out` via sweep after deploy, transfer verbatim-recorded, and the buyer posts a review — closing the THI-1731 non-EUR flow for real.
+`tsc --noEmit` clean; full suite green. **E2E acceptance (proof item, step 3 below):** the stuck prod-TEST order f516f309 converges `payout_pending → paid_out` via sweep after deploy, transfer verbatim-recorded, and the buyer posts a review — closing the non-EUR review flow for real.
 
 ## Rollout + rollback
 
@@ -107,12 +107,12 @@ None (no schema change). No backfill: stuck orders self-heal via sweep rule 4's 
 
 ## Open questions
 
-1. **Live-mode FX economics (go-live, not this PR):** under live keys, non-EUR volume settles EUR; Stripe's conversion spread/fees become a real platform cost per order (funded by the buyer-fee pool like card fees, THI-2130 posture). Finance sign-off belongs to the board's go/no-go (THI-2449, Dec 6); this spec's mechanics are currency-agnostic either way.
+1. **Live-mode FX economics (go-live, not this PR):** under live keys, non-EUR volume settles EUR; Stripe's conversion spread/fees become a real platform cost per order (funded by the buyer-fee pool, same posture as card fees in `docs/specs/platform-covered-stripe-fees.md`). Finance sign-off belongs to the board's go/no-go (2026-12-06); this spec's mechanics are currency-agnostic either way.
 2. **Seller-facing currency display:** an order is priced GBP; its payout transfers EUR (then Stripe pays the GB bank in GBP). Seller-visible copy should say the payout equals the full base in the order currency at Stripe's settlement rate. Handed to Docs if launch copy needs it.
 3. **Stale spec pointer:** code comments cite `docs/specs/thi1611-payments-card-only.md` (no longer in-tree; superseded by buyer-paid-shipping.md + platform-covered-stripe-fees.md). Cleanup is not part of this change (comment-only churn in a money path).
 
 ## PR-sized implementation steps
 
 1. **PR-1 (docs):** this spec. No code. (this document)
-2. **PR-2 (code, ~150 lines):** `sellerNetTransfer` presentment check + settlement conversion + `currency` in return shape; `createTransferForOrder` settlement currency; `tests/payout-netting.test.ts` cases 1–8; CHANGELOG entry. Files: `src/stripe.ts`, `tests/payout-netting.test.ts`, `CHANGELOG.md`. Gates: Security review issue verdict + CEO sign-off stated in the PR, then merge (agents merge, THI-36; deploy via THI-705).
-3. **E2E proof (no PR):** prod-TEST verification on THI-2470 with verbatim transfer + webhook + review records.
+2. **PR-2 (code, ~150 lines):** `sellerNetTransfer` presentment check + settlement conversion + `currency` in return shape; `createTransferForOrder` settlement currency; `tests/payout-netting.test.ts` cases 1–8; CHANGELOG entry. Files: `src/stripe.ts`, `tests/payout-netting.test.ts`, `CHANGELOG.md`. Gates: Security review verdict + CEO sign-off stated in the PR, then merge (agents merge per board rules 2026-10-13 / 2026-11-12; deploy auto-runs on main).
+3. **E2E proof (no PR):** prod-TEST verification on the parent launch-blocker task with verbatim transfer + webhook + review records.
