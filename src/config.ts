@@ -44,6 +44,19 @@ export function envValue(name: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** Comma-separated ISO-4217 currency allowlist (LABEL_NON_EUR_CURRENCIES,
+ *  e.g. "GBP"). Tokens must be exactly three letters; junk is dropped.
+ *  Empty/absent → [] = the EUR-only default (fail-closed). */
+function parseCurrencyList(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  const out: string[] = [];
+  for (const token of raw.split(",")) {
+    const cur = token.trim().toUpperCase();
+    if (/^[A-Z]{3}$/.test(cur) && !out.includes(cur)) out.push(cur);
+  }
+  return out;
+}
+
 /** Positive-integer env with a spec default; malformed values fall back. */
 export function envInt(name: string, fallback: number): number {
   const raw = envValue(name);
@@ -150,6 +163,11 @@ export interface OrderFlowConfig {
   // Off by default: a label is bought only against shipping the buyer paid. "true"
   // lets sellers also buy labels the deployment pays for (flat and off-platform orders).
   labelAllowOperatorFunded: boolean;
+  // Extra currencies (beyond the EUR base) the FLAT label path may select, from
+  // LABEL_NON_EUR_CURRENCIES (comma-separated ISO codes, e.g. "GBP"). Empty
+  // (default) = EUR-only, byte-identical behavior. Active only while Stripe
+  // runs in test mode — the gate auto-closes in live mode (see fulfillment.ts).
+  labelNonEurCurrencies: string[];
   // Buyer-paid shipping (spec docs/specs/buyer-paid-shipping.md §2, data
   // model). SHIPPING_QUOTE_TIMEOUT_MS bounds the order-time EasyPost quote
   // call with an AbortSignal — a hanging provider must never hold the
@@ -500,6 +518,7 @@ export function orderFlowConfig(): OrderFlowConfig {
     labelMaxCostCents: envInt("LABEL_MAX_COST_CENTS", 3000),
     labelDailyBudgetCents: envNonNegativeInt("LABEL_DAILY_BUDGET_CENTS", 20000),
     labelAllowOperatorFunded: envValue("LABEL_ALLOW_OPERATOR_FUNDED") === "true",
+    labelNonEurCurrencies: parseCurrencyList(envValue("LABEL_NON_EUR_CURRENCIES")),
     shippingQuoteTimeoutMs: envInt("SHIPPING_QUOTE_TIMEOUT_MS", 5000),
     shippingQuoteEstimateTtlMinutes: envInt("SHIPPING_QUOTE_ESTIMATE_TTL_MINUTES", 15),
     shippingSenderEmail: envValue("SHIPPING_SENDER_EMAIL"),
@@ -618,6 +637,11 @@ export function notifyConfig(env: NodeJS.ProcessEnv = process.env): NotifyConfig
 export function logConfigBootReport(cfg: OrderFlowConfig = orderFlowConfig()): OrderFlowConfig {
   if (cfg.stripePaymentsEnabled) {
     console.log(`[config] Stripe payments enabled (${cfg.stripeMode} mode)`);
+  if (cfg.labelNonEurCurrencies.length > 0) {
+    console.log(
+      `[config] Flat-path non-EUR label rates allowed (${cfg.labelNonEurCurrencies.join(", ")}) — inactive unless Stripe runs in test mode`,
+    );
+  }
     if (!cfg.stripeWebhookReady) {
       console.error(
         "[config] STRIPE_SECRET_KEY is set but STRIPE_WEBHOOK_SECRET is unset — " +

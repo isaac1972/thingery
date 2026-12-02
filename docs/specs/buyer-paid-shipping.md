@@ -53,7 +53,12 @@ label amount is never part of the seller's payout.
 - Labels: `buy_shipping_label` (`src/tools.ts` → `buyShippingLabel`, `src/fulfillment.ts`)
   quotes EasyPost rates from the buyer's stored address + a seller-supplied from-address +
   weight/dimensions (listing estimate or per-call override), selects the cheapest EUR rate
-  (non-EUR rates are never selectable), enforces three spend guards **before** the single
+  (non-EUR rates are never selectable, with one test-mode exception: when `LABEL_NON_EUR_CURRENCIES`
+  lists extra ISO codes — e.g. `GBP` — AND Stripe runs in test mode, those rates become eligible
+  whenever no EUR rate matches; EUR still wins whenever it exists, the A1 cap applies in the
+  rate's own minor units, the A2 daily-budget ledger stays EUR-only so currencies never mix,
+  and the gate auto-closes in live mode — default unset keeps behavior byte-identical),
+  enforces three spend guards **before** the single
   `/buy` call — per-label cap (`LABEL_MAX_COST_CENTS`, default €30), deployment daily budget
   (`LABEL_DAILY_BUDGET_CENTS`, default €200, 0 = kill switch; aggregated from persisted
   `orders.label_purchase` snapshots), 10 purchases per seller per day (`seller_label_quota`) —
