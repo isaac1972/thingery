@@ -39,6 +39,9 @@ function fakeStripe(opts: {
   retrieveReversed?: boolean;
   reversalFails?: boolean;
   retrieveEvent?: Stripe.Event;
+  /** THI-2479 A1: FX settlement PI — GBP-presented £18.99 charge settling
+   *  at €22.77 (probe THI-2473 P1 shape). Default: the EUR 10500 baseline. */
+  fxPayout?: boolean;
   /** THI-1698: v2 reprocessor seam — the related-account GET
    *  (stripe.v2.core.accounts.retrieve, the v2 API path). */
   v2Account?: unknown;
@@ -49,16 +52,32 @@ function fakeStripe(opts: {
   const n = Math.random().toString(36).slice(2, 8);
   const client = {
     paymentIntents: {
-      retrieve: async () => ({
-        // THI-2130 payout read: expanded PI → succeeded charge → balance
-        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → the seller receives the full 10500; the platform absorbs
-        latest_charge: {
-          id: "ch_net",
-          status: "succeeded",
-          balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
-        },
-      }),
+      retrieve: async () =>
+        opts.fxPayout
+          ? {
+              // Probe P1 shape: GBP-presented charge, EUR settlement.
+              latest_charge: {
+                id: "ch_net",
+                status: "succeeded",
+                amount: 1899,
+                currency: "gbp",
+                balance_transaction: { amount: 2277, currency: "eur", fee: 88 },
+              },
+            }
+          : {
+              // THI-2130 payout read: expanded PI → succeeded charge → balance
+              // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+              // fee 182 → the seller receives the full 10500; the platform absorbs
+              // A1 presentment exactness (THI-2479): amount/currency on the
+              // charge — 10500 = 10000 + 500, the order's full total in EUR.
+              latest_charge: {
+                id: "ch_net",
+                status: "succeeded",
+                amount: 10500,
+                currency: "eur",
+                balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
+              },
+            },
     },
     checkout: {
       sessions: {
@@ -80,10 +99,14 @@ function fakeStripe(opts: {
       },
     },
     transfers: {
-      create: async (_a: unknown, o: unknown) => {
+      create: async (a: unknown, o: unknown) => {
         calls.push(`transfers.create:${(o as { idempotencyKey: string }).idempotencyKey}`);
         if (opts.transferFails) throw new Error("insufficient platform balance");
-        return { id: `tr_${n}` };
+        // A real Transfer carries amount + currency — the write sites persist
+        // them as settlement actuals (THI-2479). The FX option mirrors the
+        // probe P1 transfer (derived 2277 eur); the default mirrors the EUR
+        // baseline (10500 eur = gross base).
+        return { id: `tr_${n}`, amount: opts.fxPayout ? 2277 : 10500, currency: "eur" };
       },
       // Rule-11 seam (THI-1622): the reversal core reconciles via retrieve,
       // then retries createReversal under the §6.6 key.
@@ -374,9 +397,39 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     const oa = await order(a.orderId);
     expect(oa.status).toBe("payout_pending");
     expect(oa.transfer_id).toBeTruthy();
+    // A1 settlement actuals (THI-2479): EUR baseline row carries the gross
+    // base and the order currency alongside transfer_id (BIGINT reads back
+    // as text via node-postgres).
+    expect(oa.payout_amount_cents).toBe("10500");
+    expect(oa.payout_currency).toBe("eur");
     expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(true);
     expect((await order(b.orderId)).status).toBe("completed");
     expect((await item(a.itemId)).status).toBe("sold");
+  });
+
+  it("rule 4 A1 (THI-2479): FX settlement persists the derived amount + settlement currency actuals", async () => {
+    // GBP-presented order (£18.99, probe THI-2473 P1) settling at €22.77:
+    // the transfer moves 2277 eur and the row records exactly that — the
+    // settlement actuals, never the presentment base (1899).
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fx = fakeStripe({ fxPayout: true });
+    setStripeForTests(fx.client);
+    const seed1 = await seed("stripe");
+    await db.query("UPDATE orders SET currency = 'GBP', price_cents = 1899, shipping_price_cents = 0 WHERE id = $1", [seed1.orderId]);
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T9", tracker_id: "trk_9" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_9" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_9" } });
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("payout_pending");
+    expect(o.transfer_id).toBeTruthy();
+    expect(o.payout_amount_cents).toBe("2277"); // derived FX actual — not the 1899 presentment base
+    expect(o.payout_currency).toBe("eur"); // settlement currency, not the GBP order currency
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining(`[payout] order ${seed1.orderId}: FX settlement accepted bt=2277 eur derived=2277 for charge=1899 gbp`),
+    );
   });
 
   it("rule 4: transfer failure stays payout_pending with a payout_attempt_failed event, then retries", async () => {
@@ -426,6 +479,8 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     const o = await order(seed1.orderId);
     expect(o.status).toBe("paid_out"); // settled — not wedged in payout_pending
     expect(o.transfer_id).toBeNull(); // nothing exists at Stripe to reconcile
+    expect(o.payout_amount_cents).toBeNull(); // A1 actuals stay NULL — no transfer exists
+    expect(o.payout_currency).toBeNull();
     expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(false);
     const ev = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type = 'payout_zero_base'", [seed1.orderId]);
     expect(ev.rowCount).toBe(1); // operator note recorded once (deduped)

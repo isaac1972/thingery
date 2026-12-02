@@ -291,7 +291,13 @@ async function attemptPayout(order: OrderRow): Promise<boolean> {
   const destination = dest.rows[0]?.stripe_account_id;
   if (!destination) throw new Error("inconsistent_state: seller payout account missing");
   const transfer = await createTransferForOrder(order, destination, stripe);
-  await pool.query("UPDATE orders SET transfer_id = $2 WHERE id = $1", [order.id, transfer.id]);
+  // A1 settlement actuals (spec THI-2467 §7): what the transfer really moved,
+  // persisted with transfer_id. The zero-base arm above settles and returns
+  // before this line (THI-1013), so zero-base rows keep both actuals NULL.
+  await pool.query(
+    "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1",
+    [order.id, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
+  );
   return true;
 }
 
