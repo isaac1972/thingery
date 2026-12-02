@@ -12,6 +12,20 @@ may change without a major version bump.
 
 ### Fixed
 
+- **Carrier address verification actually calls the carrier (Shippo v2
+  param/response names).** `validateShippoAddressRaw` sent the v1 query
+  spellings (`street1`, `city`, `zip_code`, `country`) to the v2 endpoint
+  `/v2/addresses/validate`, which requires `address_line_1`,
+  `city_locality`, `postal_code`, `country_code` — every validation 422'd
+  ("Field required") and the failure-open mapping degraded every address to
+  `not_checked`, silently disabling verification (and the suggested-branch
+  pause) on all deployments. The adapter's suggestion reader expected the
+  same v1 spellings in `recommended_address`; the wire returns the v2 names
+  (`address_line_1`, `city_locality`, `postal_code`, `country_code`), so a
+  real suggestion would have been dropped even with the request fixed. Both
+  sides now speak v2, recorded verbatim against the Shippo TEST API
+  (2026-12-02) — with the fix, the suggested branch fires in TEST mode (US
+  zip-typo evidence fixture), no live key required.
 - **IPv6 clients no longer share one rate-limit bucket (THI-1706).** The
   production/self-host compose network is now IPv6-enabled. Previously every
   inbound IPv6 connection was bridged through Docker's userland proxy, which
