@@ -1,6 +1,9 @@
 import type { Request } from "express";
 import crypto from "node:crypto";
+import type { PoolClient } from "pg";
 import { pool, type SellerRow } from "./db.js";
+import { orderFlowConfig } from "./config.js";
+import { planSecurityEmailRows, fingerprintOf } from "./notify/seller-security.js";
 
 export function newApiKey(): string {
   return `thg_${crypto.randomBytes(24).toString("base64url")}`;
@@ -202,6 +205,133 @@ export function verifyPassword(password: string, stored: string | null): boolean
   const a = Buffer.from(hash, "hex");
   const b = Buffer.from(candidate, "hex");
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** The ONE password-verification path (login + any future step-up), and the
+ *  ONLY writer of `sellers.last_credential_auth_at` (THI-2294 spec rev 6
+ *  RA1): the step-up clock for account email changes (N4). Token validation
+ *  and cookie refresh (sellerFromSession / sellerFromAccessToken /
+ *  sellerFromApiKey) never touch the column — a session staying alive is
+ *  not a credential re-proof. A stamp failure is logged and swallowed:
+ *  login must not break over a security-metadata write, and the RA1 gate
+ *  below fails closed when the column is stale. */
+export async function authenticatePassword(email: string, password: string): Promise<AccountRow | null> {
+  const account = await accountByEmail(email);
+  if (!account || !verifyPassword(password, account.password_hash)) return null;
+  await pool
+    .query("UPDATE sellers SET last_credential_auth_at = now() WHERE id = $1", [account.id])
+    .catch((err: unknown) => console.error("[auth] last_credential_auth_at stamp failed:", err));
+  return account;
+}
+
+export type EmailChangeStatus =
+  | "changed"
+  | "reauth_required" // RA1: no password proof within the reauth window
+  | "email_change_rate_limited" // RC3: one change per 24h
+  | "email_taken" // target address already belongs to an account
+  | "invalid"; // unknown seller, no/empty/same address
+
+export interface EmailChangeOutcome {
+  status: EmailChangeStatus;
+  oldEmail?: string;
+  newEmail?: string;
+}
+
+/** Platform-account email change (THI-2294 spec rev 6 N4/RA1/RC3). One
+ *  transaction, serialized per seller by FOR UPDATE:
+ *  1. RA1 gate — a successful password verification
+ *     (`last_credential_auth_at`, written only by authenticatePassword)
+ *     within PAYOUT_REAUTH_WINDOW_MINUTES (default 15);
+ *  2. RC3 rate limit — one change per 24h, counted by the security notice
+ *     rows this function writes (dedupe prefix
+ *     `security.email_change:{sellerId}:` in email_outbox — the notice is
+ *     part of the same commit, so the clock and the change are atomic);
+ *  3. swap email → prev_email in one guarded UPDATE;
+ *  4. security notices to BOTH addresses (N4) — the previous address is the
+ *     alarm (an attacker controls the account, not the old mailbox), the new
+ *     address the confirmation. If a non-null prev_email is overwritten (only
+ *     possible if a deployment ever relaxes the RC3 cap), the overwritten
+ *     address gets the same alarm copy — the documented fallback.
+ *  Guards are unconditional (the inert-default config makes them sane on
+ *  flag-off deployments too). Never sends mail itself — plans outbox rows. */
+export async function changeAccountEmail(p: {
+  sellerId: string;
+  newEmail: string;
+  now?: Date; // injectable for tests
+  client?: PoolClient; // ride an existing transaction (tests)
+}): Promise<EmailChangeOutcome> {
+  const now = p.now ?? new Date();
+  const own = !p.client;
+  const client = p.client ?? (await pool.connect());
+  try {
+    if (own) await client.query("BEGIN");
+    const seller = (
+      await client.query<{
+        id: string;
+        email: string | null;
+        prev_email: string | null;
+        last_credential_auth_at: Date | null;
+      }>("SELECT id, email, prev_email, last_credential_auth_at FROM sellers WHERE id = $1 FOR UPDATE", [
+        p.sellerId,
+      ])
+    ).rows[0];
+    const fail = async (outcome: EmailChangeOutcome): Promise<EmailChangeOutcome> => {
+      if (own) await client.query("ROLLBACK");
+      return outcome;
+    };
+    const newEmail = p.newEmail.trim().toLowerCase();
+    if (!seller?.email || !newEmail.includes("@") || newEmail === seller.email) {
+      return await fail({ status: "invalid" });
+    }
+    // RA1: fresh password proof required (fail closed on a stale/NULL clock).
+    const windowMs = orderFlowConfig().payout.reauthWindowMinutes * 60_000;
+    const lastAuth = seller.last_credential_auth_at;
+    if (!lastAuth || now.getTime() - lastAuth.getTime() > windowMs) {
+      return await fail({ status: "reauth_required" });
+    }
+    // RC3: one change per 24h. The clock rows are the notices below — same
+    // commit, so a crashed attempt never starts the clock.
+    const recent = (
+      await client.query<{ created_at: Date }>(
+        "SELECT created_at FROM email_outbox WHERE dedupe_key LIKE $1 ORDER BY created_at DESC LIMIT 1",
+        [`security.email_change:${seller.id}:%`],
+      )
+    ).rows[0];
+    if (recent && now.getTime() - recent.created_at.getTime() < 24 * 3_600_000) {
+      return await fail({ status: "email_change_rate_limited" });
+    }
+    const taken = await client.query("SELECT 1 FROM sellers WHERE email = $1 AND id <> $2", [newEmail, seller.id]);
+    if (taken.rows[0]) return await fail({ status: "email_taken" });
+    const updated = await client.query<{ prev_email: string | null }>(
+      "UPDATE sellers SET email = $2, prev_email = email WHERE id = $1 AND email = $3 RETURNING prev_email",
+      [seller.id, newEmail, seller.email],
+    );
+    if (!updated.rows[0]) return await fail({ status: "invalid" });
+    // N4 notices — to the address just replaced, the address replacing it,
+    // and (RC3 fallback) a prev_email being overwritten (only possible if a
+    // deployment ever relaxes the cap — the pre-update prev_email is the
+    // address losing its security-notice slot). One identity → at-most-once
+    // per address per change.
+    const oldEmail = seller.email;
+    const identity = `email_change:${seller.id}:${fingerprintOf(`${oldEmail}>${newEmail}:${now.toISOString()}`)}`;
+    const recipients = [oldEmail, seller.prev_email, newEmail].filter(
+      (v, i, a) => Boolean(v) && a.indexOf(v) === i,
+    );
+    await planSecurityEmailRows(client, {
+      tos: recipients,
+      template: "security.email_change",
+      payload: { from_email: oldEmail, to_email: newEmail },
+      identity,
+      client,
+    });
+    if (own) await client.query("COMMIT");
+    return { status: "changed", oldEmail, newEmail };
+  } catch (err) {
+    if (own) await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    if (own) client.release();
+  }
 }
 
 /**

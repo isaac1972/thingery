@@ -5,6 +5,7 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import { z } from "zod";
 import {
   accountByEmail,
+  authenticatePassword,
   createAccount,
   EMAIL_VERIFICATION_TOKEN_RE,
   EMAIL_VERIFICATION_TTL_S,
@@ -16,7 +17,6 @@ import {
   signSession,
   SESSION_SECRET,
   verifyEmailToken,
-  verifyPassword,
   SESSION_COOKIE,
   type SignupRow,
 } from "./auth.js";
@@ -285,8 +285,10 @@ api.post("/login", asyncHandler(async (req: Request, res: Response) => {
   const body = (req.body ?? {}) as { email?: unknown; password?: unknown };
   const email = typeof body.email === "string" ? body.email : undefined;
   const password = typeof body.password === "string" ? body.password : undefined;
-  const account = email ? await accountByEmail(email.toLowerCase()) : null;
-  if (!account || !verifyPassword(password ?? "", account.password_hash)) {
+  const account = email
+    ? await authenticatePassword(email.toLowerCase(), password ?? "")
+    : null;
+  if (!account) {
     // THI-112: no email/username is logged — the failure event carries only
     // outcome + IP, so the log can't become a credential-validity oracle.
     logSecurityEvent({ type: "login", outcome: "failure" }, { ip: clientIp(req) });

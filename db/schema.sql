@@ -611,6 +611,25 @@ ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_onboarded_at TIMESTAMPTZ;  -
 -- reads it fail-closed (NULL ⇒ not allowed when an allowlist is set).
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_country CHAR(2);
 
+-- Seller-balance security (THI-2294 spec rev 6 SB-2). All three are additive
+-- nullable columns — expand-safe, no backfill, no defaults (O5):
+--   payout_hold_until    — 72h payout pause after a bank add/replace (F4);
+--                          written only inside the account.updated event
+--                          transaction, so webhook redelivery (deduped) and
+--                          failed attempts (rolled back) can never extend a
+--                          running hold (RA4).
+--   prev_email           — the previous sign-in address, kept when a
+--                          platform-account email change goes through the
+--                          RA1 step-up path (N4); security notices go to
+--                          BOTH addresses (N4).
+--   last_credential_auth_at — the last successful password verification
+--                          (RA1 step-up clock). Written ONLY by the password
+--                          path in src/auth.ts — never by token/session
+--                          validation.
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS payout_hold_until TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS prev_email TEXT;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS last_credential_auth_at TIMESTAMPTZ;
+
 -- Seller upload quota (THI-110 / docs/security.md §6 H3): per-seller daily
 -- count + byte caps for item-image uploads. The upload path upsert-increments
 -- atomically on accepted uploads; quota resets naturally per day (no sweep).
