@@ -12,6 +12,17 @@ may change without a major version bump.
 
 ### Fixed
 
+- **Non-EUR orders can now complete payouts and reviews (THI-2470).** The
+  platform account settles in EUR, so a charge presented in another currency
+  (e.g. GBP) produced a balance transaction in EUR and `sellerNetTransfer`
+  failed closed with `payout_charge_mismatch`, wedging those orders in
+  `payout_pending` forever (reviews unreachable). Payout transfers are now
+  issued in the balance transaction's settlement currency with the FX-
+  converted payout base (`round(gross × bt.amount / chargeTotal)`, bounded by
+  the settled amount), while the anti-manipulation check (THI-375 R1) moved
+  to the presentment currency — the charge itself must still be exactly the
+  order's charge total. Same-currency (EUR) behavior is byte-identical.
+  Spec: `docs/specs/fx-settlement-payouts.md`.
 - **IPv6 clients no longer share one rate-limit bucket (THI-1706).** The
   production/self-host compose network is now IPv6-enabled. Previously every
   inbound IPv6 connection was bridged through Docker's userland proxy, which

@@ -48,6 +48,9 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          // THI-2470: presentment amount/currency checked against the order
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),

@@ -228,15 +228,37 @@ export interface RefundOrder {
  * params (F3 stays sound; drift can only produce an idempotency_error,
  * never a second or different transfer).
  *
+ * Cross-currency settlement (THI-2470; spec docs/specs/fx-settlement-payouts.md):
+ * the platform account settles in EUR, so a non-EUR charge produces a balance
+ * transaction in the SETTLEMENT currency with Stripe's FX conversion applied
+ * (prod-TEST: charge 1899 gbp → BT 2277 eur). The anti-manipulation invariant
+ * (THI-375 R1) is checked in the PRESENTMENT currency — the charge itself must
+ * be exactly the order's charge total in the order's currency, which catches
+ * partial capture, dashboard tampering and wrong-currency charges — and in
+ * same-currency settlement the BT equality check is preserved verbatim. Under
+ * FX settlement the BT is Stripe's integer-rounded conversion of exactly this
+ * charge (verified), so the payout base takes its pro-rata share of the
+ * settled amount: amount = round(gross × bt.amount / chargeTotal) ≤ bt.amount
+ * — the transfer never draws more than the settled charge (Stripe's
+ * source_transaction bound), and the BT is pinned at charge time, so retries
+ * carry identical params.
+ *
  * Fails closed on ANY unknown — missing payment intent, non-succeeded or
- * unexpanded charge, missing/unexpanded balance transaction, currency or
- * amount mismatch, or a base below 1 cent — so the order stays payout_pending
- * for the sweep retry + rule-7 alert (§6.6). It never guesses: transferring
- * against an unverified charge would silently move money on the wrong base
- * (Security review THI-375: fail-securely).
+ * unexpanded charge, missing/unexpanded balance transaction, presentment
+ * currency or amount mismatch, same-currency BT mismatch, or a base below
+ * 1 cent — so the order stays payout_pending for the sweep retry + rule-7
+ * alert (§6.6). It never guesses: transferring against an unverified charge
+ * would silently move money on the wrong base (Security review THI-375:
+ * fail-securely).
  */
 export interface SellerNetTransfer {
+  /** Transfer amount, in `currency` minor units — the payout base, FX-
+   *  converted when the platform settles a non-EUR charge (THI-2470). */
   amountCents: number;
+  /** The balance transaction's SETTLEMENT currency — the only currency a
+   *  source_transaction-bound transfer may use (THI-2470). Equals the order
+   *  currency under same-currency settlement. */
+  currency: string;
   /** The PaymentIntent's latest succeeded charge (A5) — passed as the
    *  transfer's source_transaction so the payout is tied to that charge's
    *  funds rather than the platform's available balance. */
@@ -259,14 +281,17 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
   if (!bt) throw new Error(`payout_netting_unavailable: no balance transaction on charge ${charge.id}`);
   const gross = payoutBaseCents(order);
   const chargeTotal = chargeTotalCents(order);
-  // THI-375 R1 / buyer-paid-shipping §4 rule 1: the balance transaction must
-  // BE this order's charge — the buyer's full charge, which in quote mode
-  // includes the label line. A mismatch (dashboard manipulation, partial
-  // capture, cross-currency settlement) fails closed; netting against the
-  // wrong base could over- or under-pay the seller.
-  if (bt.currency !== order.currency.toLowerCase() || bt.amount !== chargeTotal) {
+  // THI-375 R1 / buyer-paid-shipping §4 rule 1, restated in the presentment
+  // currency (THI-2470): the CHARGE must be exactly this order's charge — the
+  // buyer's full charge, which in quote mode includes the label line, in the
+  // order's currency. A mismatch (dashboard manipulation, partial capture,
+  // wrong-currency charge) fails closed; netting against the wrong base could
+  // over- or under-pay the seller. This replaces the old BT-vs-order check,
+  // which was invalid across currencies (BT settles in the platform's
+  // settlement currency, not the order's).
+  if (charge.currency !== order.currency.toLowerCase() || charge.amount !== chargeTotal) {
     throw new Error(
-      `payout_charge_mismatch: balance transaction ${bt.amount} ${bt.currency} ≠ charge ${chargeTotal} ${order.currency.toLowerCase()}`,
+      `payout_charge_mismatch: charge ${charge.amount} ${charge.currency} ≠ charge total ${chargeTotal} ${order.currency.toLowerCase()}`,
     );
   }
   // THI-2130: the seller receives the FULL base — no fee share, no netting.
@@ -274,7 +299,34 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
   // THI-1782); the fee's size is irrelevant to the amount, so the transfer
   // is deterministic and retries carry identical params.
   if (gross < 1) throw new Error(`payout_netting_unavailable: payout base ${gross}c`);
-  return { amountCents: gross, sourceChargeId: charge.id };
+  let amountCents: number;
+  if (bt.currency === charge.currency) {
+    // Same-currency settlement: the balance transaction must BE this order's
+    // charge, exactly (THI-375 R1 verbatim — the check that used to cover the
+    // cross-currency case too, which never applied there).
+    if (bt.amount !== chargeTotal) {
+      throw new Error(
+        `payout_charge_mismatch: balance transaction ${bt.amount} ${bt.currency} ≠ charge ${chargeTotal} ${charge.currency}`,
+      );
+    }
+    amountCents = gross;
+  } else {
+    // FX settlement (THI-2470): bt.amount is Stripe's integer-rounded
+    // conversion of exactly this charge (the presentment check above pins the
+    // charge; the BT is its settlement) — the settlement source of truth.
+    // The payout base takes its pro-rata share, rounded deterministically;
+    // the sub-unit rounding residue stays on the platform balance.
+    // gross ≤ chargeTotal ⇒ amount ≤ bt.amount (never over-draws the settled
+    // charge); the BT is pinned at charge time, so retries carry identical
+    // params (F3).
+    amountCents = Math.round((gross * bt.amount) / chargeTotal);
+    if (amountCents < 1 || amountCents > bt.amount) {
+      throw new Error(
+        `payout_netting_unavailable: settlement transfer ${amountCents} ${bt.currency} out of range (bt ${bt.amount}, gross ${gross}/${chargeTotal})`,
+      );
+    }
+  }
+  return { amountCents, currency: bt.currency, sourceChargeId: charge.id };
 }
 
 /** B1-sibling (Security review THI-1013): a legal zero payout base — a
@@ -331,7 +383,7 @@ export async function createTransferForOrder(
   // THI-1681: net first, then the capability check, then move money — a
   // netting failure must surface before an onboarding-gap failure so the
   // operator sees the money-math problem, not the seller's KYC state.
-  const { amountCents, sourceChargeId } = await sellerNetTransfer(order, stripe);
+  const { amountCents, currency, sourceChargeId } = await sellerNetTransfer(order, stripe);
   await ensureTransferable(destination, stripe);
   // application_fee_amount is omitted → 0: the platform takes no cut (§6.1).
   // The Stripe processing fee is covered by the platform (THI-2130; ADR 0003
@@ -340,7 +392,12 @@ export async function createTransferForOrder(
   return stripe.transfers.create(
     {
       amount: amountCents,
-      currency: order.currency.toLowerCase(),
+      // Settlement currency (THI-2470): a source_transaction-bound transfer
+      // must be in the source balance transaction's currency — under FX
+      // settlement that is the platform account's settlement currency (e.g.
+      // a GBP charge settling EUR transfers EUR), not the order's presentment
+      // currency. Same-currency settlements resolve to the order currency.
+      currency,
       destination,
       // A5 (spec docs/specs/thi1611-payments-card-only.md §A5): tie the
       // transfer to the buyer's charge instead of the platform's available

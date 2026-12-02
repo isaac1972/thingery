@@ -276,7 +276,9 @@ describe("money path includes shipping", () => {
     const client = {
       paymentIntents: {
         retrieve: async () => ({
-          latest_charge: { id: "ch_1", status: "succeeded", balance_transaction: { amount, currency: "eur", fee } },
+          // THI-2470: the charge's PRESENTMENT amount/currency are checked
+          // too (same-currency fixtures: charge.amount === BT amount).
+          latest_charge: { id: "ch_1", status: "succeeded", amount, currency: "eur", balance_transaction: { amount, currency: "eur", fee } },
         }),
       },
       transfers: { create: async (params: { amount: number }) => { transfers.push(params); return { id: "tr_1" }; } },
@@ -551,7 +553,7 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
       checkout: { sessions: { create: async (p: Stripe.Checkout.SessionCreateParams) => { session = p; return { id: "cs_ship", url: "https://pay.test/ship" }; } } },
       paymentIntents: {
         retrieve: async () => ({
-          latest_charge: { id: "ch_1", status: "succeeded", balance_transaction: { amount: 12700, currency: "eur", fee: 216 } },
+          latest_charge: { id: "ch_1", status: "succeeded", amount: 12700, currency: "eur", balance_transaction: { amount: 12700, currency: "eur", fee: 216 } },
         }),
       },
       transfers: { create: async (p: { amount: number }) => { transferred = p.amount; return { id: "tr_ship" }; } },
