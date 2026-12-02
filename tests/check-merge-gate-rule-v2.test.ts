@@ -558,6 +558,41 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
     expect(logs.join("\n")).toContain("rule v2");
   });
 
+  it("exit 3 in v1 — repainted-bot #495 base-sync shape: refusal names the body-pin miss, never an equal-values commit_id comparison", async () => {
+    // Live-observed on thingery/thingery PR #495 (THI-2394 base-sync for #494):
+    // GitHub repainted the bot review's commit_id onto the new merge head, so
+    // a naive commit_id-vs-head message would print two identical values with
+    // a "!=" between them. Post-effective bots are decided by body pin alone.
+    const repaintedBotReview = { ...incidentBotReview, submitted_at: "2026-12-02T02:17:59Z" };
+    installFetch([
+      { pattern: /\/pulls\/485$/, body: OPEN_PR },
+      { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
+      { pattern: /\/pulls\/485\/reviews\?/, body: [repaintedBotReview] },
+    ]);
+    const out = capture(["log", "error"]);
+    const code = await verifyPullRequest(485);
+    expect(code).toBe(3);
+    const all = out.join("\n");
+    expect(all).toContain("v1 bot attachment rule not met: review body does not pin head");
+    expect(all).toContain("GitHub re-anchors it on head movement");
+    expect(all).toContain("observed commit_id");
+    expect(all).not.toContain(`commit_id ${TIP_12} != head ${TIP_12}`);
+  });
+
+  it("exit 3 in v1 — legacy human approval with foreign commit_id keeps the commit_id/head message", async () => {
+    const legacyHuman = { ...freshHumanReview, commit_id: OLD_SHA, body: "LGTM" };
+    installFetch([
+      { pattern: /\/pulls\/485$/, body: OPEN_PR },
+      { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
+      { pattern: /\/pulls\/485\/reviews\?/, body: [legacyHuman] },
+    ]);
+    const out = capture(["log", "error"]);
+    const code = await verifyPullRequest(485);
+    expect(code).toBe(3);
+    const all = out.join("\n");
+    expect(all).toContain(`commit_id ${OLD_SHA.slice(0, 12)} != head ${TIP_12} and no body pin`);
+  });
+
   it("exit 3 under the drill watermark — S2: a fresh unpinned bot approval refuses even with repainted commit_id", async () => {
     const freshButUnpinnedBot = { ...incidentBotReview, submitted_at: "2026-12-01T16:50:00Z", body: "LGTM" };
     installFetch([
