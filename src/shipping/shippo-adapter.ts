@@ -271,15 +271,17 @@ function changedAttributes(body: Record<string, unknown>): string[] {
 
 /** Maps the raw validate response onto a ProviderAddress suggestion. The
  *  caller's name is carried (the wire has no name field — same rule as the
- *  Sendcloud mapper). Returns null when required fields are missing/malformed
- *  (the mapping treats that as no usable suggestion). */
+ *  Sendcloud mapper). The wire uses the v2 field names — address_line_1/
+ *  address_line_2/city_locality/postal_code/country_code (recorded against
+ *  the Shippo TEST API 2026-12-02). Returns null when required fields are
+ *  missing/malformed (the mapping treats that as no usable suggestion). */
 function suggestionFromWire(raw: Record<string, unknown>, input: ProviderAddress): ProviderAddress | null {
-  const line1 = str(raw.street1);
-  const city = str(raw.city);
-  const zip = str(raw.zip_code);
-  const country = str(raw.country);
+  const line1 = str(raw.address_line_1);
+  const city = str(raw.city_locality);
+  const zip = str(raw.postal_code);
+  const country = str(raw.country_code);
   if (!line1 || !city || !zip || !country) return null;
-  const line2 = str(raw.street2);
+  const line2 = str(raw.address_line_2);
   return {
     name: input.name,
     line1,

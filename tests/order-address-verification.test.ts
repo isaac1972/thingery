@@ -65,7 +65,7 @@ const resSuggested = () =>
       changed_attributes: ["postal"],
       confidence_result: { score: "high" },
     },
-    recommended_address: { street1: "Via Roma 1/A", city: "Milano", zip_code: "20121", country: "IT" },
+    recommended_address: { address_line_1: "Via Roma 1/A", city_locality: "Milano", postal_code: "20121", country_code: "IT" },
   });
 
 /** Provider fixture for the next N fetch calls. Returns the call counter. */
