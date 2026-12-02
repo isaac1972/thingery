@@ -46,15 +46,62 @@
  *      (`gate-head-coverage pr=<n>`), and a flagged PR is suppressed from
  *      the zero-valid-approval table (one alert per PR — Security-confirmed;
  *      PRs with no bot reviews at all still land in that table).
+ *   7. Rule v2 (THI-2394, watermark-gated): semantics mirrored from platform
+ *      `scripts/approval-validity.mjs` (THI-2318, PRs #379/#380/#381,
+ *      Security sign-off THI-2328) — re-implemented here on purpose; the
+ *      repos are separate and nothing imports across them. For merges at or
+ *      after RULE_V2_SINCE a counted approval — bot AND human — additionally
+ *      requires S1 freshness (`submitted_at` >= the earliest check-run
+ *      timestamp on the recorded head — server-side push evidence; the API
+ *      exposes `started_at`, see earliestCheckRunAt — commit
+ *      dates are forgeable, GraphQL pushedDate is null in practice, and the
+ *      2026-12-01 incident dropped push/timeline events for 3 of 5 pushes;
+ *      no check runs on the head => unverifiable => refuse), and bot
+ *      approvals keep the THI-1989 body-pin requirement under the
+ *      maximal-hex-token matcher (a 12–40 hex token case-insensitively
+ *      prefixing the head). The incident shape (2026-12-01: GitHub repainted
+ *      existing reviews' commit_id onto rewritten heads while preserving
+ *      submitted_at — thingery#461/#485/#488) refuses under S1 even though
+ *      the repainted commit_id matches the merged head. A desync finding
+ *      (S0-equivalent, mirrors the platform exit-7 guard as a detector
+ *      finding, marker `gate-desync pr=<n>`) flags merges whose merge
+ *      commit's second parent differs from the PR's recorded head.sha — the
+ *      pull-ref staleness signature. Until RULE_V2_SINCE is set this control
+ *      judges every merge by the v1 rules above; the flip happens in the
+ *      same gated change as platform's activation (THI-2318 step 4: drills →
+ *      desync-runbook → watermark → CEO activation sign-off). Never flip
+ *      unilaterally.
+ *   8. `--verify-pr <n>` (THI-2394): single-PR pre-merge coverage verdict —
+ *      the mechanical pre-merge step of the public raw-merge SOP (ADR 0007;
+ *      THI-2385 scope ruling: on the public repo the sanctioned path is
+ *      branch protection + pre-merge coverage verification, raw `gh pr
+ *      merge` included). S0 guard first: the branch ref must agree with the
+ *      PR head ref (exit 7 otherwise — the THI-2318 stale-pull-ref
+ *      signature; never merge through a stale sha). Coverage at the live
+ *      branch tip is proven when at least one reviewer's latest decisional
+ *      approval satisfies the validity rules — v2 (after the flip, or
+ *      pre-flip drills via `--rule-v2-since`): S1 freshness plus a body pin
+ *      at the tip (bots: pin mandatory — commit_id is never consulted on
+ *      the bot path) or, for human approvals, commit_id == tip ("approval
+ *      postdating the last push with commit_id == live head", the THI-2385
+ *      coaching rule). Exit 0 = coverage proven; nonzero refuses with the
+ *      failed check and observed values per reviewer. This is not a CI
+ *      check: branch protection owns CI and identity; this verifies approval
+ *      COVERAGE at the exact head about to merge. mergeStateStatus CLEAN and
+ *      the displayed commit_id are not coverage proof (THI-2385).
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs.
  *
  * Usage:
  *   node scripts/check-merge-gate.mjs [--from ISO --to ISO] [--dry-run]
  *       [--fail-on-findings] [--verbose]
+ *   node scripts/check-merge-gate.mjs --verify-pr <n> [--rule-v2-since ISO]
+ *       [--verbose]
  *
- * Exit codes: 0 ok (findings delivered or none), 1 findings found with
- * --fail-on-findings, 2 operational error (bad args, API failure).
+ * Exit codes: 0 ok (findings delivered or none, or --verify-pr coverage
+ * proven), 1 findings found with --fail-on-findings, 2 operational error
+ * (bad args, API failure), and for --verify-pr: 3 no valid coverage, 5 PR
+ * not open or not to main, 7 S0 desync (branch ref vs pull ref).
  */
 
 import { createHash } from "node:crypto";
@@ -88,6 +135,20 @@ const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0
 // boundary — nothing merges to main between it and the actual merge).
 export const HEAD_COVERAGE_EFFECTIVE_MS = Date.parse("2026-11-29T00:00:00Z");
 
+// Rule v2 activation boundary (THI-2394, mirrored from platform
+// scripts/approval-validity.mjs): null = rule v2 NOT active — every merge is
+// judged by the v1 rules above and this file changes no verdict before the
+// gated flip. Activation = setting this constant in the same gated change
+// that flips platform's RULE_V2_SINCE (THI-2318 step 4: rewrite drills →
+// desync runbook → watermark → CEO activation sign-off recorded on
+// THI-2318). Never flip unilaterally. Merges before the instant keep the v1
+// verdict (they were gated by v1; retro-flagging them would be false
+// positives). The retrospective detector reads ONLY this constant — there is
+// deliberately no env/CLI override here, so a drill can never retro-flag
+// history (--verify-pr takes --rule-v2-since for pre-flip drills instead).
+export const RULE_V2_SINCE = null;
+export const RULE_V2_SINCE_MS = RULE_V2_SINCE === null ? null : Date.parse(RULE_V2_SINCE);
+
 // THI-1989 B1 pin extraction. Canonical form first: the review helper emits
 // exactly one `Head <sha> pinned.` line (kept in sync with that emission).
 // Loose fallback covers legacy THI-957-style bodies: a case-insensitive
@@ -110,7 +171,15 @@ const BASELINE = {
 // ---------------------------------------------------------------- CLI args
 
 function parseArgs(argv) {
-  const args = { from: null, to: null, dryRun: false, failOnFindings: false, verbose: false };
+  const args = {
+    from: null,
+    to: null,
+    dryRun: false,
+    failOnFindings: false,
+    verbose: false,
+    verifyPr: null,
+    ruleV2Since: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--from") args.from = requireIso(argv[++i], a);
@@ -118,7 +187,15 @@ function parseArgs(argv) {
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--fail-on-findings") args.failOnFindings = true;
     else if (a === "--verbose") args.verbose = true;
+    else if (a === "--verify-pr") {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n <= 0) throw new Error(`--verify-pr needs a PR number, got: ${argv[i]}`);
+      args.verifyPr = n;
+    } else if (a === "--rule-v2-since") args.ruleV2Since = requireIso(argv[++i], a);
     else throw new Error(`unknown argument: ${a}`);
+  }
+  if (args.verifyPr !== null && (args.from || args.to || args.dryRun)) {
+    throw new Error("--verify-pr is a single-PR mode: it takes no --from/--to/--dry-run");
   }
   if (args.to && !args.from) throw new Error("--to requires --from");
   if (process.env.DRY_RUN === "true" || process.env.DRY_RUN === "1") args.dryRun = true;
@@ -216,28 +293,58 @@ async function listMergedPRs(fromMs, toMs) {
   return out;
 }
 
+/** Latest decisional review per reviewer (PENDING/COMMENTED are transparent;
+ * decisions are APPROVED / CHANGES_REQUESTED / DISMISSED). `cutoffMs` drops
+ * reviews submitted after it (the detector's merge-time cutoff); null keeps
+ * everything (--verify-pr has no merge time yet). Ties keep the FIRST-seen
+ * review (`prev.submitted_at <= t` strictly-later wins, equal timestamps keep
+ * the earlier entry) — preserved byte-identically from the pre-v2 loop so v1
+ * verdicts cannot shift. Reviews with unparsable submitted_at pass this
+ * selection and fail closed later in the counting rules (THI-2003 pattern). */
+export function latestDecisional(reviews, cutoffMs = null) {
+  const latest = new Map();
+  for (const r of reviews ?? []) {
+    if (!r.user?.login || !r.submitted_at) continue;
+    if (r.state === "PENDING" || r.state === "COMMENTED") continue;
+    const t = Date.parse(r.submitted_at);
+    if (cutoffMs !== null && t > cutoffMs) continue;
+    const prev = latest.get(r.user.login);
+    if (!prev || Date.parse(prev.submitted_at) <= t) latest.set(r.user.login, r);
+  }
+  return latest;
+}
+
 /** Approvals valid at merge time: per reviewer, their latest pre-merge
  * decisional review (COMMENTED/PENDING are transparent) counts only if it
  * satisfies the attachment rule — see validApprovals/approvalCounts. */
 async function countValidApprovals(pr, mergedMs) {
   const reviews = await paged(`/repos/${REPO}/pulls/${pr.number}/reviews`, (j) => j);
-  return validApprovals(pr, mergedMs, reviews);
+  // v2 needs the push evidence on the recorded head (S1); v1 windows skip the
+  // extra read (pre-watermark merges were gated by v1).
+  const v2Active = RULE_V2_SINCE_MS !== null && mergedMs >= RULE_V2_SINCE_MS;
+  const checkRuns = v2Active
+    ? await paged(`/repos/${REPO}/commits/${pr.head?.sha}/check-runs`, (j) => j.check_runs)
+    : null;
+  return validApprovals(pr, mergedMs, reviews, checkRuns);
 }
 
 /** Pure core of countValidApprovals (testability, verdictCitationViolation
  * pattern): the latest-per-reviewer selection over an already-fetched review
- * list, filtered by the attachment rule. */
-export function validApprovals(pr, mergedMs, reviews) {
-  const latest = new Map();
-  for (const r of reviews) {
-    if (!r.user?.login || !r.submitted_at) continue;
-    if (r.state === "PENDING" || r.state === "COMMENTED") continue;
-    const t = Date.parse(r.submitted_at);
-    if (t > mergedMs) continue;
-    const prev = latest.get(r.user.login);
-    if (!prev || Date.parse(prev.submitted_at) <= t) latest.set(r.user.login, r);
-  }
-  return [...latest.values()].filter((r) => approvalCounts(r, pr, mergedMs));
+ * list, filtered by the attachment rule. Rule v2 (mergedMs >= v2SinceMs;
+ * default RULE_V2_SINCE_MS, null until the gated activation): S1 freshness
+ * plus S2/body-pin-or-attachment per v2ApprovalVerdict — mirrored from
+ * platform rule v2 (THI-2318); `checkRuns` is the check runs observed on
+ * pr.head.sha (S1 evidence; pass [] only alongside a null watermark).
+ * Pre-watermark merges keep the v1 rule — they were gated by v1 and
+ * retro-flagging them would be false positives. */
+export function validApprovals(pr, mergedMs, reviews, checkRuns = null, v2SinceMs = RULE_V2_SINCE_MS) {
+  const latest = latestDecisional(reviews, mergedMs);
+  const v2Active = v2SinceMs !== null && mergedMs >= v2SinceMs;
+  return [...latest.values()].filter((r) =>
+    v2Active
+      ? v2ApprovalVerdict(r, { tip: pr.head?.sha ?? null, checkRuns: checkRuns ?? [] }).ok
+      : approvalCounts(r, pr, mergedMs),
+  );
 }
 
 /** Attachment rule for a latest-per-reviewer approval. Bot approvals
@@ -283,6 +390,146 @@ export function pinnedHeadShas(body) {
   return out;
 }
 
+// ---------------------------------------------------------------- rule v2
+// Semantics mirrored from platform scripts/approval-validity.mjs (THI-2318,
+// PRs #379/#380/#381; Security sign-off THI-2328). Re-implemented, not
+// imported: separate repos by design (THI-2394), so any semantic change on
+// platform must be mirrored here in the same gated change, and vice versa.
+
+const HEX_TOKEN_RE = /[0-9a-fA-F]+/g;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/** True iff `sha` is a full 40-hex SHA. */
+export const isFullSha = (sha) => FULL_SHA_RE.test(sha ?? "");
+
+/** S2 — does `body` carry a hex token of 12–40 chars that is a
+ * case-insensitive prefix of `tip`? (40 chars = exact equality.) Tokens are
+ * maximal runs of hex characters: a 12-hex fragment embedded in a longer
+ * token (e.g. a 64-hex tree hash) is not on a token boundary and never
+ * counts; tokens longer than 40 hex chars are excluded entirely. The
+ * reviewer helper's canonical `Head <sha> pinned.` line carries a full
+ * 40-hex token, so existing helper-emitted pins satisfy this matcher. */
+export function bodyPinsHead(body, tip) {
+  if (typeof body !== "string" || !isFullSha(tip)) return false;
+  const t = tip.toLowerCase();
+  for (const m of body.matchAll(HEX_TOKEN_RE)) {
+    const tok = m[0];
+    if (tok.length >= 12 && tok.length <= 40 && t.startsWith(tok.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** S1 evidence — earliest server-side timestamp (ISO) among check runs with
+ * head_sha == tip, or null when no runs exist on the tip (unverifiable —
+ * callers must refuse). Check runs are server-created on push, so their
+ * earliest timestamp lower-bounds the tip's arrival. Field note (recorded
+ * divergence from platform's literal implementation, THI-2394): the REST
+ * check-runs API exposes `started_at`, NOT `created_at` — platform's
+ * earliestCheckRunAt reads `created_at` (matched by its fixtures, never by
+ * the live API), which would make S1 unverifiable for every approval; this
+ * mirror prefers `created_at` and falls back to `started_at`, preserving
+ * platform's semantics against the real API. `started_at` >= push time, so
+ * the lower-bound property holds. Rejected primitives, with THI-2318
+ * evidence: GraphQL pushedDate — null on every probe; PR timeline events /
+ * repo PushEvents — dropped for 3 of 5 incident pushes; commit
+ * author/committer dates — forgeable (THI-1856 precedent); review
+ * commit_id — repaintable (the incident itself). Runs without a parsable
+ * timestamp are ignored; if none parsable remains, the tip is unverifiable
+ * like the empty case. */
+export function earliestCheckRunAt(checkRuns, tip) {
+  if (!isFullSha(tip)) return null;
+  const t = tip.toLowerCase();
+  let earliestMs = null;
+  for (const r of checkRuns ?? []) {
+    if ((r?.head_sha ?? "").toLowerCase() !== t) continue;
+    const ms = Date.parse(r?.created_at ?? r?.started_at ?? "");
+    if (Number.isNaN(ms)) continue;
+    if (earliestMs === null || ms < earliestMs) earliestMs = ms;
+  }
+  return earliestMs === null ? null : new Date(earliestMs).toISOString().replace(/\.000Z$/, "Z");
+}
+
+/** Rule v2 verdict for one review against `tip` — the recorded merged head
+ * in the retrospective detector, the live branch-ref tip in --verify-pr.
+ * ONE function serves both call sites so the rules cannot drift. Validity:
+ *   state APPROVED; S1 freshness — submitted_at >= earliestCheckRunAt on the
+ *   tip (bot AND human; no runs on the tip => unverifiable => refuse);
+ *   S2 body pin — bot approvals must body-pin the tip (maximal-hex-token
+ *   matcher; THI-1989's requirement, upgraded grammar; commit_id is never
+ *   consulted on the bot path — THI-2003);
+ *   attachment — human approvals additionally accept commit_id == tip
+ *   ("approval postdating the last push with commit_id == live head", the
+ *   THI-2385 coaching rule); a body pin plus S1 verifies without commit_id,
+ *   which is corroborating only (repaintable, the incident).
+ * Every failure names the failed check and the observed values; callers
+ * print `failures` verbatim per reviewer. */
+export function v2ApprovalVerdict(review, { tip, checkRuns = null }) {
+  const failures = [];
+  const login = review?.user?.login ?? "(none)";
+  const submitted = review?.submitted_at ?? "(none)";
+  const tipShort = isFullSha(tip) ? tip.slice(0, 12) : String(tip ?? "(none)");
+  const cid = review?.commit_id ? String(review.commit_id) : "(none)";
+
+  if (review?.state !== "APPROVED") failures.push(`state=${review?.state ?? "(none)"} is not APPROVED`);
+
+  // S1 — freshness against server-side push evidence (bot AND human).
+  const earliest = earliestCheckRunAt(checkRuns, tip);
+  if (earliest === null) {
+    failures.push(
+      `S1 unverifiable: no check runs on head ${tipShort} — no server-side push evidence for this tip (sync the branch with ${BASE_BRANCH} so CI covers the exact head, then request fresh review)`,
+    );
+  } else {
+    const subMs = Date.parse(review?.submitted_at ?? "");
+    if (Number.isNaN(subMs)) {
+      failures.push(`S1 unverifiable: review submitted_at missing/unparsable (${submitted})`);
+    } else if (subMs < Date.parse(earliest)) {
+      failures.push(
+        `S1 stale: submitted ${submitted} predates the earliest check run on head ${tipShort} (${earliest}) — approval predates the tip`,
+      );
+    }
+  }
+
+  const isBot = BOT_REVIEWER_LOGINS.has(login);
+  if (isBot) {
+    // S2 — bot body pin (repaint-proof; commit_id never decides the bot path).
+    if (!bodyPinsHead(review?.body, tip)) {
+      failures.push(`S2 unpinned: bot review body carries no 12–40 hex token that prefixes head ${tipShort}`);
+    }
+  } else {
+    const pinned = bodyPinsHead(review?.body, tip);
+    const cidMatch = !!tip && isFullSha(tip) && review?.commit_id === tip;
+    if (!pinned && !cidMatch) {
+      failures.push(
+        `attachment: review neither body-pins head ${tipShort} nor carries commit_id == head (commit_id ${cid.slice(0, 12)})`,
+      );
+    }
+  }
+
+  return { ok: failures.length === 0, failures };
+}
+
+/** S0-equivalent detector finding (THI-2394): mirrors the platform exit-7
+ * guard as a retrospective finding. Post-merge the branch may be deleted, so
+ * there is no branch truth left to compare; the detector instead compares
+ * the PR's recorded head.sha (the pulls-API view at merge time) with the
+ * merge commit's second parent — the branch tip that actually entered
+ * `main`. A disagreement is the desync signature: the pull ref went stale
+ * (dropped for 3 of 5 THI-2318 incident pushes) and the merge shipped an
+ * input the PR's reviews may never have covered. Returns null when the merge
+ * shape cannot carry the comparison (no merge commit, or != 2 parents — the
+ * public SOP is `gh pr merge --merge`, so squash/rebase merges are out of
+ * scope here) or when the SHAs agree. */
+export function desyncFinding(pr, mergeCommit) {
+  if (!pr?.merged_at) return null;
+  const parents = mergeCommit?.parents;
+  if (!Array.isArray(parents) || parents.length !== 2) return null;
+  const recorded = pr.head?.sha;
+  const mergedTip = parents[1]?.sha;
+  if (!isFullSha(recorded) || !isFullSha(mergedTip)) return null;
+  if (recorded.toLowerCase() === mergedTip.toLowerCase()) return null;
+  return { kind: "desync", recorded, mergedTip };
+}
+
 /** THI-1989 B2: head-coverage check for a merged PR. Applicable to merged PRs
  * with merged_at >= HEAD_COVERAGE_EFFECTIVE_MS (inclusive; earlier merges are
  * grandfathered → null). Coverage is existential over ALL pre-merge decisional
@@ -295,7 +542,7 @@ export function pinnedHeadShas(body) {
  * merged head SHA, or no qualifying bot approvals (PRs with no bot reviews
  * are the zero-valid-approval detector's job, not this one). Non-bot reviews
  * never provide coverage even when passed in. */
-export function headCoverageViolation(pr, botReviews) {
+export function headCoverageViolation(pr, botReviews, v2 = false) {
   const mergedMs = Date.parse(pr?.merged_at ?? "");
   if (Number.isNaN(mergedMs) || mergedMs < HEAD_COVERAGE_EFFECTIVE_MS) return null;
   const head = pr.head?.sha?.toLowerCase();
@@ -312,6 +559,11 @@ export function headCoverageViolation(pr, botReviews) {
     for (const sha of pinnedHeadShas(r.body ?? "")) pinned.add(sha);
   }
   if (pinned.has(head)) return null;
+  // Rule v2 window (v2 = true): a body pin in the v2 grammar (12–40 hex
+  // token prefixing the head, no `head` keyword) also proves coverage —
+  // without this, a v2-counted approval would still be reported `uncovered`
+  // by the v1-grammar extraction, contradicting the valid-approval stat.
+  if (v2 && approved.some((r) => bodyPinsHead(r.body ?? "", head))) return null;
   return {
     kind: pinned.size ? "uncovered" : "unpinned",
     number: pr.number,
@@ -399,6 +651,107 @@ function driftEntries(protection) {
     .map((field) => ({ field, expected: BASELINE[field], actual: protection.actual[field] }));
 }
 
+// ---------------------------------------------------------------- verify-pr
+
+/** --verify-pr <n>: single-PR pre-merge coverage verdict (item 8 of the
+ * header). S0 first (always on — a live guard, active before the rule-v2
+ * flip exactly like the platform driver's), then coverage at the live
+ * branch tip under the validity rules. `v2SinceMs` defaults to the module
+ * watermark; `--rule-v2-since` overrides it for pre-flip drills (drills
+ * only — it can strengthen, never weaken, and it never touches the
+ * retrospective detector). Exit codes: 0 coverage proven, 3 no valid
+ * coverage, 5 PR not open / not to main, 7 S0 desync, 2 usage/API error. */
+export async function verifyPullRequest(number, { verbose = false, v2SinceMs = RULE_V2_SINCE_MS } = {}) {
+  const prRes = await api(`/repos/${REPO}/pulls/${number}`);
+  if (!prRes.ok) {
+    console.error(`gate-integrity: --verify-pr: GET pulls/${number} -> HTTP ${prRes.status}`);
+    return 2;
+  }
+  const pr = prRes.json;
+  if (pr?.state !== "open" || pr?.merged_at || pr?.base?.ref !== BASE_BRANCH) {
+    console.error(
+      `gate-integrity: REFUSED — PR #${number} is ${pr?.state ?? "?"}${pr?.merged_at ? ` (merged ${pr.merged_at})` : ""}, base ${pr?.base?.ref ?? "?"} — nothing to pre-merge-verify (exit 5)`,
+    );
+    return 5;
+  }
+  const pullHeadSha = pr.head?.sha;
+  if (!isFullSha(pullHeadSha)) {
+    console.error(`gate-integrity: --verify-pr: PR #${number} head SHA missing/malformed (${pullHeadSha ?? "none"})`);
+    return 2;
+  }
+
+  // S0 desync guard (THI-2318): the branch ref must agree with the PR head
+  // ref before anything else is trusted. The pulls API head went stale for
+  // 3 of 5 incident pushes; the branch ref is the merge ground truth —
+  // everything below keys on `tip`, never on pullHeadSha.
+  const headBranch = pr.head?.ref;
+  const brRes = await api(`/repos/${REPO}/branches/${encodeURIComponent(headBranch ?? "")}`);
+  if (brRes.status === 404) {
+    console.error(`gate-integrity: REFUSED (S0 desync, exit 7) — head branch '${headBranch}' is gone (HTTP 404) — nothing to merge`);
+    return 7;
+  }
+  const tip = brRes.ok ? brRes.json?.commit?.sha : null;
+  if (!isFullSha(tip)) {
+    console.error(`gate-integrity: REFUSED (S0 desync, exit 7) — branch '${headBranch}' returned a malformed head (${tip ?? "none"})`);
+    return 7;
+  }
+  if (tip.toLowerCase() !== pullHeadSha.toLowerCase()) {
+    console.error(
+      `gate-integrity: REFUSED (S0 desync, exit 7) — branch '${headBranch}' is at ${tip.slice(0, 12)} but the PR head ref serves ${pullHeadSha.slice(0, 12)} — GitHub pull-ref tracking is stale (THI-2318 incident). Remedy: wait for self-heal or nudge with an empty commit to resync refs/pull/${number}/head, then re-run. Never merge through a stale sha; never admin-override.`,
+    );
+    return 7;
+  }
+
+  const reviews = await paged(`/repos/${REPO}/pulls/${number}/reviews`, (j) => j);
+  const v2Active = v2SinceMs !== null;
+  const checkRuns = v2Active ? await paged(`/repos/${REPO}/commits/${tip}/check-runs`, (j) => j.check_runs) : null;
+  const nowMs = Date.now();
+  const candidates = [...latestDecisional(reviews, null).values()].filter(
+    (r) => r.state === "APPROVED" && !Number.isNaN(Date.parse(r.submitted_at ?? "")) && Date.parse(r.submitted_at) <= nowMs,
+  );
+  if (verbose) {
+    const earliest = v2Active ? earliestCheckRunAt(checkRuns, tip) : null;
+    console.log(`gate-integrity: verify-pr #${number} — live tip ${tip.slice(0, 12)}, rules ${v2Active ? `rule v2 (since ${new Date(v2SinceMs).toISOString()})` : "v1 (rule v2 not activated)"}${earliest ? `, earliest push evidence on tip ${earliest}` : ""}, ${candidates.length} decisional approval(s) on record`);
+  }
+  const verdicts = candidates.map((r) => {
+    if (v2Active) {
+      const verdict = v2ApprovalVerdict(r, { tip, checkRuns });
+      return { login: r.user?.login ?? "(none)", submitted: r.submitted_at, ok: verdict.ok, failures: verdict.failures };
+    }
+    const ok = approvalCounts(r, pr, nowMs);
+    const cid = r.commit_id ? String(r.commit_id).slice(0, 12) : "(none)";
+    return {
+      login: r.user?.login ?? "(none)",
+      submitted: r.submitted_at,
+      ok,
+      failures: ok
+        ? []
+        : [
+            `v1 attachment rule not met: commit_id ${cid} != head ${tip.slice(0, 12)} and no body pin — request fresh review (rule v2 pre-flip drills: re-run with --rule-v2-since <ISO>)`,
+          ],
+    };
+  });
+  for (const v of verdicts) {
+    console.log(
+      v.ok
+        ? `  ${v.login}: PASS (${v2Active ? "rule v2" : "v1"} — submitted ${v.submitted})`
+        : `  ${v.login}: REFUSE —
+${v.failures.map((f) => `    ${f}`).join("\n")}`,
+    );
+  }
+  const valid = verdicts.filter((v) => v.ok);
+  if (!valid.length) {
+    console.error(
+      `gate-integrity: REFUSED (exit 3) — PR #${number} has NO approval covering live head ${tip.slice(0, 12)}. Request fresh review at the exact head, then re-run. mergeStateStatus CLEAN and the displayed commit_id are not coverage proof (THI-2385): after any force-push or base-sync push, request fresh review.`,
+    );
+    return 3;
+  }
+  console.log(
+    `gate-integrity: PROVEN (exit 0) — PR #${number} coverage at live head ${tip.slice(0, 12)} by ${valid.map((v) => v.login).join(", ")}. Merge only this head (gh pr merge --merge --match-head-commit ${tip}); any push before merge voids this verdict — re-run.`,
+  );
+  return 0;
+}
+
 const fingerprint = (drift) =>
   createHash("sha256")
     .update(JSON.stringify([...drift].sort((a, b) => a.field.localeCompare(b.field))))
@@ -407,7 +760,7 @@ const fingerprint = (drift) =>
 
 // ---------------------------------------------------------------- reporting
 
-function printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage) {
+function printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage, desync) {
   const lines = [];
   lines.push(`gate-integrity: window ${window_.from} → ${window_.to} (${window_.source})`);
   lines.push(`gate-integrity: scanned ${prs.length} merged PRs on ${BASE_BRANCH}`);
@@ -434,6 +787,11 @@ function printReport(window_, prs, violations, details, protection, drift, args,
       ? `gate-integrity: FLAGGED ${headCoverage.length} merge(s) whose merged head is not covered by an approval body pin (ADR 0007 Decision 7): ${headCoverage.map((h) => `#${h.number}`).join(", ")}`
       : "gate-integrity: no head-coverage violations",
   );
+  lines.push(
+    desync.length
+      ? `gate-integrity: FLAGGED ${desync.length} merge(s) with a pull-ref desync signature — merged tip != recorded PR head (rule v2 S0-equivalent): ${desync.map((d) => `#${d.number}`).join(", ")}`
+      : "gate-integrity: no desync-signature merges",
+  );
   if (protection.state === "read") {
     lines.push(drift.length ? `gate-integrity: branch protection DRIFTED from ADR 0007 baseline` : "gate-integrity: branch protection matches ADR 0007 baseline");
   } else if (protection.state === "unprotected") {
@@ -453,7 +811,7 @@ function printReport(window_, prs, violations, details, protection, drift, args,
   }
 }
 
-function alertBody(window_, prs, violations, details, protection, drift, fp, citations, headCoverage) {
+function alertBody(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, desync) {
   const runLink =
     process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID
       ? `${process.env.GITHUB_SERVER_URL}/${REPO}/actions/runs/${process.env.GITHUB_RUN_ID}`
@@ -466,6 +824,7 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
   out.push(`- **Merges to \`${BASE_BRANCH}\` scanned:** ${prs.length}`);
   out.push(`- **Merged with zero valid approvals:** ${violations.length}`);
   out.push(`- **Merged head not covered by a body-pinned SHA:** ${headCoverage?.length ?? 0}`);
+  out.push(`- **Desync-signature merges (merged tip != recorded PR head, rule v2):** ${desync?.length ?? 0}`);
   out.push(
     `- **Branch protection on \`${BASE_BRANCH}\`:** ${
       protection.state === "read"
@@ -521,6 +880,28 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
         "Remediation per THI-1065: retroactive review of the merged diff and an incident record. Alerts deduplicate " +
         "per PR marker (`gate-head-coverage pr=<n>`, one alert per PR); PRs flagged here are suppressed from the " +
         "zero-valid-approval table — PRs with no bot reviews at all still land there.",
+    );
+  }
+  if (desync?.length) {
+    out.push("");
+    out.push("### Desync-signature merges — merged tip differs from the PR's recorded head (rule v2 S0-equivalent)");
+    out.push("");
+    out.push("| PR | Merged (UTC) | Recorded PR head | Actually merged into main |");
+    out.push("|---|---|---|---|");
+    for (const d of desync) {
+      out.push(`| #${d.number} | ${d.merged_at} | \`${d.recorded}\` | \`${d.mergedTip}\` |`);
+      out.push(`<!-- gate-desync pr=${d.number} -->`);
+    }
+    out.push("");
+    out.push(
+      "The merge commit's second parent (the branch tip that actually entered `main`) differs from the PR's recorded " +
+        "`head.sha` — the pull-ref staleness signature of the 2026-12-01 incident (GitHub dropped the pull-ref update for " +
+        "3 of 5 same-batch pushes, THI-2318), mirrored from the platform driver's exit-7 guard as a detector finding. " +
+        "The merge shipped an input the PR's reviews may never have covered: treat like the THI-2385 class — verify " +
+        "coverage at the actually-merged tip (body pin or approval postdating the tip's first check run), request fresh " +
+        "review when absent, and record the incident. Remediation per THI-1065: retroactive review of the merged diff " +
+        "and an incident record. Alerts deduplicate per PR marker (`gate-desync pr=<n>`); PRs flagged here are " +
+        "suppressed from the zero-valid-approval table (one alert per PR).",
     );
   }
   if (citations.length) {
@@ -589,14 +970,16 @@ async function findTrackingIssue() {
 /** Pure marker extraction (testability): one Set per marker family from the
  * given texts. `gate-head-coverage pr=<n>` (THI-1989) both dedupes
  * head-coverage alerts and suppresses the same PR from the zero-valid-approval
- * table (one alert per PR — Security-confirmed). */
+ * table (one alert per PR — Security-confirmed). `gate-desync pr=<n>` (rule
+ * v2) behaves identically for desync findings. */
 export function collectMarkers(texts) {
-  const markers = { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set() };
+  const markers = { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set(), desync: new Set() };
   for (const text of texts) {
     for (const m of text.matchAll(/gate-violation pr=(\d+)/g)) markers.prs.add(Number(m[1]));
     for (const m of text.matchAll(/gate-config-drift fingerprint=([0-9a-f]+)/g)) markers.fingerprints.add(m[1]);
     for (const m of text.matchAll(/gate-verdict-citation pr=(\d+)/g)) markers.citations.add(Number(m[1]));
     for (const m of text.matchAll(/gate-head-coverage pr=(\d+)/g)) markers.headCoverage.add(Number(m[1]));
+    for (const m of text.matchAll(/gate-desync pr=(\d+)/g)) markers.desync.add(Number(m[1]));
   }
   return markers;
 }
@@ -611,20 +994,23 @@ async function reportedMarkers(issue) {
 }
 
 /** Pure dedupe + one-alert-per-PR selection (testability): filters each
- * findings list against the reported markers. A PR with a head-coverage
- * finding — flagged in this run or already reported — is dropped from the
- * zero-valid-approval list (THI-1989: one alert per PR; the coverage alert is
- * strictly more informative). Drift is filtered by the caller (fingerprint). */
-export function selectNewFindings(markers, violations, citations, headCoverage) {
-  const flaggedNow = new Set(headCoverage.map((h) => h.number));
+ * findings list against the reported markers. A PR with a head-coverage or
+ * desync finding — flagged in this run or already reported — is dropped from
+ * the zero-valid-approval list (THI-1989: one alert per PR; the coverage/
+ * desync alert is strictly more informative). Drift is filtered by the
+ * caller (fingerprint). */
+export function selectNewFindings(markers, violations, citations, headCoverage, desync = []) {
+  const flaggedNow = new Set([...headCoverage.map((h) => h.number), ...desync.map((d) => d.number)]);
+  const noDesync = markers.desync ?? new Set();
   return {
-    violations: violations.filter((n) => !markers.prs.has(n) && !markers.headCoverage.has(n) && !flaggedNow.has(n)),
+    violations: violations.filter((n) => !markers.prs.has(n) && !markers.headCoverage.has(n) && !noDesync.has(n) && !flaggedNow.has(n)),
     citations: citations.filter((c) => !markers.citations.has(c.number)),
     headCoverage: headCoverage.filter((h) => !markers.headCoverage.has(h.number)),
+    desync: desync.filter((d) => !noDesync.has(d.number)),
   };
 }
 
-async function deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, dryRun) {
+async function deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, dryRun, desync) {
   if (dryRun) {
     console.log("gate-integrity: dry run — no issue writes");
     return { reported: false };
@@ -632,15 +1018,15 @@ async function deliver(window_, prs, violations, details, protection, drift, fp,
   const issue = await findTrackingIssue();
   const markers = issue
     ? await reportedMarkers(issue)
-    : { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set() };
-  const { violations: newViolations, citations: newCitations, headCoverage: newHeadCoverage } =
-    selectNewFindings(markers, violations, citations, headCoverage);
+    : { prs: new Set(), fingerprints: new Set(), citations: new Set(), headCoverage: new Set(), desync: new Set() };
+  const { violations: newViolations, citations: newCitations, headCoverage: newHeadCoverage, desync: newDesync } =
+    selectNewFindings(markers, violations, citations, headCoverage, desync);
   const newDrift = drift.length && !markers.fingerprints.has(fp) ? drift : [];
-  if (!newViolations.length && !newDrift.length && !newCitations.length && !newHeadCoverage.length) {
+  if (!newViolations.length && !newDrift.length && !newCitations.length && !newHeadCoverage.length && !newDesync.length) {
     console.log(issue ? `gate-integrity: findings already reported on #${issue.number} — nothing to do` : "gate-integrity: nothing to report");
     return { reported: false };
   }
-  const body = alertBody(window_, prs, newViolations, details, protection, newDrift, fp, newCitations, newHeadCoverage);
+  const body = alertBody(window_, prs, newViolations, details, protection, newDrift, fp, newCitations, newHeadCoverage, newDesync);
   if (!issue) {
     const res = await fetch(`${API}/repos/${REPO}/issues`, {
       method: "POST",
@@ -676,6 +1062,17 @@ export async function main(argv = process.argv.slice(2)) {
     console.error("gate-integrity: GITHUB_REPOSITORY and GITHUB_TOKEN are required");
     return 2;
   }
+  if (args.verifyPr !== null) {
+    try {
+      return await verifyPullRequest(args.verifyPr, {
+        verbose: args.verbose,
+        v2SinceMs: args.ruleV2Since === null ? RULE_V2_SINCE_MS : Date.parse(args.ruleV2Since),
+      });
+    } catch (err) {
+      console.error(`gate-integrity: operational error: ${err.message}`);
+      return 2;
+    }
+  }
   try {
     const window_ = await resolveWindow(args.from, args.to);
     const fromMs = Date.parse(window_.from);
@@ -685,14 +1082,26 @@ export async function main(argv = process.argv.slice(2)) {
     const violations = [];
     const citations = [];
     const headCoverage = [];
+    const desync = [];
     const details = [];
     for (const pr of prs) {
       const mergedMs = Date.parse(pr.merged_at);
+      // v2 needs the push evidence on the recorded head; v1 windows skip the
+      // extra reads (pre-watermark merges were gated by v1).
+      const v2Active = RULE_V2_SINCE_MS !== null && mergedMs >= RULE_V2_SINCE_MS;
       const reviews = await paged(`/repos/${REPO}/pulls/${pr.number}/reviews`, (j) => j);
-      const valid = validApprovals(pr, mergedMs, reviews);
+      const checkRuns = v2Active
+        ? await paged(`/repos/${REPO}/commits/${pr.head?.sha}/check-runs`, (j) => j.check_runs)
+        : null;
+      const valid = validApprovals(pr, mergedMs, reviews, checkRuns);
       const botReviews = reviews.filter((r) => BOT_REVIEWER_LOGINS.has(r.user?.login ?? ""));
-      const coverage = headCoverageViolation(pr, botReviews);
+      const coverage = headCoverageViolation(pr, botReviews, v2Active);
       if (coverage) headCoverage.push({ number: pr.number, merged_at: pr.merged_at, ...coverage });
+      if (v2Active) {
+        const mc = await api(`/repos/${REPO}/commits/${pr.merge_commit_sha}`);
+        const d = desyncFinding(pr, mc.ok ? mc.json : null);
+        if (d) desync.push({ number: pr.number, merged_at: pr.merged_at, ...d });
+      }
       const citeFindings = valid.map((r) => verdictCitationViolation(r)).filter(Boolean);
       if (citeFindings.length) citations.push({ number: pr.number, findings: citeFindings });
       details.push({
@@ -713,18 +1122,19 @@ export async function main(argv = process.argv.slice(2)) {
     violations.sort((a, b) => a - b);
     citations.sort((a, b) => a.number - b.number);
     headCoverage.sort((a, b) => a.number - b.number);
+    desync.sort((a, b) => a.number - b.number);
 
     const protection = await readProtection();
     const drift = driftEntries(protection);
     const fp = drift.length ? fingerprint(drift) : "";
 
-    printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage);
+    printReport(window_, prs, violations, details, protection, drift, args, citations, headCoverage, desync);
 
-    await deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, args.dryRun);
+    await deliver(window_, prs, violations, details, protection, drift, fp, citations, headCoverage, args.dryRun, desync);
 
     if (
       args.failOnFindings &&
-      (violations.length || drift.length || citations.length || headCoverage.length || protection.state !== "read")
+      (violations.length || drift.length || citations.length || headCoverage.length || desync.length || protection.state !== "read")
     )
       return 1;
     return 0;
