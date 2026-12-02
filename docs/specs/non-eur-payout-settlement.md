@@ -101,6 +101,18 @@ Executed once per settlement/presentment pair before relying on the FX path; run
 
 **Recorded outcome (2026-12-02):** presentment-currency attempt → 400; settlement-currency attempt → 200; `bt.source` present and matching. The landed design is therefore the settlement-currency shape with the structural binding assertion active. Evidence trail: ADR 0003, Amendment 3.
 
+## Security review record
+
+**Verdict: APPROVE (2026-12-02), with conditions F1–F4 as PR-level requirements and notes N1–N3 — all carried by the landed shape.** Reviewed before implementation, against the pre-change tree; no blocking money-safety finding, no release veto. Residual risks accepted: cross-pair bound semantics (covered by fail-closed retry + rule-7 alerting), the pre-existing orphan-transfer crash window (unchanged), the FX spread cost (platform fee-pool cost, owner FYI).
+
+- **F1 — regression tests for every new acceptance branch.** FX settlement with `bt.amount = 0` must throw; an absent `bt.source` field must NOT throw when the structural binding holds. Landed in the test matrix below.
+- **F2 — probe hygiene.** (a) *Key poisoning:* after a successful probe, the implementation's params must stay byte-identical to the probe's so the app's idempotent replay cannot wedge on `idempotency_error`. (b) *Sequencing:* deploy inside Stripe's idempotency retention window, or use the documented fallback — replay after expiry fails closed (`amount_already_transferred`), the order stays `payout_pending`, and the operator writes the probe's transfer id onto the order row, letting reconcile settle it. Landed in the probe recipe; the reconcile fallback was exercised for real (probe-created transfer reconciled onto the wedged order; settlement via webhook redelivery).
+- **F3 — scope the generalization claim.** "Any non-EUR listing currency works" is unproven across Stripe's per-pair bound semantics; claim only "proven for GBP→EUR at current rates; other pairs rely on fail-closed retry + rule-7 alerting." See Evidence scope below.
+- **F4 — amend docs carrying the old invariant.** ADR 0003's R1 balance-transaction-equality framing and the deploy runbook's "cross-currency fails closed by design" paragraph were rewritten in the same PR as the code (ADR 0003, Amendment 3); this spec is the standing design record.
+- **N1 — settlement actuals typed `payout_amount_cents BIGINT`, `payout_currency CHAR(3)`** (matching `orders.currency`). Adopted.
+- **N2 — same-currency `payout_charge_mismatch` message shape stable** so alert/event parsers don't drift; only the FX path adds a new log line. Adopted (see Observability).
+- **N3 — `bt.source === charge.id` assertion only if the probe shows the field present-and-matching**; an absent field must not spuriously throw. Adopted (probe confirmed present-and-matching; the assertion fires only when the field is present and differs).
+
 **Evidence scope (F3):** the FX path is proven for GBP→EUR at current rates. Other settlement/presentment pairs rely on the same fail-closed retry + rule-7 alerting until proven per pair; the design is not generalized beyond that evidence. A pair that behaves differently fails closed the same way the old invariant did — wedged in `payout_pending`, alerted, no wrong money movement.
 
 ## Test matrix
@@ -124,6 +136,12 @@ Additive, nullable, expand-only (note N1): `orders.payout_amount_cents BIGINT NU
 - **Rollout:** shipped behind no flag; the guard change is atomic. Wedged non-EUR orders recover within one sweep interval after deploy.
 - **Rollback:** redeploy the previous image. Orders already `paid_out` are correct final states (no reverse migration, no mutation of settled rows). Wedged orders return to the fail-closed retry state — safe, alerts resume.
 - **Blast radius:** adopters — `sellerNetTransfer`/`createTransferForOrder` exported signatures unchanged; self-hosted non-EUR deployments gain working payouts (intended); MCP tool surface unchanged; registry listing unchanged; live sessions unaffected. `payout_charge_mismatch` parser stability preserved (N2).
+
+## Open items
+
+1. Surface `payout_amount_cents`/`payout_currency` in order reads (seller-visible payout currency under FX settlement) — a later PR, read-side only.
+2. Currency pairs beyond GBP→EUR remain probe-unproven; the FX log line + stale-order alerting is the diagnosability path if one wedges.
+3. Double-FX spread on the seller leg under FX settlement (settlement EUR → seller base, e.g. GBP) is a platform fee-pool cost, owner FYI; no code decision.
 
 ## Alternatives rejected (final state)
 
