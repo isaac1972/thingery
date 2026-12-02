@@ -720,15 +720,22 @@ export async function verifyPullRequest(number, { verbose = false, v2SinceMs = R
     }
     const ok = approvalCounts(r, pr, nowMs);
     const cid = r.commit_id ? String(r.commit_id).slice(0, 12) : "(none)";
+    const headSha = String(pr.head?.sha ?? tip);
+    const subMs = Date.parse(r.submitted_at ?? "");
+    const botPostEffective =
+      BOT_REVIEWER_LOGINS.has(r.user?.login ?? "") && !Number.isNaN(subMs) && subMs >= HEAD_COVERAGE_EFFECTIVE_MS;
+    // Name the ACTUAL failed v1 check: post-THI-1989 bot approvals are decided
+    // by body pin alone (commit_id is never consulted — GitHub re-anchors it
+    // on head movement, so printing a commit_id/head comparison can show two
+    // identical values and mislead the operator; live-observed on PR #495).
+    const reason = botPostEffective
+      ? `v1 bot attachment rule not met: review body does not pin head ${headSha.slice(0, 12)} (THI-1989: commit_id is never consulted for post-effective bot approvals — GitHub re-anchors it on head movement; observed commit_id ${cid})`
+      : `v1 attachment rule not met: commit_id ${cid} != head ${headSha.slice(0, 12)} and no body pin`;
     return {
       login: r.user?.login ?? "(none)",
       submitted: r.submitted_at,
       ok,
-      failures: ok
-        ? []
-        : [
-            `v1 attachment rule not met: commit_id ${cid} != head ${tip.slice(0, 12)} and no body pin — request fresh review (rule v2 pre-flip drills: re-run with --rule-v2-since <ISO>)`,
-          ],
+      failures: ok ? [] : [`${reason} — request fresh review (rule v2 pre-flip drills: re-run with --rule-v2-since <ISO>)`],
     };
   });
   for (const v of verdicts) {

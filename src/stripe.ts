@@ -518,6 +518,54 @@ export class PayoutSetupEmailRequiredError extends Error {
   }
 }
 
+/** THI-2294 SB-1 (seller-balance spec §S1): the manual payout schedule could
+ *  not be set/confirmed on a flag-on (SELLER_MANUAL_PAYOUTS) account. The
+ *  account is treated as NOT activation-ready — the activation/session
+ *  surfaces refuse until the schedule is confirmed manual (SB-2's flip gate
+ *  and SB-3's endpoints re-assert). Fail closed: money must never sit on a
+ *  Stripe-default (auto-sweeping) schedule under manual-payouts mode. */
+export class PayoutScheduleNotManualError extends Error {
+  constructor(
+    readonly stripeAccountId: string,
+    detail: string,
+    options?: { cause?: unknown },
+  ) {
+    super(`payout schedule not confirmed manual for ${stripeAccountId}: ${detail}`, options);
+    this.name = "PayoutScheduleNotManualError";
+  }
+}
+
+/** Set the payout schedule to manual via /v1/balance_settings (probe-accepted
+ *  for `dashboard: none`; seller-balance spec §S1, SB-1). Confirms the
+ *  RESPONSE reads interval=manual — an accepted-but-unapplied call must
+ *  never pass. Throws PayoutScheduleNotManualError on failure: the account
+ *  is not activation-ready, never a silently auto-sweeping balance. */
+export async function setManualPayoutSchedule(
+  accountId: string,
+  stripe: Stripe = getStripe() ?? undefined!,
+): Promise<void> {
+  let settings: Stripe.BalanceSettings;
+  try {
+    settings = await stripe.balanceSettings.update(
+      { payments: { payouts: { schedule: { interval: "manual" } } } },
+      { stripeAccount: accountId },
+    );
+  } catch (e) {
+    throw new PayoutScheduleNotManualError(
+      accountId,
+      `balance_settings update failed: ${(e as Error).message}`,
+      { cause: e },
+    );
+  }
+  const interval = settings.payments?.payouts?.schedule?.interval;
+  if (interval !== "manual") {
+    throw new PayoutScheduleNotManualError(
+      accountId,
+      `schedule interval reads ${JSON.stringify(interval ?? null)} after update`,
+    );
+  }
+}
+
 /** The seller's payout country for account creation: their most relevant
  *  address country (default first, then most recently used), else the
  *  platform country (EE). Prefill only — Stripe's hosted onboarding collects
@@ -592,9 +640,17 @@ export async function getOrCreateStripeAccount(
   // seller's country (v1 sent none and Stripe defaulted it to the platform's
   // Estonia). include keeps identity + recipient state in the create response
   // so the arbitration loser is fully described in logs.
+  // THI-2294 SB-1 (seller-balance spec §S1/§S10): under the deployment flag
+  // new accounts are `dashboard: "none"` — no Stripe login, ever; Thingery
+  // collects requirements on its own page. The v2 recipient shape is
+  // otherwise identical to the express one (country prefill, contact_email,
+  // seller metadata, platform-collected fees/losses,
+  // stripe_balance.stripe_transfers — the probe-accepted shape). Flag off ⇒
+  // byte-identical params (O5: the code default never flips).
+  const manualPayouts = orderFlowConfig().sellerManualPayouts;
   const country = (await payoutCountryFor(sellerId)) ?? "EE";
   const account = await stripe.v2.core.accounts.create({
-    dashboard: "express",
+    dashboard: manualPayouts ? "none" : "express",
     identity: { country },
     contact_email: email,
     metadata: { seller_id: sellerId },
@@ -608,7 +664,17 @@ export async function getOrCreateStripeAccount(
     "UPDATE sellers SET stripe_account_id = $2 WHERE id = $1 AND stripe_account_id IS NULL",
     [sellerId, account.id],
   );
-  if (won.rowCount === 1) return account.id;
+  if (won.rowCount === 1) {
+    if (manualPayouts) {
+      // §S1, load-bearing: without a manual schedule Stripe's default
+      // schedule could sweep the balance on its own timing — the
+      // whole-balance/holding-limit model (§S4/S5) has no substrate. The id
+      // is stored FIRST (no orphan-account churn on retry) and a failure
+      // throws the explicit not-activation-ready error — fail closed.
+      await setManualPayoutSchedule(account.id, stripe);
+    }
+    return account.id;
+  }
   const reread = await pool.query<{ stripe_account_id: string | null }>(
     "SELECT stripe_account_id FROM sellers WHERE id = $1",
     [sellerId],
