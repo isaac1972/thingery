@@ -42,9 +42,12 @@ function fakeStripe(opts: { reversalFails?: boolean } = {}) {
         // THI-2130 payout read: expanded PI → succeeded charge → balance
         // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
         // fee 182 → the seller receives the full 10500; the platform absorbs
+        // A1 presentment exactness (THI-2479): amount/currency on the charge.
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),
@@ -381,9 +384,12 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
         // THI-2130 payout read: expanded PI → succeeded charge → balance
         // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
         // fee 182 → the seller receives the full 10500; the platform absorbs
+        // A1 presentment exactness (THI-2479): amount/currency on the charge.
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),

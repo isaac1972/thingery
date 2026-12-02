@@ -920,9 +920,13 @@ export async function releaseFunds(orderId: string, buyerId: string): Promise<Re
 
   try {
     const transfer = await createTransferForOrder(order, destination, stripe);
+    // A1 settlement actuals (spec THI-2467 §7): persist what the transfer
+    // really moved — amount and settlement currency — in the same write as
+    // transfer_id. Zero-base payouts (THI-1013) carry id null: no transfer
+    // exists, so both actuals stay NULL.
     const { rows } = await pool.query<OrderRow>(
-      "UPDATE orders SET transfer_id = $2 WHERE id = $1 RETURNING *",
-      [orderId, transfer.id],
+      "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 RETURNING *",
+      [orderId, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
     );
     return { order: rows[0] };
   } catch (err) {

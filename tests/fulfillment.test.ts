@@ -48,6 +48,10 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          // A1 presentment exactness (THI-2479): the charge must carry the
+          // order's currency for its full total (10500 = 10000 + 500).
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),
@@ -56,7 +60,9 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
       create: async (a: unknown, o: unknown) => {
         calls.push(`transfers.create:${(o as { idempotencyKey: string }).idempotencyKey}:${(a as { amount: number }).amount}`);
         if (transferImpl) return transferImpl();
-        return { id: `tr_${n0}` };
+        // Real-Transfer shape incl. settlement actuals (THI-2479): the
+        // release write persists transfer.amount/currency.
+        return { id: `tr_${n0}`, amount: (a as { amount: number }).amount, currency: "eur" };
       },
     },
   } as unknown as Stripe;
@@ -298,6 +304,12 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     expect(result.order.status).toBe("payout_pending");
     expect(result.order.transfer_id).toBe(`tr_${n0}`);
     expect(calls).toEqual([`transfers.create:payout:${order.id}:10500`]); // full gross — the platform covers the fee (THI-2130)
+    // A1 settlement actuals (THI-2479): the release write persists what the
+    // transfer really moved — the gross base in the settlement currency
+    // (BIGINT reads back as text via node-postgres).
+    const stored = await db.query("SELECT payout_amount_cents, payout_currency FROM orders WHERE id = $1", [order.id]);
+    expect(stored.rows[0].payout_amount_cents).toBe("10500");
+    expect(stored.rows[0].payout_currency).toBe("eur");
   });
 
   it("release_funds stripe: transfer failure keeps payout_pending, logs payout_attempt_failed", async () => {
