@@ -12,6 +12,25 @@ may change without a major version bump.
 
 ### Fixed
 
+- **Non-EUR payouts work on EUR-settling platforms (THI-2467).** Previously
+  every payout on a non-EUR order failed closed forever: the payout guard
+  required the charge's balance transaction to equal the charge in both
+  currency and amount, but Stripe settles a cross-currency card presentment
+  in the platform's settlement currency (a GBP charge on an EUR-settling
+  platform settles in EUR at the charge-time rate), so the check could never
+  pass and such orders wedged in `payout_pending` with a `payout_attempt_failed`
+  event on every sweep — never reaching `paid_out`, never earning reviews.
+  The guard invariant moved to **presentment exactness** (the charge must be
+  the order's currency for the order's full total) plus a structural
+  settlement binding (the balance transaction must name the charge as its
+  source); the transfer now moves the settled amount in the settlement
+  currency (same-currency payouts are byte-identical to before — verified
+  against a captured params snapshot). Additive nullable
+  `orders.payout_amount_cents`/`payout_currency` columns record settlement
+  actuals (NULL for existing rows; no backfill); zero MCP tool or
+  API-signature change; same-currency `payout_charge_mismatch` failure
+  messages keep their exact shape (parsers depend on it). Design:
+  `docs/specs/non-eur-payout-settlement.md`, ADR 0003 Amendment 3.
 - **IPv6 clients no longer share one rate-limit bucket (THI-1706).** The
   production/self-host compose network is now IPv6-enabled. Previously every
   inbound IPv6 connection was bridged through Docker's userland proxy, which
