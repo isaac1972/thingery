@@ -42,9 +42,12 @@
  * change log. The file contains hashes, never values.
  *
  * Alerts are appended to a "Pipeline watchdog alerts" tracking issue,
- * deduplicated per fingerprint marker so recurring runs never double-report
- * (same machinery as gate-integrity). Internal-ops visibility: a scheduled
- * ops triage routine reads the tracking issue + run history; see
+ * deduplicated per fingerprint marker (same machinery as gate-integrity):
+ * variable-change findings carry a per-run occurrence in their fingerprint,
+ * so a repeat of the same change re-alerts while a rerun of the same run
+ * never double-reports; other findings report once per change/cycle/day;
+ * only bot-authored markers count toward dedupe. Internal-ops visibility: a
+ * scheduled ops triage routine reads the tracking issue + run history; see
  * docs/pipeline-watchdog.md.
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs
@@ -90,16 +93,26 @@ const DEPLOY_PATHS = (process.env.DEPLOY_PATHS ?? "")
 const STATE_BRANCH = "ops/watchdog-state";
 const STATE_PATH = "pipeline-watchdog-state.json";
 const TRACKING_TITLE = "Pipeline watchdog alerts";
-const CANARY_MAX_AGE_MS = 6 * 60 * 60 * 1000; // scheduled workflow staleness threshold
-const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
-const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
+// Liveness staleness threshold. GitHub generates `schedule` events best-effort
+// with no SLA: observed 2026-11-24..12-01 on this script's repos' */30 cron,
+// only ~2-3 events/day materialize (quiet gaps median ~8.8h, max 13.8h, ~79%
+// of gaps >6h) at any minute offset, and a run starts instantly when an event
+// does arrive — the drop is scheduler-side, not runner-side (THI-2287). A 6h
+// threshold paged on healthy pipelines. 24h clears every observed healthy gap
+// with margin; the canary measures the last success of ANY trigger, so
+// merge-driven days stay fresh and a dead detector (workflow disabled, runner
+// offline, Actions outage) still alerts within a day.
+const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
 
 /** Hard fetch timeout in ms. WATCHDOG_FETCH_TIMEOUT_MS override; zero,
  * garbage or negative → 30s fallback / abort, fail-closed either way
  * (house pattern: review-submit's REVIEW_SUBMIT_FETCH_TIMEOUT_MS). */
 export function fetchTimeoutMs() {
-  return Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS) || 30_000;
+  const n = Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
 }
+const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
+const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
 // ---------------------------------------------------------------- helpers
 
@@ -108,13 +121,18 @@ export function sha256hex(s) {
   return createHash("sha256").update(s, "utf8").digest("hex");
 }
 
-function api(path, opts = {}) {
+/** GitHub API GET with a hard timeout (THI-2271 Finding 3, same hang class
+ * as the #354 review-submit fix): a hung connection must fail the run fast
+ * (exit 2, retried by the next schedule) instead of stalling blind until
+ * timeout-minutes kills the run. Exported for tests. Body-read failures are
+ * fail-closed (THI-2271 review round 2): a timeout that hits AFTER the
+ * headers must not look like a successful-but-empty response — that shape
+ * silently skipped the deploy-ancestry checks and exited 0 (fail-open,
+ * CWE-754 class). ok + unreadable body → throw; only a non-ok body tolerates
+ * a null json (error bodies may be non-JSON). */
+export function api(path, opts = {}) {
   return fetch(`${API}${path}`, {
     ...opts,
-    // Hard timeout (THI-2271 Finding 3, same hang class as the #354
-    // review-submit fix): a hung connection must fail the run fast (exit 2,
-    // retried by the next schedule) instead of stalling blind until
-    // timeout-minutes kills the run.
     signal: AbortSignal.timeout(fetchTimeoutMs()),
     headers: {
       Authorization: `Bearer ${TOKEN}`,
@@ -123,7 +141,13 @@ function api(path, opts = {}) {
       ...(opts.body ? { "Content-Type": "application/json" } : {}),
       ...(opts.headers ?? {}),
     },
-  }).then(async (res) => ({ ok: res.ok, status: res.status, json: await res.json().catch(() => null) }));
+  }).then(async (res) => {
+    const json = await res.json().catch(() => {
+      if (res.ok) throw new Error(`API body read failed after HTTP ${res.status}: ${path}`);
+      return null;
+    });
+    return { ok: res.ok, status: res.status, json };
+  });
 }
 
 async function paged(path, pick) {
@@ -176,6 +200,14 @@ export function parseArgs(argv) {
 
 // ---------------------------------------------------------------- pure core
 
+/** Pure: per-run occurrence identity for variable-change fingerprints — the
+ * workflow run id (stable across attempts of one run, so a rerun dedupes
+ * against its own posted marker), or a timestamp for manual/local runs. */
+export function occurrenceId(now = new Date()) {
+  const run = process.env.GITHUB_RUN_ID ?? "";
+  return run || now.toISOString();
+}
+
 /** Pure: {name: sha256(value)} over the repo variables JSON (the workflow
  * passes `${{ toJSON(vars) }}`). Values never leave this function unhashed. */
 export function snapshotVars(varsJson) {
@@ -192,24 +224,29 @@ export function snapshotVars(varsJson) {
 
 /** Pure: diff two snapshots. `drill` overrides the CURRENT values (drill
  * only — production variables are untouched). Critical = deploy arm switch.
+ * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
+ * occurrence of a change alerts once — a later repeat of the same flip gets
+ * a fresh fingerprint and alerts again — while a rerun of the same run
+ * reuses the fingerprint and stays deduplicated.
  * Drill findings carry their own fingerprint namespace (`drill|var|…`): a
  * drill must never produce the marker a later REAL change of the same shape
  * would compute, or the drill's alert would permanently dedupe it away
  * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2). */
-export function varFindings(prev, next, { drill = false } = {}) {
+export function varFindings(prev, next, occurrence = "", { drill = false } = {}) {
   const out = [];
   const fpns = drill ? "drill|var" : "var";
+  const occPart = occurrence ? `|${occurrence}` : "";
   const names = [...new Set([...Object.keys(prev), ...Object.keys(next)])].sort();
   for (const name of names) {
     const from = prev[name];
     const to = next[name];
     const critical = /ENABLED$/i.test(name);
     if (from === undefined && to !== undefined) {
-      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}${occPart}`) });
     } else if (from !== undefined && to === undefined) {
-      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|`) });
+      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|${occPart}`) });
     } else if (from !== to) {
-      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}`) });
+      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}${occPart}`) });
     }
   }
   return out;
@@ -290,12 +327,21 @@ export function billingFindings({ billingStatus, billingJson, drill, canary }) {
   return out;
 }
 
+/** Pure: is this tracking-issue author the workflow bot? */
+export function isBotAuthor(author) {
+  return Boolean(author) && (author.type === "Bot" || author.login === "github-actions[bot]");
+}
+
 /** Pure: marker extraction from tracking-issue texts (same machinery as
- * gate-integrity). */
-export function collectMarkers(texts) {
+ * gate-integrity). `entries` are `{author, text}`; only bot-authored entries
+ * contribute markers — follow-up prose by anyone else (quotes, receipts,
+ * triage notes) must never seed suppression of a future alert. The tracking
+ * issue body counts: the issue is bot-created (see findTrackingIssue). */
+export function collectMarkers(entries) {
   const fps = new Set();
-  for (const text of texts) {
-    for (const m of text.matchAll(/watchdog-fp=([0-9a-f]{64})/g)) fps.add(m[1]);
+  for (const { author, text } of entries) {
+    if (!isBotAuthor(author)) continue;
+    for (const m of String(text ?? "").matchAll(/watchdog-fp=([0-9a-f]{64})/g)) fps.add(m[1]);
   }
   return { fps };
 }
@@ -425,26 +471,31 @@ async function startupFailures24h() {
 
 // ---------------------------------------------------------------- billing
 
-async function billingProbe(token) {
+export async function billingProbe(token) {
   if (!token) return { status: "unconfigured" };
   let res;
+  let json;
   try {
     res = await fetch(`${API}${ORG_BILLING_PATH}`, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
       signal: AbortSignal.timeout(fetchTimeoutMs()),
     });
+    // The body read is INSIDE the try (THI-2271 review round 2): a timeout
+    // during the body must degrade to the read-failed alert below, not kill
+    // the run with exit 2 and no alert.
+    json = await res.json();
   } catch {
     // A timeout/hung read IS a failed billing read: degrade to the alerting
     // branch (http 0) instead of bubbling an abort that would kill the whole
     // run without any alert.
-    console.error("pipeline-watchdog: billing read failed (timeout or unreachable)");
+    console.error("pipeline-watchdog: billing read failed (timeout, unreachable, or unreadable body)");
     return { status: "read-failed", json: { http: 0 } };
   }
   if (!res.ok) {
     console.error(`pipeline-watchdog: billing read failed (HTTP ${res.status})`);
     return { status: "read-failed", json: { http: res.status } };
   }
-  return { status: "ok", json: await res.json() };
+  return { status: "ok", json };
 }
 
 // ---------------------------------------------------------------- deliver
@@ -511,8 +562,8 @@ export function alertBody(findings, opts) {
       out.push("### Actions liveness canary degraded");
       out.push("");
       const bits = [];
-      if (f.gateStale) bits.push("scheduled workflow success is stale (>6h)");
-      if (f.watchdogStale) bits.push("watchdog own success is stale (>6h)");
+      if (f.gateStale) bits.push("scheduled workflow success is stale (>24h)");
+      if (f.watchdogStale) bits.push("watchdog own success is stale (>24h)");
       if (f.startupFailures > 0) bits.push(`${f.startupFailures} startup_failure/stuck run(s) in the last 24h`);
       out.push(`- ${bits.join("; ")}`);
       out.push(marker);
@@ -521,7 +572,7 @@ export function alertBody(findings, opts) {
     }
   }
   out.push("");
-  out.push("Alerts deduplicate per fingerprint (`watchdog-fp=…`): a persistent condition is reported once; a new fingerprint (new change, new cycle, new day for liveness) re-alerts. Runbook: docs/pipeline-watchdog.md.");
+  out.push("Alerts deduplicate per fingerprint (`watchdog-fp=…`): variable-change alerts are per-occurrence (one fingerprint per run), so a repeat of the same change re-alerts; persistent conditions report once per change/cycle/day. Only alerts posted by this workflow count toward dedupe. Runbook: docs/pipeline-watchdog.md.");
   return out.join("\n");
 }
 
@@ -557,7 +608,10 @@ async function deliver(findings, opts, dryRun) {
 
 async function collectMarkersPaged(issue) {
   const comments = await paged(`/repos/${REPO}/issues/${issue.number}/comments`, (j) => j);
-  return collectMarkers([issue.body ?? "", ...comments.map((c) => c.body ?? "")]);
+  return collectMarkers([
+    { author: issue.user, text: issue.body ?? "" },
+    ...comments.map((c) => ({ author: c.user, text: c.body ?? "" })),
+  ]);
 }
 
 // ---------------------------------------------------------------- modes
@@ -572,7 +626,7 @@ async function modeWatchdog(args) {
   // the drill override participates in the diff (drill findings get reported,
   // in the drill fingerprint namespace) but NEVER in the saved baseline — the
   // state must track reality only
-  const findings = prior ? varFindings(prior.vars, snap, { drill: Object.keys(args.drillVars ?? {}).length > 0 }) : [];
+  const findings = prior ? varFindings(prior.vars, snap, occurrenceId(), { drill: Object.keys(args.drillVars ?? {}).length > 0 }) : [];
   if (!prior) console.log("pipeline-watchdog: no prior state — recording baseline (no variable alerts this run)");
   if (Object.keys(args.drillVars ?? {}).length) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);

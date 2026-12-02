@@ -11,7 +11,8 @@
 //   - billingFindings: overage, read-failed, drill, canary liveness, and the
 //     documented "unconfigured billing token" degradation (never a finding);
 //   - collectMarkers/selectNewFindings: fingerprint dedup on the tracking
-//     issue, same machinery as gate-integrity.
+//     issue (bot-authored entries only — quotes by humans never seed
+//     suppression), same machinery as gate-integrity.
 //
 // Pure function tests: no GitHub access, no DB.
 
@@ -85,7 +86,7 @@ describe("varFindings", () => {
     const prev = { DEPLOY_ENABLED: SHA_A, GONE: SHA_B };
     const next = { DEPLOY_ENABLED: SHA_B, NEW: SHA_C };
     const prod = varFindings(prev, next);
-    const drill = varFindings(prev, next, { drill: true });
+    const drill = varFindings(prev, next, "", { drill: true });
     for (const f of drill) {
       expect(f.fingerprint).toBe(sha256hex(`drill|var|${f.name}|${f.change}|${f.from ?? ""}|${f.to ?? ""}`));
     }
@@ -97,7 +98,7 @@ describe("varFindings", () => {
   });
 
   it("THE burn scenario: a reported drill marker does not suppress the later real alert", () => {
-    const drillFp = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, { drill: true })[0].fingerprint;
+    const drillFp = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, "", { drill: true })[0].fingerprint;
     const markers = collectMarkers([`<!-- watchdog-fp=${drillFp} -->`]);
     const realFinding = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B })[0];
     expect(selectNewFindings(markers, [realFinding])).toHaveLength(1);
@@ -200,26 +201,41 @@ describe("billingFindings", () => {
   });
 
   it("alerts when the canary degrades: stale schedules or startup failures", () => {
-    const stale = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 10 * 60 * 60 * 1000 } });
+    // 24h threshold (THI-2287): GitHub schedule events materialize at ~2-3/day
+    // on the */30 cron (observed quiet gaps median ~8.8h, max 13.8h), so 10h
+    // is healthy and only >24h without ANY successful run alerts.
+    const stale = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 25 * 60 * 60 * 1000 } });
     const stuck = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, startupFailures: 3 } });
     expect(stale[0]).toMatchObject({ kind: "actions-liveness", gateStale: true, startupFailures: 0 });
     expect(stuck[0]).toMatchObject({ kind: "actions-liveness", startupFailures: 3 });
   });
 
+  it("stays silent on a 10h no-success gap — healthy under the 24h threshold (THI-2287)", () => {
+    expect(billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 10 * 60 * 60 * 1000 } })).toHaveLength(0);
+  });
+
   it("re-alerts on a later day for a persistent condition (windowKey in fingerprint)", () => {
-    const day1 = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 10 * 60 * 60 * 1000 } });
-    const day2 = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 10 * 60 * 60 * 1000, windowKey: "2026-12-02" } });
+    const day1 = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 25 * 60 * 60 * 1000 } });
+    const day2 = billingFindings({ billingStatus: "unconfigured", billingJson: null, drill: false, canary: { ...canary, gateAgeMs: 25 * 60 * 60 * 1000, windowKey: "2026-12-02" } });
     expect(day1[0].fingerprint).not.toBe(day2[0].fingerprint);
   });
 });
 
 describe("dedup machinery", () => {
-  it("collectMarkers/selectNewFindings suppress already-reported fingerprints", () => {
+  const BOT = { login: "github-actions[bot]", type: "Bot" };
+  const HUMAN = { login: "triage-human", type: "User" };
+
+  it("collectMarkers/selectNewFindings suppress already-reported fingerprints (bot-authored markers only)", () => {
     const findings = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B });
-    const markers = collectMarkers([`body text\n<!-- watchdog-fp=${findings[0].fingerprint} -->`]);
+    const fp = findings[0].fingerprint;
+    // bot-authored entries seed suppression
+    const markers = collectMarkers([{ author: BOT, text: `body text\n<!-- watchdog-fp=${fp} -->` }]);
     expect(selectNewFindings(markers, findings)).toHaveLength(0);
     const other = varFindings({ WEB_DEPLOY_ENABLED: SHA_A }, { WEB_DEPLOY_ENABLED: SHA_B });
     expect(selectNewFindings(markers, other)).toHaveLength(1);
+    // markers pasted/quoted by anyone else never seed suppression
+    const quoted = collectMarkers([{ author: HUMAN, text: `quoted receipt\n<!-- watchdog-fp=${fp} -->` }]);
+    expect(selectNewFindings(quoted, findings)).toHaveLength(1);
   });
 });
 
