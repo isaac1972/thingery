@@ -12,6 +12,8 @@ import { runSweeps } from "../src/orders-sweep.js";
 import { confirmReceipt } from "../src/fulfillment.js";
 import { orderFlowConfig, type OrderFlowConfig } from "../src/config.js";
 import { applyTransition, type PaymentMode } from "../src/orders.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -97,6 +99,10 @@ function fakeStripe(opts: {
         refundAmounts.push((a as { amount?: number }).amount);
         return { id: `re_${n}` };
       },
+    },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: `re_${n}` }] } }),
     },
     transfers: {
       create: async (a: unknown, o: unknown) => {
@@ -430,6 +436,102 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     expect(log).toHaveBeenCalledWith(
       expect.stringContaining(`[payout] order ${seed1.orderId}: FX settlement accepted bt=2277 eur derived=2277 for charge=1899 gbp`),
     );
+  });
+
+  // --- THI-1660 (security review THI-1650): deterministic race arms -------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch rule 6 uses) on its own
+   *  connection, mid-flight of a payout writer. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        cfg,
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Wrap the fake's transfers.create so `hook` runs mid-flight — a
+   *  deterministic stand-in for the webhook-vs-payout interleaving (the
+   *  lost verdict lands after the transition to payout_pending commits but
+   *  before the transfer_id write). */
+  function wrapTransferRace(client: Stripe, hook: () => Promise<void>): Stripe {
+    const inner = (client as unknown as { transfers: Record<string, unknown> }).transfers;
+    const create = inner.create as (a: unknown, o: unknown) => Promise<unknown>;
+    return {
+      ...client,
+      transfers: { ...inner, create: async (a: unknown, o: unknown) => { await hook(); return create(a, o); } },
+    } as unknown as Stripe;
+  }
+
+  it("THI-1660 (a): rule-4 transfer racing a lost verdict — transfer_id write refused, reversal recorded (no orphan transfer)", async () => {
+    const seed1 = await seed("stripe");
+    // The lost verdict lands while rule 4's transfer is in flight: after the
+    // dispute_window_elapsed transition commits, before the transfer_id write.
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, () => deliverLostVerdict(seed1.orderId, `pi_${n}`)));
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T16", tracker_id: "trk_16" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_16" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_16" } }); // → delivered
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("refunded"); // verdict won the interleaving
+    expect(o.transfer_id).toBeNull(); // guarded write refused — no orphan transfer_id on a refunded order
+    // Immediate reversal with the per-order Stripe idempotency key.
+    expect(calls.some((c) => c.startsWith(`reversal:reversal:${seed1.orderId}:`))).toBeTruthy();
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${seed1.orderId}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record via the reversal core — never an unrecorded transfer
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].s).toBe("reversed"); // rule 11 sees a closed debt, not retry fodder
+  });
+
+  it("THI-1660: transfer_paid (#20) winning the race keeps the payout — transfer_id recorded on paid_out, never reversed", async () => {
+    const seed1 = await seed("stripe");
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, async () => {
+      // #20 transfer_paid wins the interleaving: a legitimate payout. The
+      // guarded write must still record the id on the paid_out row (pre-THI-1660
+      // behaviour) — reversing here would claw back money the seller kept.
+      await applyTransition({ orderId: seed1.orderId, trigger: "transfer_paid", actor: { type: "stripe", id: "evt_tp" } });
+    }));
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T17", tracker_id: "trk_17" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_17" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_17" } }); // → delivered
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("paid_out");
+    expect(o.transfer_id).toBeTruthy(); // recorded, not refused
+    expect(calls.some((c) => c.startsWith("reversal:"))).toBe(false); // never reversed
+    const rev = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].reversal).toBeNull();
   });
 
   it("rule 4: transfer failure stays payout_pending with a payout_attempt_failed event, then retries", async () => {
