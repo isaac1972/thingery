@@ -44,6 +44,19 @@ export function envValue(name: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** Comma-separated ISO-4217 currency allowlist (LABEL_NON_EUR_CURRENCIES,
+ *  e.g. "GBP"). Tokens must be exactly three letters; junk is dropped.
+ *  Empty/absent → [] = the EUR-only default (fail-closed). */
+function parseCurrencyList(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  const out: string[] = [];
+  for (const token of raw.split(",")) {
+    const cur = token.trim().toUpperCase();
+    if (/^[A-Z]{3}$/.test(cur) && !out.includes(cur)) out.push(cur);
+  }
+  return out;
+}
+
 /** Positive-integer env with a spec default; malformed values fall back. */
 export function envInt(name: string, fallback: number): number {
   const raw = envValue(name);
@@ -86,6 +99,16 @@ export interface OrderFlowConfig {
   // self-hosters keep exactly today's behavior (off-platform mode stays a
   // core capability; the public repo stays green with the flag off).
   cardOnlyMode: boolean;
+  // THI-2294 SB-1 (seller-balance spec §S1/§S10): `dashboard: none` account
+  // creation + manual payouts behind a deployment flag — same posture as
+  // cardOnlyMode: OFF in code and the default NEVER flips (O5); activation
+  // is deployment env only. Flag off ⇒ byte-identical account creation and
+  // no balance_settings calls (self-hosters unaffected).
+  sellerManualPayouts: boolean;
+  // Holding-limit payout config (§S4, SB-1). Parsed + boot-validated (F5,
+  // dimensional per RA6) ONLY when sellerManualPayouts is on; inert under
+  // the flag — see payoutConfig().
+  payout: PayoutConfig;
   /** D4: seller payout countries allowed to sell natively under card-only
    *  mode (SELLER_COUNTRY_ALLOWLIST, comma-separated ISO 3166-1 alpha-2).
    *  null = no country restriction (env unset/empty). Parsed fail-closed:
@@ -140,6 +163,11 @@ export interface OrderFlowConfig {
   // Off by default: a label is bought only against shipping the buyer paid. "true"
   // lets sellers also buy labels the deployment pays for (flat and off-platform orders).
   labelAllowOperatorFunded: boolean;
+  // Extra currencies (beyond the EUR base) the FLAT label path may select, from
+  // LABEL_NON_EUR_CURRENCIES (comma-separated ISO codes, e.g. "GBP"). Empty
+  // (default) = EUR-only, byte-identical behavior. Active only while Stripe
+  // runs in test mode — the gate auto-closes in live mode (see fulfillment.ts).
+  labelNonEurCurrencies: string[];
   // Buyer-paid shipping (spec docs/specs/buyer-paid-shipping.md §2, data
   // model). SHIPPING_QUOTE_TIMEOUT_MS bounds the order-time EasyPost quote
   // call with an AbortSignal — a hanging provider must never hold the
@@ -155,6 +183,162 @@ export interface OrderFlowConfig {
   // unset fields mean "no fallback", never an empty string on the wire.
   shippingSenderEmail: string | undefined;
   shippingSenderPhone: string | undefined;
+}
+
+// --- Holding-limit payout config (seller-balance spec THI-2294 §S4, SB-1) ---
+
+/** Stripe manual-payouts per-country period table (docs.stripe.com/connect/
+ *  manual-payouts; spec §S4/O3): the platform MUST pay out funds within this
+ *  many days per connected-account country. Thailand is the documented short
+ *  outlier (10 days), the US the long one (2 years); every other country
+ *  carries the 90-day default. Exported for tests + the SB-6 sweep. */
+export const STRIPE_PAYOUT_PERIOD_DAYS: Readonly<Record<string, number>> = { TH: 10, US: 730 };
+/** The "all other countries" period (the documented default). */
+export const STRIPE_PAYOUT_PERIOD_DEFAULT_DAYS = 90;
+
+/** Holding-limit payout configuration, all env-derived (spec §S4). Read and
+ *  validated ONLY when SELLER_MANUAL_PAYOUTS is on — every value is inert
+ *  under the flag (self-hosters keep byte-identical behavior, O5). */
+export interface PayoutConfig {
+  holdingLimitDays: number;    // PAYOUT_HOLDING_LIMIT_DAYS (default 90)
+  autoTransferDays: number;    // PAYOUT_AUTO_TRANSFER_DAYS (default 75)
+  limitWarnDays: number;       // PAYOUT_LIMIT_WARN_DAYS (default 82 = limit − 8d)
+  bankChangeHoldHours: number; // PAYOUT_BANK_CHANGE_HOLD_HOURS (default 72)
+  reauthWindowMinutes: number; // PAYOUT_REAUTH_WINDOW_MINUTES (default 15)
+  // EUR amount, decimals allowed; 0 = no manual minimum at launch (owner
+  // decision 2026-12-01 16:41 — §S5). RA6: validated in its OWN unit at
+  // parse time (non-negative), never against the day chain.
+  manualMinEur: number;        // PAYOUT_MANUAL_MIN_EUR (default 0 = off)
+  settleBufferDays: number;    // PAYOUT_SETTLE_BUFFER_DAYS (default 2)
+  escalationDays: number;      // PAYOUT_ESCALATION_DAYS (default 7)
+  /** F5: false when any boot-time predicate fails — the holding-limit sweep
+   *  (SB-6) reads this and stays off. Fail closed: a misconfigured sweep
+   *  never runs, never a silently-too-late auto-transfer. */
+  sweepEnabled: boolean;
+  /** The failed predicates (one entry each), logged at boot. */
+  violations: string[];
+}
+
+/** F5 boot-time predicates (seller-balance spec §S4, dimensional per RA6,
+ *  THI-2343): each comparison stays inside one unit — days vs days. The EUR
+ *  manual minimum is NOT validated here (RA6: the rev-5 failure compared a
+ *  EUR amount against day counts and silently disabled the sweep); it is a
+ *  separate parse-time unit in payoutConfig(). Returns the violated
+ *  predicates; an empty list means the sweep may run. */
+export function payoutConfigViolations(
+  cfg: Pick<PayoutConfig, "holdingLimitDays" | "autoTransferDays" | "limitWarnDays" | "bankChangeHoldHours" | "settleBufferDays">,
+  sellerCountryAllowlist: ReadonlySet<string> | null,
+): string[] {
+  const v: string[] = [];
+  // Day chain (days vs days): AUTO < WARN < HOLDING, strictly increasing.
+  if (!(cfg.autoTransferDays < cfg.limitWarnDays && cfg.limitWarnDays < cfg.holdingLimitDays)) {
+    v.push(
+      `PAYOUT day chain violated (days vs days): PAYOUT_AUTO_TRANSFER_DAYS (${cfg.autoTransferDays}) < ` +
+      `PAYOUT_LIMIT_WARN_DAYS (${cfg.limitWarnDays}) < PAYOUT_HOLDING_LIMIT_DAYS (${cfg.holdingLimitDays}) must all hold.`,
+    );
+  }
+  // Country bound (days vs days): the holding limit must never exceed the
+  // shortest Stripe payout period among the deployment's allowlisted seller
+  // countries — a longer limit would pay out past that country's mandated
+  // period. Unrestricted deployments (no allowlist) are held to the 90-day
+  // documented default; open question 3: "default 90 stands unless a covered
+  // country is shorter".
+  const shortest = sellerCountryAllowlist && sellerCountryAllowlist.size > 0
+    ? Math.min(...[...sellerCountryAllowlist].map((c) => STRIPE_PAYOUT_PERIOD_DAYS[c] ?? STRIPE_PAYOUT_PERIOD_DEFAULT_DAYS))
+    : STRIPE_PAYOUT_PERIOD_DEFAULT_DAYS;
+  if (cfg.holdingLimitDays > shortest) {
+    v.push(
+      `PAYOUT_HOLDING_LIMIT_DAYS (${cfg.holdingLimitDays}) exceeds the shortest Stripe manual-payout period ` +
+      `among the deployment's seller countries (${shortest} days) — funds would sit past Stripe's mandated ` +
+      "payout period. Set PAYOUT_HOLDING_LIMIT_DAYS within it (or fix SELLER_COUNTRY_ALLOWLIST).",
+    );
+  }
+  // Early-trigger invariant (N3, days vs days): one full bank-change hold
+  // plus the settlement buffer must fit between the auto-transfer trigger
+  // and the holding period, so a 72h hold can never push a payout past the
+  // Stripe deadline (defaults: 90 − 3 − 2 = 85 ≥ 75).
+  const latestSafeTrigger = cfg.holdingLimitDays - cfg.bankChangeHoldHours / 24 - cfg.settleBufferDays;
+  if (cfg.autoTransferDays > latestSafeTrigger) {
+    v.push(
+      `PAYOUT early-trigger invariant violated (days vs days): PAYOUT_AUTO_TRANSFER_DAYS (${cfg.autoTransferDays}) > ` +
+      `HOLDING − BANK_CHANGE_HOLD_HOURS/24 − SETTLE_BUFFER_DAYS (${cfg.holdingLimitDays} − ${cfg.bankChangeHoldHours}/24 − ` +
+      `${cfg.settleBufferDays} = ${latestSafeTrigger}) — a bank-change hold plus settlement buffer must fit ` +
+      "between the auto-transfer trigger and the Stripe period.",
+    );
+  }
+  return v;
+}
+
+/** Defaults object; also the INERT value used when the flag is off (§S10:
+ *  flag-off deployments never parse or validate these env vars — stray
+ *  PAYOUT_* values neither throw nor change behavior). */
+export function defaultPayoutConfig(): PayoutConfig {
+  return {
+    holdingLimitDays: 90,
+    autoTransferDays: 75,
+    limitWarnDays: 82,
+    bankChangeHoldHours: 72,
+    reauthWindowMinutes: 15,
+    manualMinEur: 0,
+    settleBufferDays: 2,
+    escalationDays: 7,
+    sweepEnabled: false,
+    violations: [],
+  };
+}
+
+/** Parse + boot-validate the holding-limit payout config (SB-1, spec §S4).
+ *  The caller gates this on the SELLER_MANUAL_PAYOUTS flag — under the flag
+ *  a nonsensical money-path config is a deployment error, so: a negative
+ *  (or non-numeric) PAYOUT_MANUAL_MIN_EUR THROWS (fails boot; RA6's own
+ *  unit, separate from the day chain), and any F5 predicate violation is
+ *  returned in `violations` with `sweepEnabled: false` (fail closed).
+ *  Malformed numeric day values fall back to the spec default (envInt rule)
+ *  and are then caught by the predicates. */
+export function payoutConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  sellerCountryAllowlist: ReadonlySet<string> | null = null,
+): PayoutConfig {
+  const value = (name: string): string | undefined => {
+    const raw = env[name];
+    if (raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  };
+  const int = (name: string, fallback: number): number => {
+    const raw = value(name);
+    if (raw === undefined) return fallback;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
+  };
+  const cfg: PayoutConfig = {
+    ...defaultPayoutConfig(),
+    holdingLimitDays: int("PAYOUT_HOLDING_LIMIT_DAYS", 90),
+    autoTransferDays: int("PAYOUT_AUTO_TRANSFER_DAYS", 75),
+    limitWarnDays: int("PAYOUT_LIMIT_WARN_DAYS", 82),
+    bankChangeHoldHours: int("PAYOUT_BANK_CHANGE_HOLD_HOURS", 72),
+    reauthWindowMinutes: int("PAYOUT_REAUTH_WINDOW_MINUTES", 15),
+    settleBufferDays: int("PAYOUT_SETTLE_BUFFER_DAYS", 2),
+    escalationDays: int("PAYOUT_ESCALATION_DAYS", 7),
+  };
+  // RA6: the EUR minimum is its own validation unit — parse-time, ≥ 0,
+  // never compared against any day count. A negative value fails the boot
+  // outright (fail closed on a money path), matching the spec's "a negative
+  // minimum fails boot".
+  const minRaw = value("PAYOUT_MANUAL_MIN_EUR");
+  if (minRaw !== undefined) {
+    const n = Number(minRaw);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(
+        `[config] PAYOUT_MANUAL_MIN_EUR=${JSON.stringify(minRaw)} is invalid (expected a non-negative EUR amount, ` +
+          "0 = no minimum at launch) — refusing to boot the seller-balance money path (fail closed, F5/RA6).",
+      );
+    }
+    cfg.manualMinEur = n;
+  }
+  cfg.violations = payoutConfigViolations(cfg, sellerCountryAllowlist);
+  cfg.sweepEnabled = cfg.violations.length === 0;
+  return cfg;
 }
 
 function stripeModeFor(key: string | undefined): StripeMode | null {
@@ -184,6 +368,10 @@ export function orderFlowConfig(): OrderFlowConfig {
   // (free_item_not_orderable). Existing off_platform orders are untouched —
   // the gate is at creation only.
   const cardOnlyMode = ["1", "true"].includes((envValue("CARD_ONLY_MODE") ?? "").toLowerCase());
+  // THI-2294 SB-1: SELLER_MANUAL_PAYOUTS follows the CARD_ONLY_MODE pattern
+  // (spec §S10, O5): 1/true case-insensitive, everything else — including
+  // unset and empty (F1) — is OFF. The code default never flips.
+  const sellerManualPayouts = ["1", "true"].includes((envValue("SELLER_MANUAL_PAYOUTS") ?? "").toLowerCase());
   // SELLER_COUNTRY_ALLOWLIST (D4): comma-separated ISO 3166-1 alpha-2 payout
   // countries allowed to sell natively under card-only mode; unset/empty ⇒
   // no country restriction. Fail-closed parsing: entries are normalized
@@ -210,6 +398,15 @@ export function orderFlowConfig(): OrderFlowConfig {
         "[config] SELLER_COUNTRY_ALLOWLIST is set but contains no valid ISO 3166-1 alpha-2 code — " +
           "with CARD_ONLY_MODE on, NO seller country is orderable (fail-closed). Fix the list to re-enable.",
       );
+    }
+  }
+  // THI-2294 SB-1: holding-limit payout config is read + boot-validated only
+  // under the flag — inert (never throws) when off, so flag-off deployments
+  // keep byte-identical behavior even with stray PAYOUT_* values in env.
+  const payout = sellerManualPayouts ? payoutConfig(process.env, sellerCountryAllowlist) : defaultPayoutConfig();
+  if (sellerManualPayouts) {
+    for (const violation of payout.violations) {
+      console.error(`[config] ${violation} Holding-limit sweep DISABLED at boot (fail closed, F5).`);
     }
   }
   const stripeEventDestinationSecret = envValue("STRIPE_EVENT_DESTINATION_SECRET");
@@ -293,6 +490,8 @@ export function orderFlowConfig(): OrderFlowConfig {
     stripeEventDestinationSecretPrevious:
       stripeEventDestinationSecret !== undefined ? stripeEventDestinationSecretPrevious : undefined,
     cardOnlyMode,
+    sellerManualPayouts,
+    payout,
     sellerCountryAllowlist,
     shippingProvider,
     shippingEnabled: shippingSelectionValid && shippingApiKey !== undefined,
@@ -319,6 +518,7 @@ export function orderFlowConfig(): OrderFlowConfig {
     labelMaxCostCents: envInt("LABEL_MAX_COST_CENTS", 3000),
     labelDailyBudgetCents: envNonNegativeInt("LABEL_DAILY_BUDGET_CENTS", 20000),
     labelAllowOperatorFunded: envValue("LABEL_ALLOW_OPERATOR_FUNDED") === "true",
+    labelNonEurCurrencies: parseCurrencyList(envValue("LABEL_NON_EUR_CURRENCIES")),
     shippingQuoteTimeoutMs: envInt("SHIPPING_QUOTE_TIMEOUT_MS", 5000),
     shippingQuoteEstimateTtlMinutes: envInt("SHIPPING_QUOTE_ESTIMATE_TTL_MINUTES", 15),
     shippingSenderEmail: envValue("SHIPPING_SENDER_EMAIL"),
@@ -437,6 +637,11 @@ export function notifyConfig(env: NodeJS.ProcessEnv = process.env): NotifyConfig
 export function logConfigBootReport(cfg: OrderFlowConfig = orderFlowConfig()): OrderFlowConfig {
   if (cfg.stripePaymentsEnabled) {
     console.log(`[config] Stripe payments enabled (${cfg.stripeMode} mode)`);
+  if (cfg.labelNonEurCurrencies.length > 0) {
+    console.log(
+      `[config] Flat-path non-EUR label rates allowed (${cfg.labelNonEurCurrencies.join(", ")}) — inactive unless Stripe runs in test mode`,
+    );
+  }
     if (!cfg.stripeWebhookReady) {
       console.error(
         "[config] STRIPE_SECRET_KEY is set but STRIPE_WEBHOOK_SECRET is unset — " +
@@ -470,6 +675,21 @@ export function logConfigBootReport(cfg: OrderFlowConfig = orderFlowConfig()): O
         "destination and set its secret (docs/deploy-vps.md §5.3). Legacy v1 sellers " +
         "are unaffected.",
     );
+  }
+  if (cfg.sellerManualPayouts) {
+    console.log(
+      `[config] SELLER_MANUAL_PAYOUTS on — new seller accounts are created dashboard:none with a manual ` +
+        `payout schedule; holding-limit sweep ${cfg.payout.sweepEnabled ? "ENABLED" : "DISABLED (fail closed, F5)"} ` +
+        `(holding ${cfg.payout.holdingLimitDays}d, auto-transfer ${cfg.payout.autoTransferDays}d, warn ${cfg.payout.limitWarnDays}d, ` +
+        `manual minimum EUR ${cfg.payout.manualMinEur}).`,
+    );
+    if (!cfg.sellerCountryAllowlist) {
+      console.error(
+        `[config] SELLER_MANUAL_PAYOUTS on without SELLER_COUNTRY_ALLOWLIST — the F5 country check holds the ` +
+          `holding limit to Stripe's ${STRIPE_PAYOUT_PERIOD_DEFAULT_DAYS}-day default period only; set the allowlist ` +
+          "for an exact per-country bound (Thailand is documented at 10 days).",
+      );
+    }
   }
   if (cfg.shippingEnabled && !cfg.carrierWebhookReady) {
     console.error(

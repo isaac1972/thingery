@@ -216,27 +216,53 @@ export interface RefundOrder {
 }
 
 /**
- * Seller payout = the FULL gross base (item + shipping). The Stripe
- * processing fee on the buyer's charge is covered by the platform (owner
- * decision 2026-11-30, THI-2130; spec
- * docs/specs/platform-covered-stripe-fees.md; ADR 0003 amendment 2 —
- * supersedes the THI-374 seller-borne netting). The balance transaction is
- * still read and invariant-checked: it is the settlement source of truth
- * proving that the transfer's source_transaction (A5) is bound to THIS
- * order's charge, and it is fixed once the charge settles, so repeated
- * attempts under the same payout:{order_id} idempotency key carry identical
- * params (F3 stays sound; drift can only produce an idempotency_error,
- * never a second or different transfer).
+ * Seller payout = the FULL gross base (item + shipping), transferred in the
+ * charge's SETTLEMENT currency (A1). The Stripe processing fee on the
+ * buyer's charge is covered by the platform (owner decision 2026-11-30,
+ * THI-2130; spec docs/specs/platform-covered-stripe-fees.md; ADR 0003
+ * amendment 2 — supersedes the THI-374 seller-borne netting). The balance
+ * transaction is still read and invariant-checked: it is the settlement
+ * source of truth proving that the transfer's source_transaction (A5) is
+ * bound to THIS order's charge, and it is fixed once the charge settles, so
+ * repeated attempts under the same payout:{order_id} idempotency key carry
+ * identical params (F3 stays sound; drift can only produce an
+ * idempotency_error, never a second or different transfer).
+ *
+ * A1 money model (spec THI-2467 §7 rev e48920e3; probe THI-2473): Stripe
+ * settles the buyer's card presentment against the platform balance in the
+ * settlement currency, which need not equal the order currency — probe-confirmed
+ * live behaviour: a presentment-currency source_transaction transfer is
+ * rejected 400, while transferring the settled balance-transaction amount in
+ * the settlement currency succeeds. So:
+ *
+ * - Same-currency settlement (bt.currency = order currency, today the
+ *   universal path): the seller receives payoutBaseCents unchanged and the
+ *   transfer params are byte-identical to the pre-A1 snapshot (THI-2471 F2).
+ * - FX settlement (bt.currency ≠ order currency): the seller receives a
+ *   deterministic derived amount — round(gross × bt.amount / charge total),
+ *   the pro-rata share of what the charge actually settled for in the
+ *   settlement currency. Inputs are fixed once the charge settles, so the
+ *   derived amount is deterministic and idempotent replays carry identical
+ *   params. This is a deliberate deviation from "seller receives
+ *   payoutBaseCents" under FX settlement, limited to the F3-evidence scope:
+ *   P1-proven for GBP→EUR at current rates; other pairs rely on the same
+ *   fail-closed retry + rule-7 alerting — never generalized (THI-2471 F3).
  *
  * Fails closed on ANY unknown — missing payment intent, non-succeeded or
- * unexpanded charge, missing/unexpanded balance transaction, currency or
- * amount mismatch, or a base below 1 cent — so the order stays payout_pending
- * for the sweep retry + rule-7 alert (§6.6). It never guesses: transferring
- * against an unverified charge would silently move money on the wrong base
- * (Security review THI-375: fail-securely).
+ * unexpanded charge, presentment currency/amount mismatch, a balance
+ * transaction structurally bound to another charge, a same-currency amount
+ * mismatch, a settlement amount below 1 cent, or a base below 1 cent — so
+ * the order stays payout_pending for the sweep retry + rule-7 alert (§6.6).
+ * It never guesses: transferring against an unverified charge would
+ * silently move money on the wrong base (Security review THI-375:
+ * fail-securely).
  */
 export interface SellerNetTransfer {
   amountCents: number;
+  /** The SETTLEMENT currency of the transfer (A1): the balance transaction's
+   *  currency — the order currency under same-currency settlement, the FX
+   *  settlement currency Stripe actually credited under FX settlement. */
+  currency: string;
   /** The PaymentIntent's latest succeeded charge (A5) — passed as the
    *  transfer's source_transaction so the payout is tied to that charge's
    *  funds rather than the platform's available balance. */
@@ -259,22 +285,77 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
   if (!bt) throw new Error(`payout_netting_unavailable: no balance transaction on charge ${charge.id}`);
   const gross = payoutBaseCents(order);
   const chargeTotal = chargeTotalCents(order);
-  // THI-375 R1 / buyer-paid-shipping §4 rule 1: the balance transaction must
-  // BE this order's charge — the buyer's full charge, which in quote mode
-  // includes the label line. A mismatch (dashboard manipulation, partial
-  // capture, cross-currency settlement) fails closed; netting against the
-  // wrong base could over- or under-pay the seller.
-  if (bt.currency !== order.currency.toLowerCase() || bt.amount !== chargeTotal) {
+  const presentment = order.currency.toLowerCase();
+  // A1 presentment exactness (spec THI-2467 §7 step 5): the charge must be
+  // this order's currency for this order's full total (item + shipping + the
+  // quote-mode label line). A dashboard manipulation or partial capture would
+  // silently skew the derived FX amount, so it fails closed before any
+  // settlement math. (This generalizes the THI-375 R1 invariant from the
+  // balance transaction to the charge itself — the balance transaction check
+  // moves to the settlement step below.)
+  if (charge.currency !== presentment || charge.amount !== chargeTotal) {
     throw new Error(
-      `payout_charge_mismatch: balance transaction ${bt.amount} ${bt.currency} ≠ charge ${chargeTotal} ${order.currency.toLowerCase()}`,
+      `payout_charge_mismatch: charge ${charge.id} presented ${charge.amount} ${charge.currency} ≠ order total ${chargeTotal} ${presentment}`,
     );
   }
-  // THI-2130: the seller receives the FULL base — no fee share, no netting.
-  // The platform absorbs bt.fee (funded by the buyer-protection fee pool,
-  // THI-1782); the fee's size is irrelevant to the amount, so the transfer
-  // is deterministic and retries carry identical params.
+  // A1 structural settlement binding (spec §7 step 6; THI-2471 note N3,
+  // probe THI-2473 confirmed `source` present-and-matching): the balance
+  // transaction must NAME this charge as its source. A string source bound
+  // to another charge fails closed — that transaction settles someone
+  // else's charge and cannot prove the A5 source_transaction binding. An
+  // absent/null source skips the check (the SDK may omit or untype the
+  // field; presentment + settlement checks above still hold). The local
+  // `typeof … === "string"` narrow is deliberate — it also covers null
+  // without a non-null assertion.
+  if (typeof bt.source === "string" && bt.source !== charge.id) {
+    throw new Error(
+      `payout_charge_mismatch: balance transaction ${bt.id} is bound to source ${bt.source}, not this charge ${charge.id}`,
+    );
+  }
+  // A1 settlement amount (spec §7 step 7).
+  let amount: number;
+  if (bt.currency === presentment) {
+    // Same-currency settlement: the balance transaction must BE the charge
+    // (THI-375 R1 invariant; the error message stays byte-identical to the
+    // pre-A1 wording — N2 parser stability) and the seller receives the
+    // FULL gross base, exactly as before THI-2479 (THI-2130: no fee share,
+    // no netting; the platform absorbs bt.fee, funded by the
+    // buyer-protection fee pool, THI-1782).
+    if (bt.amount !== chargeTotal) {
+      throw new Error(
+        `payout_charge_mismatch: balance transaction ${bt.amount} ${bt.currency} ≠ charge ${chargeTotal} ${presentment}`,
+      );
+    }
+    amount = gross;
+  } else {
+    // FX settlement: the charge was presented in the order currency but
+    // settled for the platform balance in bt.currency. The seller receives
+    // the pro-rata settlement share, rounded half-up to whole cents —
+    // integer-exact well below 2^53 (all inputs are integer cents bounded
+    // by the charge). A sub-cent settlement (bt.amount 0 — F1) or a
+    // degenerate round-to-0 (F5) fails closed: transferring 0 would be
+    // rejected by Stripe anyway and a guessed minimum could move money on
+    // the wrong base.
+    if (bt.amount < 1) {
+      throw new Error(
+        `payout_netting_unavailable: settlement balance transaction ${bt.amount} ${bt.currency} on charge ${charge.id}`,
+      );
+    }
+    amount = Math.round((gross * bt.amount) / chargeTotal);
+    if (amount < 1) {
+      throw new Error(
+        `payout_netting_unavailable: settlement balance transaction ${bt.amount} ${bt.currency} on charge ${charge.id}`,
+      );
+    }
+    // N2: the FX path is the only one that logs — one structured line for
+    // the payout-verification runbook (docs/deploy-vps.md §5.3).
+    console.log(
+      `[payout] order ${order.id}: FX settlement accepted bt=${bt.amount} ${bt.currency} derived=${amount} for charge=${charge.amount} ${charge.currency} (presentment verified exact)`,
+    );
+  }
+  // THI-2130/THI-1013: a payout base below 1 cent has nothing to move.
   if (gross < 1) throw new Error(`payout_netting_unavailable: payout base ${gross}c`);
-  return { amountCents: gross, sourceChargeId: charge.id };
+  return { amountCents: amount, currency: bt.currency, sourceChargeId: charge.id };
 }
 
 /** B1-sibling (Security review THI-1013): a legal zero payout base — a
@@ -331,7 +412,7 @@ export async function createTransferForOrder(
   // THI-1681: net first, then the capability check, then move money — a
   // netting failure must surface before an onboarding-gap failure so the
   // operator sees the money-math problem, not the seller's KYC state.
-  const { amountCents, sourceChargeId } = await sellerNetTransfer(order, stripe);
+  const { amountCents, currency, sourceChargeId } = await sellerNetTransfer(order, stripe);
   await ensureTransferable(destination, stripe);
   // application_fee_amount is omitted → 0: the platform takes no cut (§6.1).
   // The Stripe processing fee is covered by the platform (THI-2130; ADR 0003
@@ -340,7 +421,13 @@ export async function createTransferForOrder(
   return stripe.transfers.create(
     {
       amount: amountCents,
-      currency: order.currency.toLowerCase(),
+      // A1 (spec THI-2467 §7 step 9): the transfer moves in the SETTLEMENT
+      // currency the source charge's balance transaction credits. Under
+      // same-currency settlement that equals order.currency.toLowerCase()
+      // byte-for-byte (the pre-A1 snapshot); under FX settlement it is
+      // bt.currency — a presentment-currency source_transaction transfer is
+      // rejected by Stripe (probe THI-2473: 400).
+      currency,
       destination,
       // A5 (spec docs/specs/thi1611-payments-card-only.md §A5): tie the
       // transfer to the buyer's charge instead of the platform's available
@@ -518,6 +605,54 @@ export class PayoutSetupEmailRequiredError extends Error {
   }
 }
 
+/** THI-2294 SB-1 (seller-balance spec §S1): the manual payout schedule could
+ *  not be set/confirmed on a flag-on (SELLER_MANUAL_PAYOUTS) account. The
+ *  account is treated as NOT activation-ready — the activation/session
+ *  surfaces refuse until the schedule is confirmed manual (SB-2's flip gate
+ *  and SB-3's endpoints re-assert). Fail closed: money must never sit on a
+ *  Stripe-default (auto-sweeping) schedule under manual-payouts mode. */
+export class PayoutScheduleNotManualError extends Error {
+  constructor(
+    readonly stripeAccountId: string,
+    detail: string,
+    options?: { cause?: unknown },
+  ) {
+    super(`payout schedule not confirmed manual for ${stripeAccountId}: ${detail}`, options);
+    this.name = "PayoutScheduleNotManualError";
+  }
+}
+
+/** Set the payout schedule to manual via /v1/balance_settings (probe-accepted
+ *  for `dashboard: none`; seller-balance spec §S1, SB-1). Confirms the
+ *  RESPONSE reads interval=manual — an accepted-but-unapplied call must
+ *  never pass. Throws PayoutScheduleNotManualError on failure: the account
+ *  is not activation-ready, never a silently auto-sweeping balance. */
+export async function setManualPayoutSchedule(
+  accountId: string,
+  stripe: Stripe = getStripe() ?? undefined!,
+): Promise<void> {
+  let settings: Stripe.BalanceSettings;
+  try {
+    settings = await stripe.balanceSettings.update(
+      { payments: { payouts: { schedule: { interval: "manual" } } } },
+      { stripeAccount: accountId },
+    );
+  } catch (e) {
+    throw new PayoutScheduleNotManualError(
+      accountId,
+      `balance_settings update failed: ${(e as Error).message}`,
+      { cause: e },
+    );
+  }
+  const interval = settings.payments?.payouts?.schedule?.interval;
+  if (interval !== "manual") {
+    throw new PayoutScheduleNotManualError(
+      accountId,
+      `schedule interval reads ${JSON.stringify(interval ?? null)} after update`,
+    );
+  }
+}
+
 /** The seller's payout country for account creation: their most relevant
  *  address country (default first, then most recently used), else the
  *  platform country (EE). Prefill only — Stripe's hosted onboarding collects
@@ -592,9 +727,17 @@ export async function getOrCreateStripeAccount(
   // seller's country (v1 sent none and Stripe defaulted it to the platform's
   // Estonia). include keeps identity + recipient state in the create response
   // so the arbitration loser is fully described in logs.
+  // THI-2294 SB-1 (seller-balance spec §S1/§S10): under the deployment flag
+  // new accounts are `dashboard: "none"` — no Stripe login, ever; Thingery
+  // collects requirements on its own page. The v2 recipient shape is
+  // otherwise identical to the express one (country prefill, contact_email,
+  // seller metadata, platform-collected fees/losses,
+  // stripe_balance.stripe_transfers — the probe-accepted shape). Flag off ⇒
+  // byte-identical params (O5: the code default never flips).
+  const manualPayouts = orderFlowConfig().sellerManualPayouts;
   const country = (await payoutCountryFor(sellerId)) ?? "EE";
   const account = await stripe.v2.core.accounts.create({
-    dashboard: "express",
+    dashboard: manualPayouts ? "none" : "express",
     identity: { country },
     contact_email: email,
     metadata: { seller_id: sellerId },
@@ -608,7 +751,17 @@ export async function getOrCreateStripeAccount(
     "UPDATE sellers SET stripe_account_id = $2 WHERE id = $1 AND stripe_account_id IS NULL",
     [sellerId, account.id],
   );
-  if (won.rowCount === 1) return account.id;
+  if (won.rowCount === 1) {
+    if (manualPayouts) {
+      // §S1, load-bearing: without a manual schedule Stripe's default
+      // schedule could sweep the balance on its own timing — the
+      // whole-balance/holding-limit model (§S4/S5) has no substrate. The id
+      // is stored FIRST (no orphan-account churn on retry) and a failure
+      // throws the explicit not-activation-ready error — fail closed.
+      await setManualPayoutSchedule(account.id, stripe);
+    }
+    return account.id;
+  }
   const reread = await pool.query<{ stripe_account_id: string | null }>(
     "SELECT stripe_account_id FROM sellers WHERE id = $1",
     [sellerId],
