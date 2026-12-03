@@ -502,7 +502,11 @@ export type ShippoValidateInput = Pick<
  * GET /v2/addresses/validate — the RAW validation response, mapped nowhere:
  * the adapter owns the 6-row outcome mapping (spec table) so the wire shape
  * has exactly one interpreter. The query carries street/city/zip/country
- * ONLY — never the name (data minimisation). Throws on network/HTTP
+ * ONLY, in the v2 field names — address_line_1/address_line_2/city_locality/
+ * postal_code/country_code — never the name (data minimisation). The v2
+ * endpoint 422s ("Field required") on the v1 spellings, so any regression
+ * here fails every validation (failure-open not_checked downstream).
+ * Recorded against the Shippo TEST API 2026-12-02. Throws on network/HTTP
  * problems; callers treat ANY throw as not_checked (failure-open).
  */
 export async function validateShippoAddressRaw(
@@ -511,11 +515,11 @@ export async function validateShippoAddressRaw(
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const params: Record<string, string> = {
-    street1: input.line1,
-    city: input.city,
-    zip_code: input.postalCode,
-    country: input.country,
+    address_line_1: input.line1,
+    city_locality: input.city,
+    postal_code: input.postalCode,
+    country_code: input.country,
   };
-  if (input.line2) params.street2 = input.line2;
+  if (input.line2) params.address_line_2 = input.line2;
   return shippoGetJson("/v2/addresses/validate", params, opts, "address validation", signal);
 }

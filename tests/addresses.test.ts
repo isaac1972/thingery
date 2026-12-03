@@ -288,11 +288,11 @@ function shippoValidateBody(result: {
     ...(result.recommended
       ? {
           recommended_address: {
-            street1: a.line1 ?? "Via Roma 1",
-            ...(a.line2 !== undefined ? { street2: a.line2 } : {}),
-            city: a.city ?? "Milano",
-            zip_code: a.postal_code ?? "20121",
-            country: a.country ?? "IT",
+            address_line_1: a.line1 ?? "Via Roma 1",
+            ...(a.line2 !== undefined ? { address_line_2: a.line2 } : {}),
+            city_locality: a.city ?? "Milano",
+            postal_code: a.postal_code ?? "20121",
+            country_code: a.country ?? "IT",
           },
         }
       : {}),
