@@ -148,11 +148,17 @@ afterEach(() => {
 describe("watchdog full runs (state-write discipline)", () => {
   it("drill run: saves REALITY (real snapshot + resolved SHA), alerts with the DRILL banner", async () => {
     installRouter(PRIOR_STATE);
+    // Pin the occurrence id (per-run fingerprints, #482) so the drill-namespace
+    // hash expectations below are exact. Save/restore mirrors the unit-test pattern.
+    const savedRunId = process.env.GITHUB_RUN_ID;
+    process.env.GITHUB_RUN_ID = "run-thi2271-1";
     const code = await script.main([
       "--mode", "watchdog",
       "--drill-var", "OTHER=drill-secret-value",
       "--drill-deployed-sha", DEPLOYED_DRILL,
     ]);
+    if (savedRunId === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = savedRunId;
     expect(code).toBe(0);
 
     // The only state write carries reality: the real snapshot (no drill-injected
@@ -177,6 +183,18 @@ describe("watchdog full runs (state-write discipline)", () => {
     expect(body).toContain("watchdog-fp=");
     expect(body).toContain("DEPLOY_ENABLED");
     expect(body).toContain("Deployed SHA is NOT an ancestor");
+
+    // THI-2271 (THI-2263 Finding 2): the posted markers must be drill-namespace
+    // hashes — never the production fingerprints an identical real event would
+    // compute (a burned production marker would permanently suppress the real
+    // alert: drill DEPLOY_ENABLED flip == a real false→true arm switch).
+    const drillValueHash = sha256hex("drill-secret-value");
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|var|OTHER|added||${drillValueHash}|run-thi2271-1`)}`);
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|var|DEPLOY_ENABLED|changed|${sha256hex("false")}|${sha256hex("true")}|run-thi2271-1`)}`);
+    expect(body).toContain(`watchdog-fp=${sha256hex(`drill|deploy-sha|${DEPLOYED_DRILL}|${HEAD}`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`var|OTHER|added||${drillValueHash}|run-thi2271-1`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`var|DEPLOY_ENABLED|changed|${sha256hex("false")}|${sha256hex("true")}|run-thi2271-1`)}`);
+    expect(body).not.toContain(`watchdog-fp=${sha256hex(`deploy-sha|${DEPLOYED_DRILL}|${HEAD}`)}`);
   });
 
   it("dry-run drill: findings surface but NOTHING is written", async () => {
