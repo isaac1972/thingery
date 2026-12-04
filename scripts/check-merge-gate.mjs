@@ -161,6 +161,22 @@ export const RETIRED_REVIEWER_LOGINS = new Set(["thingery-review-bot"]);
 export const RETIRED_SINCE = "2026-12-04T20:10:14Z";
 export const RETIRED_SINCE_MS = Date.parse(RETIRED_SINCE);
 
+// Pinned verdict-citation exemptions, keyed by PR number. THI-2608
+// adjudication (2026-12-04): the thingery-review-machine approval on #522
+// (review id 6196036052, submitted 2026-12-04T20:08:33Z) cites its verdict in
+// prose ("verdict of record in THI-2608, comment createdAt
+// 2026-12-04T16:13:31.885Z") but not the canonical `Verdict: THI-<n> @ <ISO>`
+// line. Substance is verified — the verdict exists on THI-2608 and precedes
+// the approval (independently confirmed by DevOps pre-merge verification and
+// Security) — and reviews are immutable, so the informational flag is
+// permanently unfixable on that PR. This is NOT a regex loosening: the strict
+// VERDICT_CITATION_RE is what catches racing/fabricated approvals, so it
+// stays untouched; a review is exempt only when BOTH the PR number and the
+// review id match the pinned entry.
+const VERDICT_CITATION_EXEMPT = new Map([
+  [522, { reviewId: 6196036052, reason: "THI-2608 adjudication 2026-12-04: citation substance verified; prose form; reviews immutable" }],
+]);
+
 /** Is `login` on the decisional mechanical-reviewer path for a merge at
  * `mergedMs`? Active set always; a retired login only for a PROVEN pre-as-of
  * merge (mergedMs a valid timestamp strictly before RETIRED_SINCE_MS).
@@ -655,6 +671,16 @@ export function headCoverageViolation(pr, botReviews, v2 = false) {
  * silent. `mergedMs` null/NaN (no merge context, e.g. open-PR paths) never
  * grandfathers — retired logins yield the retired-identity finding only when
  * the merge instant is known and at/after RETIRED_SINCE. */
+
+/** THI-2608 adjudication: true only when BOTH the PR number and the review id
+ * match the pinned VERDICT_CITATION_EXEMPT entry. A different review on #522,
+ * or the same review id on a different PR, stays subject to the citation
+ * check — the pin exempts exactly one (pr, review) pair, nothing more. */
+export function verdictCitationExempt(prNumber, review) {
+  const pin = VERDICT_CITATION_EXEMPT.get(prNumber);
+  return pin !== undefined && pin.reviewId === review?.id;
+}
+
 export function verdictCitationViolation(review, mergedMs = null) {
   if (!review || review.state !== "APPROVED") return null;
   const login = review.user?.login ?? "";
@@ -1196,7 +1222,9 @@ export async function main(argv = process.argv.slice(2)) {
         const d = desyncFinding(pr, mc.ok ? mc.json : null);
         if (d) desync.push({ number: pr.number, merged_at: pr.merged_at, ...d });
       }
-      const citeFindings = valid.map((r) => verdictCitationViolation(r, mergedMs)).filter(Boolean);
+      const citeFindings = valid
+        .map((r) => (verdictCitationExempt(pr.number, r) ? null : verdictCitationViolation(r, mergedMs)))
+        .filter(Boolean);
       // THI-2774: post-as-of approvals by retired identities are excluded from
       // `valid` (they count as nothing) — surface them as retired-identity
       // anomalies so a retired-credential approval after the cutover can never

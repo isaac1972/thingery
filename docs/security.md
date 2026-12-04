@@ -1091,6 +1091,21 @@ anyone can run it anytime.
    watch for typosquats when adding packages, and pin GitHub Actions to full SHAs
    (currently `appleboy/ssh-action@v1` is tag-pinned — tighten when touching deploy).
 
+**Automated detection — the weekly sweep (`deps-audit-sweep.yml`):** cadence item 2's
+manual weekly look is backed by a scheduled workflow that re-runs the exact CI gate
+command (`npm audit --omit=dev --audit-level=high`) against `main` every Monday 05:23 UTC
+and on every `package-lock.json` push to `main`, plus a non-gating full-tree audit
+report and a CycloneDX SBOM artifact. Why: the gate is advisory-DB-data-dependent —
+the identical tree passed at 2026-12-01T12:12:20Z and failed at 12:22:42Z (advisory
+drift), so `main` can go red/exposed with zero new commits, between PRs. On gate
+failure the sweep files the "Dependency audit sweep alerts" tracking issue (create or
+append — no per-run issue spam). If a sweep run fails, `main`'s own CI gate would fail
+on the current tree: treat as an alert on this issue, and treat shipped/prod findings
+as §8-adjacent incidents (immediate). Findings are triaged here per the cadence above:
+severity + exploitability (is the package shipped?) + owner; fix PR or documented
+accept-with-date; dev-only 30-day SLA, production immediate. The companion repo's
+sweep runs the equivalent gate on its own tree (private platform repo).
+
 ## 8. Incident response, briefly
 
 - **Suspected key/secret leak:** rotate the secret first (VPS `.env` / GitHub Secrets /
