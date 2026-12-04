@@ -63,7 +63,6 @@ export function renderDigest(p: {
     tag: p.frequency === "daily" ? "Daily digest" : "Weekly digest",
     tone: "info",
     heading: "Since your last digest.",
-    paragraph: "Here is what happened on Thingery since your last digest.",
     origin,
     digestRows: [
       ...p.items.map((it) => ({ title: it.itemTitle ?? it.eventType, url: it.url })),
@@ -108,10 +107,12 @@ const COLORS = {
   problem: "#A84A00",
 } as const;
 
+// Single-quoted family names: these are interpolated into double-quoted
+// style attributes, where a double quote would cut the declaration short.
 const FONTS = {
-  display: `"Bricolage Grotesque","Arial Black",Arial,sans-serif`,
-  body: `"Schibsted Grotesk",Helvetica,Arial,sans-serif`,
-  mono: `"Martian Mono",Menlo,Consolas,monospace`,
+  display: `'Bricolage Grotesque','Arial Black',Arial,sans-serif`,
+  body: `'Schibsted Grotesk',Helvetica,Arial,sans-serif`,
+  mono: `'Martian Mono',Menlo,Consolas,monospace`,
 } as const;
 
 /** Hosted Thread-mark PNG (public/assets/email-logo.png), 128×128, ink,
@@ -149,7 +150,7 @@ interface EmailLayout {
   tag: string;
   tone: TagTone;
   heading: string;
-  paragraph: string;
+  paragraph?: string;
   /** Deployment base (absolute URL) — logo, and relative links when no
    *  deep link exists. Empty = no logo/CTA can be built. */
   origin: string;
@@ -166,123 +167,141 @@ interface EmailLayout {
   footerLinks?: Array<{ label: string; url: string }>;
 }
 
+function bodyText(size: number, color: string): string {
+  return `margin:0;font-family:${FONTS.body};font-size:${size}px;line-height:1.5;color:${color}`;
+}
+
+function fullWidthTable(cells: string, style = ""): string {
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"${style ? ` style="${style}"` : ""}>${cells}</table>`;
+}
+
+function headerBlock(origin: string): string {
+  const logo = origin
+    ? `<img src="${escapeHtml(`${origin}${LOGO_PATH}`)}" width="30" height="30" alt="Thingery" style="display:block;border:0;width:30px;height:30px">`
+    : `<span style="display:inline-block;width:30px;height:30px">&nbsp;</span>`;
+  return (
+    `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
+    `<td style="padding:0 8px 0 0;vertical-align:middle">${logo}</td>` +
+    `<td style="vertical-align:middle;font-family:${FONTS.display};font-size:24px;font-weight:800;letter-spacing:-0.04em;color:${COLORS.ink}">thingery</td>` +
+    `</tr></table>`
+  );
+}
+
+function tagBlock(tag: string, tone: TagTone): string {
+  const { bg, fg } = TAG_TONES[tone];
+  return (
+    `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
+    `<td bgcolor="${bg}" style="background-color:${bg};padding:9px 14px;font-family:${FONTS.mono};font-size:12px;font-weight:700;color:${fg}">${escapeHtml(tag)}</td>` +
+    `</tr></table>`
+  );
+}
+
+function factsPanel(title?: string, amount?: string, facts: PanelRow[] = []): string {
+  const rows = [
+    ...(title !== undefined
+      ? [`<tr><td colspan="2" style="padding:16px 16px 0;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(title)}</td></tr>`]
+      : []),
+    ...(amount !== undefined
+      ? [`<tr><td colspan="2" style="padding:6px 16px 12px;font-family:${FONTS.mono};font-size:15px;font-weight:700;color:${COLORS.ink}">${escapeHtml(amount)}</td></tr>`]
+      : []),
+    // The inner table keeps the divider inset from the panel edges.
+    ...facts.map(
+      (r) =>
+        `<tr><td colspan="2" style="padding:0 16px">` +
+        fullWidthTable(
+          `<tr><td width="110" style="width:110px;padding:10px 16px 10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;${bodyText(15, COLORS.muted)}">${escapeHtml(r.label)}</td>` +
+            `<td style="padding:10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;word-break:break-word;${bodyText(15, COLORS.ink)}">${escapeHtml(r.value)}</td></tr>`,
+        ) +
+        `</td></tr>`,
+    ),
+  ];
+  if (rows.length === 0) return "";
+  if (facts.length > 0) rows.push(`<tr><td colspan="2" style="height:6px;font-size:0;line-height:0">&nbsp;</td></tr>`);
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`);
+}
+
+function digestPanel(items: Array<{ title: string; url?: string }>): string {
+  if (items.length === 0) return "";
+  const rows = items.map((r, i) => {
+    const border = i === 0 ? "" : `border-top:1px solid ${COLORS.divider};`;
+    const title = escapeHtml(r.title);
+    const content = r.url
+      ? `<a href="${escapeHtml(r.url)}" style="color:${COLORS.ink};text-decoration:underline">${title}</a>`
+      : title;
+    return `<tr><td style="padding:0 16px">${fullWidthTable(`<tr><td style="${border}padding:16px 0;font-weight:600;${bodyText(16, COLORS.ink)}">${content}</td></tr>`)}</td></tr>`;
+  });
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`);
+}
+
+/** The one primary button (bulletproof table button). */
+function buttonBlock(button: { label: string; url: string }): string {
+  return fullWidthTable(
+    `<tr><td bgcolor="${COLORS.yellow}" align="center" style="background-color:${COLORS.yellow};border-radius:6px">` +
+      `<a href="${escapeHtml(button.url)}" style="display:block;padding:16px 20px;border-radius:6px;font-family:${FONTS.body};font-size:17px;font-weight:600;color:${COLORS.ink};text-decoration:none;text-align:center">${escapeHtml(button.label)}</a>` +
+      `</td></tr>`,
+  );
+}
+
+/** Verify email: lead line, mono link box, expiry/safety note. */
+function linkFallbackBlocks(f: NonNullable<EmailLayout["linkFallback"]>): string[] {
+  const note = (text: string) => `<p style="${bodyText(14, COLORS.muted)}">${escapeHtml(text)}</p>`;
+  const box = fullWidthTable(
+    `<tr><td style="background-color:${COLORS.panel};padding:12px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(f.url)}</td></tr>`,
+  );
+  return [note(f.lead), box, ...(f.note ? [note(f.note)] : [])];
+}
+
+function secondaryLinks(links: Array<{ label: string; url: string }>): string {
+  const cells = links
+    .map(
+      (s) =>
+        `<td style="padding:12px 14px"><a href="${escapeHtml(s.url)}" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(s.label)}</a></td>`,
+    )
+    .join("");
+  return `<table role="presentation" align="center" cellpadding="0" cellspacing="0" border="0" style="margin:0 auto"><tr>${cells}</tr></table>`;
+}
+
+/** Under a 2px ink rule: support line, unsubscribe where it applies,
+ *  canonical sentence verbatim. */
+function footerBlock(links: Array<{ label: string; url: string }> = []): string {
+  const line = bodyText(13, COLORS.muted);
+  const spaced = line.replace("margin:0", "margin:0 0 10px");
+  const lines = [
+    `<p style="${spaced}">Questions? Reply to this email and it reaches support.</p>`,
+    ...links.map(
+      (f) =>
+        `<p style="${spaced}"><a href="${escapeHtml(f.url)}" style="font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
+    ),
+    `<p style="${line}">${CANONICAL_SENTENCE}</p>`,
+  ];
+  return fullWidthTable(`<tr><td style="border-top:2px solid ${COLORS.ink};padding-top:16px">${lines.join("")}</td></tr>`);
+}
+
 /** Renders the approved layout. Table-based, inline styles, phone tweaks via
  *  one small media query (Gmail/Apple Mail honor it; Outlook desktop keeps
  *  the desktop sizes — the graceful default). */
 function layoutHtml(l: EmailLayout): string {
-  const pad = `class="th-pad" style="padding-left:32px;padding-right:32px"`;
-  const rows: string[] = [];
-
-  // 1. Header: Thread mark + wordmark (30px lockup, gap 8).
-  const logo = l.origin
-    ? `<img src="${escapeHtml(`${l.origin}${LOGO_PATH}`)}" width="30" height="30" alt="Thingery" style="display:block;border:0;width:30px;height:30px">`
-    : `<span style="display:inline-block;width:30px;height:30px">&nbsp;</span>`;
-  rows.push(
-    `<tr><td ${pad} style="padding-top:0;padding-bottom:24px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
-      `<td style="padding:0 8px 0 0;vertical-align:middle">${logo}</td>` +
-      `<td style="padding:0;vertical-align:middle;font-family:${FONTS.display};font-size:26px;font-weight:800;letter-spacing:-0.5px;color:${COLORS.ink}">thingery</td>` +
-      `</tr></table></td></tr>`,
-  );
-
-  // 2. Status tag: flat rectangle, mono 12px bold.
-  const tone = TAG_TONES[l.tone];
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:16px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
-      `<td bgcolor="${tone.bg}" style="background-color:${tone.bg};padding:7px 12px;font-family:${FONTS.mono};font-size:12px;font-weight:700;line-height:1;color:${tone.fg}">${escapeHtml(l.tag)}</td>` +
-      `</tr></table></td></tr>`,
-  );
-
-  // 3. H1: display 800, 44px desktop / 34px phone (media query).
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:12px"><h1 class="th-h1" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1></td></tr>`,
-  );
-
-  // 4. One short paragraph.
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:20px"><p style="margin:0;font-family:${FONTS.body};font-size:15px;line-height:1.55;color:${COLORS.muted}">${escapeHtml(l.paragraph)}</p></td></tr>`,
-  );
-
-  // 5. White panel (radius 0): title, mono amount, label/value rows over #D9DAD6.
-  const panelRows = [
-    ...(l.panelTitle !== undefined
-      ? [`<tr><td style="padding:20px 24px 4px;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(l.panelTitle)}</td></tr>`]
-      : []),
-    ...(l.panelAmount !== undefined
-      ? [`<tr><td style="padding:2px 24px 16px;font-family:${FONTS.mono};font-size:20px;font-weight:700;color:${COLORS.ink}">${escapeHtml(l.panelAmount)}</td></tr>`]
-      : []),
-    ...(l.panelRows ?? []).map(
-      (r) =>
-        `<tr><td style="border-top:1px solid ${COLORS.divider};padding:12px 24px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>` +
-        `<td style="font-family:${FONTS.body};font-size:13px;color:${COLORS.muted}">${escapeHtml(r.label)}</td>` +
-        `<td align="right" style="font-family:${FONTS.body};font-size:14px;color:${COLORS.ink}">${escapeHtml(r.value)}</td>` +
-        `</tr></table></td></tr>`,
-    ),
-    ...(l.digestRows ?? []).map((r, i) => {
-      const border = i === 0 ? "" : `border-top:1px solid ${COLORS.divider};`;
-      if ("moreCount" in r) {
-        return `<tr><td style="${border}padding:14px 24px;font-family:${FONTS.body};font-size:14px;color:${COLORS.muted}">… and ${r.moreCount} more</td></tr>`;
-      }
-      const title = escapeHtml(r.title);
-      return r.url
-        ? `<tr><td style="${border}padding:14px 24px"><a href="${escapeHtml(r.url)}" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:none">${title}</a></td></tr>`
-        : `<tr><td style="${border}padding:14px 24px;font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink}">${title}</td></tr>`;
-    }),
-  ];
-  if (panelRows.length > 0) {
-    rows.push(
-      `<tr><td ${pad} style="padding-bottom:0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.panel}" style="background-color:${COLORS.panel}">${panelRows.join("")}</table></td></tr>`,
-    );
-  }
-
-  // 6. ONE primary button: yellow, ink text, radius 6, full width
-  //  (bulletproof table button).
-  if (l.button) {
-    rows.push(
-      `<tr><td ${pad} style="padding-top:24px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>` +
-        `<td bgcolor="${COLORS.yellow}" align="center" style="background-color:${COLORS.yellow};border-radius:6px">` +
-        `<a href="${escapeHtml(l.button.url)}" style="display:block;padding:14px 24px;border-radius:6px;font-family:${FONTS.body};font-size:16px;font-weight:700;color:${COLORS.ink};text-decoration:none;text-align:center">${escapeHtml(l.button.label)}</a>` +
-        `</td></tr></table></td></tr>`,
-    );
-  }
-
-  // Verify email: paste-link mono box + expiry/safety note.
-  if (l.linkFallback) {
-    rows.push(
-      `<tr><td ${pad} style="padding-top:20px"><p style="margin:0 0 10px;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${escapeHtml(l.linkFallback.lead)}</p>` +
-        `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${COLORS.panel}" style="background-color:${COLORS.panel};border:1px solid ${COLORS.divider};padding:12px 14px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(l.linkFallback.url)}</td></tr></table>` +
-        (l.linkFallback.note
-          ? `<p style="margin:12px 0 0;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${escapeHtml(l.linkFallback.note)}</p>`
-          : "") +
-        `</td></tr>`,
-    );
-  }
-
-  // 7. Secondary links, clearly separated.
-  if (l.secondary && l.secondary.length > 0) {
-    const links = l.secondary
-      .map(
-        (s) =>
-          `<a href="${escapeHtml(s.url)}" style="color:${COLORS.muted};text-decoration:underline">${escapeHtml(s.label)}</a>`,
-      )
-      .join(`<span style="color:${COLORS.divider}"> &nbsp;·&nbsp; </span>`);
-    rows.push(
-      `<tr><td ${pad} align="center" style="padding-top:16px"><p style="margin:0;font-family:${FONTS.body};font-size:14px;line-height:1.6;color:${COLORS.muted}">${links}</p></td></tr>`,
-    );
-  }
-
-  // 8. Footer under a 2px ink rule: support line, unsubscribe where it
-  //  applies, canonical sentence verbatim.
-  const footerLines = [
-    `<p style="margin:0 0 12px">Questions? Reply to this email and it reaches support.</p>`,
-    ...(l.footerLinks ?? []).map(
-      (f) =>
-        `<p style="margin:0 0 12px"><a href="${escapeHtml(f.url)}" style="color:${COLORS.muted};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
-    ),
-    `<p style="margin:0">${CANONICAL_SENTENCE}</p>`,
-  ];
-  rows.push(
-    `<tr><td ${pad} style="padding-top:28px;padding-bottom:28px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="border-top:2px solid ${COLORS.ink};padding-top:16px;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${footerLines.join("")}</td></tr></table></td></tr>`,
-  );
+  const items = (l.digestRows ?? []).flatMap((r) => ("moreCount" in r ? [] : [r]));
+  const more = (l.digestRows ?? []).flatMap((r) => ("moreCount" in r ? [r.moreCount] : []));
+  const blocks = [
+    headerBlock(l.origin),
+    tagBlock(l.tag, l.tone),
+    `<h1 class="th-h1" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;letter-spacing:-0.03em;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1>`,
+    l.paragraph ? `<p style="${bodyText(17, COLORS.ink)}">${escapeHtml(l.paragraph)}</p>` : "",
+    factsPanel(l.panelTitle, l.panelAmount, l.panelRows),
+    digestPanel(items),
+    ...more.map((count) => `<p style="${bodyText(15, COLORS.muted)}">… and ${count} more</p>`),
+    l.button ? buttonBlock(l.button) : "",
+    ...(l.linkFallback ? linkFallbackBlocks(l.linkFallback) : []),
+    l.secondary?.length ? secondaryLinks(l.secondary) : "",
+    footerBlock(l.footerLinks),
+  ].filter((block) => block !== "");
+  // One cell and one style attribute per block, 20px apart.
+  const rows = blocks.map((block, i) => {
+    const top = i === 0 ? 28 : 20;
+    const bottom = i === blocks.length - 1 ? 32 : 0;
+    return `<tr><td class="th-pad" style="padding:${top}px 32px ${bottom}px">${block}</td></tr>`;
+  });
 
   return (
     `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\n` +
@@ -295,8 +314,8 @@ function layoutHtml(l: EmailLayout): string {
     `@media only screen and (max-width:600px){.th-pad{padding-left:20px !important;padding-right:20px !important}.th-h1{font-size:34px !important}}\n` +
     `</style>\n</head>\n` +
     `<body style="margin:0;padding:0;background-color:${COLORS.page}">\n` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center" style="padding:24px 0">\n` +
-    `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px;max-width:600px">\n${rows.join("\n")}\n</table>\n` +
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center">\n` +
+    `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px">\n${rows.join("\n")}\n</table>\n` +
     `</td></tr></table>\n</body>\n</html>\n`
   );
 }

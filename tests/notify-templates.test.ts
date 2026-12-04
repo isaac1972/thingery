@@ -27,6 +27,8 @@ import {
   renderSellerDisputeResolved,
   renderSellerPayoutPaid,
   renderOrderEmail,
+  renderDigest,
+  renderEmailVerification,
 } from "../src/notify/templates.js";
 
 const BASE = "https://thingery.dev";
@@ -232,5 +234,25 @@ describe("order email templates (THI-763 PR 2)", () => {
       BASE,
     );
     expect(viaRegistry.html).toContain(`src="${BASE}/assets/email-logo.png"`);
+  });
+
+  it("every inline style survives HTML parsing: one per tag, never cut by a quote", () => {
+    const emails = [
+      renderSellerItemSold(facts),
+      renderEmailVerification({ verifyUrl: "https://thingery.dev/api/verify-email?token=t", ttlHours: 48 }),
+      renderDigest({
+        frequency: "weekly",
+        count: 2,
+        items: [{ eventType: "e", itemTitle: "Pen", url: "https://thingery.dev/item/1" }],
+        unsubscribeUrl: "https://thingery.dev/unsubscribe",
+      }),
+    ];
+    for (const { html } of emails) {
+      for (const tag of html.match(/<[a-z][^>]*>/g) ?? []) {
+        expect(tag.match(/\sstyle="/g)?.length ?? 0).toBeLessThanOrEqual(1);
+        // A well-formed tag is nothing but name="value" pairs.
+        expect(tag).toMatch(/^<[a-z0-9]+(\s+[a-z:-]+="[^"]*")*\s*\/?>$/);
+      }
+    }
   });
 });
