@@ -1604,6 +1604,39 @@ delete (policy rule 4).
 existing snapshots stay. The script only reads containers/DB and writes under
 `metrics/`; it never mutates app or Caddy state.
 
+### 6b-2. Weekly MCP tool-call counter (KPI §11, THI-2043)
+
+`scripts/weekly-tool-calls.sh` counts MCP tool calls served per ISO week
+(Mon 00:00 UTC) from the THI-371 `tool_call` lines with a per-tool breakdown —
+the Secretary digest's headline KPI. Ops-smoke/E2E fixture calls (sellers
+matching `scripts/synthetic-sellers.sql`) are excluded from the organic
+headline and separately tagged (`fixture_calls`, `by_tool_fixture`); see
+[metrics.md](metrics.md) "Weekly MCP tool-call counter". It writes a rolling
+snapshot `metrics/week-<ISOweek>.json` (overwritten in place per week,
+idempotent) and prints a digest-ready summary.
+
+Install once from `/opt/thingery` (same posture as §6b — the daily 00:20 UTC
+run refreshes the rolling current-week snapshot so the latest file is always
+the week so far):
+
+```bash
+sudo tee /etc/cron.d/thingery-weekly-tool-calls >/dev/null <<'CRON'
+# weekly MCP tool-call counter (KPI §11, THI-2043): rolling current-ISO-week
+# snapshot, refreshed daily. Read-only; writes /opt/thingery/metrics/week-*.json.
+20 0 * * * deploy cd /opt/thingery && scripts/weekly-tool-calls.sh >> /var/log/thingery-weekly-tool-calls.log 2>&1
+CRON
+sudo chmod 644 /etc/cron.d/thingery-weekly-tool-calls
+sudo touch /var/log/thingery-weekly-tool-calls.log && sudo chown deploy:deploy /var/log/thingery-weekly-tool-calls.log
+```
+
+**Verify:** `scripts/weekly-tool-calls.sh` from `/opt/thingery` (expect a
+summary block + `metrics/week-*.json`), and for a previous full week
+`scripts/weekly-tool-calls.sh --last`. Reads: `cat /opt/thingery/metrics/week-*.json | jq .`
+
+**Rollback:** `sudo rm /etc/cron.d/thingery-weekly-tool-calls` — collection
+stops; existing snapshots stay. Read-only like §6b: journal + DB reads, writes
+under `metrics/` only; no app/db/caddy service is touched.
+
 ## 6c. Weekly docker builder prune
 
 Every image build (deploys rebuild the app image — §5) leaves daemon-global

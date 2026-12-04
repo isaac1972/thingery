@@ -110,6 +110,32 @@ The daily snapshot files store aggregate counts only (no identifiers).
 Retention of snapshots: manual/undefined — they are a handful of KB per day;
 clean up when stale.
 
+## Weekly MCP tool-call counter (KPI §11, THI-2043)
+
+The digest KPI "weekly MCP tool calls" — how many tool calls the deployed MCP
+server actually served this week — is produced by `scripts/weekly-tool-calls.sh`
+(VPS, from `/opt/thingery`): THI-371 `tool_call` dispatch lines grouped per
+ISO week (Mon 00:00 UTC, UTC-explicit), total + per-tool breakdown.
+
+- **Headline = `kpi_weekly_mcp_tool_calls` / `calls_organic`:** all tool calls
+  EXCEPT ops-smoke/E2E fixture calls. Anonymous public reads (no credential)
+  are real interest and count; they are also reported separately (`anon_calls`)
+  because they cannot be classified organic/synthetic.
+- **Fixture calls are separately tagged, not silently dropped:**
+  `fixture_calls` + `by_tool_fixture` (sellers matching the canonical
+  `scripts/synthetic-sellers.sql` predicate, docs/ops-smoke-policy.md
+  "Audit"). `calls_organic + fixture_calls = calls_including_fixture`.
+  Nonzero fixture calls mean ops runs executed in-window — keep smoke calls
+  authenticated (ops-smoke-policy rule 1) or the exclusion cannot see them.
+- **Reading it:** `scripts/weekly-tool-calls.sh` (rolling current week so far,
+  cron-refreshed daily 00:20 UTC per deploy-vps.md §6b-2),
+  `scripts/weekly-tool-calls.sh --last` (previous full ISO week). The durable
+  record is the rolling snapshot `metrics/week-<ISOweek>.json`
+  (`kpi_weekly_mcp_tool_calls`, `by_tool_organic`, `fixture_exclusion`).
+- **`fixture_exclusion: disabled_db_unavailable`** in a snapshot means the DB
+  was unreachable when it was generated: the organic headline then includes
+  fixture calls — regenerate once the DB is back.
+
 ## Definitions (the weekly report)
 
 Reported per ISO week (UTC), produced by the weekly metrics routine:
