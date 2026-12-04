@@ -2462,7 +2462,33 @@ async function releaseWithReconcile(order: OrderRow): Promise<void> {
   const destination = dest.rows[0]?.stripe_account_id;
   if (!destination) throw new Error("inconsistent_state: seller payout account missing");
   const transfer = await createTransferForOrder(order, destination, stripe);
-  await pool.query("UPDATE orders SET transfer_id = $2 WHERE id = $1", [order.id, transfer.id]);
+  // THI-1660 (security review THI-1650): the payout_pending status is part of
+  // the write. A lost-dispute verdict (#22l) that terminalized the order
+  // while this transfer was in flight must never receive the transfer_id —
+  // on CAS loss the transfer is reversed immediately through the reversal
+  // core (idempotency `reversal:{order_id}`; rule 11 retries on failure) —
+  // never an unrecorded transfer on a refunded order. A #20 transfer_paid
+  // race winner is legitimate: record the id on the paid_out row, never
+  // reverse it.
+  const guarded = await pool.query(
+    "UPDATE orders SET transfer_id = $2 WHERE id = $1 AND status = 'payout_pending'",
+    [order.id, transfer.id],
+  );
+  if (guarded.rowCount === 0 && typeof transfer.id === "string") {
+    const { rows } = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [order.id]);
+    const winner = rows[0];
+    if (winner?.status === "paid_out") {
+      await pool.query(
+        "UPDATE orders SET transfer_id = $2 WHERE id = $1 AND status = 'paid_out' AND transfer_id IS NULL",
+        [order.id, transfer.id],
+      );
+    } else if (winner && winner.status !== "payout_pending") {
+      console.error(
+        `[admin] order ${order.id}: transfer ${transfer.id} arrived after the order left payout_pending (${winner.status}) — reversing (THI-1660)`,
+      );
+      await reverseTransferForOrder({ ...winner, transfer_id: transfer.id }, { stripe });
+    }
+  }
 }
 
 /** Shared dispute-resolution core (spec admin-dispute-ui.md, THI-569 PR-C):

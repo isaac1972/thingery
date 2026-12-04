@@ -14,6 +14,9 @@ import { createOrder, shareShippingAddress } from "../src/order-flow.js";
 import { OrderFlowError, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds, buyShippingLabel, MAX_LABELS_PER_SELLER_PER_DAY } from "../src/fulfillment.js";
 import { runSweeps } from "../src/orders-sweep.js";
 import { registerTools } from "../src/tools.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
+import { orderFlowConfig } from "../src/config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -56,6 +59,10 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
         },
       }),
     },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: "re_lost" }] } }),
+    },
     transfers: {
       create: async (a: unknown, o: unknown) => {
         calls.push(`transfers.create:${(o as { idempotencyKey: string }).idempotencyKey}:${(a as { amount: number }).amount}`);
@@ -63,6 +70,16 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
         // Real-Transfer shape incl. settlement actuals (THI-2479): the
         // release write persists transfer.amount/currency.
         return { id: `tr_${n0}`, amount: (a as { amount: number }).amount, currency: "eur" };
+      },
+      // THI-1660 seam: the reversal core reconciles via retrieve, then
+      // createReversal under the §6.6 per-order idempotency key.
+      retrieve: async (id: string) => {
+        calls.push(`transfers.retrieve:${id}`);
+        return { id, amount_reversed: 0 };
+      },
+      createReversal: async (id: string, _a: unknown, o: unknown) => {
+        calls.push(`createReversal:${(o as { idempotencyKey: string }).idempotencyKey}:${id}`);
+        return { id: `trr_${n0}`, amount: 10500 };
       },
     },
   } as unknown as Stripe;
@@ -327,6 +344,67 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     expect(result.note).toContain("retried automatically");
     const evt = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'payout_attempt_failed'", [order.id]);
     expect(evt.rows[0].c).toBe(1);
+  });
+
+  // --- THI-1660 (security review THI-1650): deterministic race arm ---------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch the webhook uses) on its own
+   *  connection, mid-flight of release_funds' transfer. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        orderFlowConfig(),
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  it("THI-1660 (c): release_funds transfer racing a lost verdict — write guarded, reversal recorded, row surfaced refunded", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: "pi_c_race" } });
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T10" });
+    await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt" } });
+    await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt2" } }); // delivered
+    const { client, calls } = fakeStripe(async () => {
+      // The lost verdict lands while the transfer is in flight: after #17
+      // moved the order to payout_pending, before the transfer_id write.
+      await deliverLostVerdict(order.id, "pi_c_race");
+      return { id: "tr_c_race" };
+    });
+    setStripeForTests(client);
+    const result = await releaseFunds(order.id, buyerId);
+    expect(result.order.status).toBe("refunded"); // verdict won the interleaving
+    expect(result.order.transfer_id).toBeNull(); // guarded write refused
+    expect(result.note).toContain("lost chargeback");
+    expect(calls).toContain(`createReversal:reversal:${order.id}:tr_c_race`); // immediate reversal, per-order idempotency key
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${order.id}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record via the reversal core — never an unrecorded transfer
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [order.id]);
+    expect(rev.rows[0].s).toBe("reversed");
   });
 
   // -------------------------------------------------------------------------
