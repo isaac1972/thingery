@@ -879,6 +879,19 @@ CREATE INDEX IF NOT EXISTS order_messages_order_created_idx
 CREATE INDEX IF NOT EXISTS order_messages_sender_created_idx
   ON order_messages (sender_id, created_at);
 
+-- Per-party read position for one order's message thread: the newest
+-- message the reader has listed (spec docs/specs/order-reads-and-party-names.md).
+-- PK (order_id, reader_account_id): one position per reader per order;
+-- written only by a party-scoped list, read back only for the viewer —
+-- never exposed to the counterparty (no read receipts).
+CREATE TABLE IF NOT EXISTS order_reads (
+  order_id             UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  reader_account_id    UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  last_read_message_id UUID NOT NULL REFERENCES order_messages(id) ON DELETE CASCADE,
+  last_read_at         TIMESTAMPTZ NOT NULL DEFAULT now(),  -- when the marker last advanced
+  PRIMARY KEY (order_id, reader_account_id)
+);
+
 -- ---------------------------------------------------------------------------
 -- THI-760 plan Phase 1 / THI-763 (board-approved plan revision aad0e354):
 -- buyer/seller notification core. Two additive tables + a one-row watermark.
