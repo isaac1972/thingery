@@ -48,6 +48,9 @@ function fakeStripe(opts: {
    *  (stripe.v2.core.accounts.retrieve, the v2 API path). */
   v2Account?: unknown;
   v2AccountError?: string;
+  /** SB-2 F3 gate seam (THI-2380): balance_settings schedule the flip gate
+   *  asserts/repairs against. Default "manual" = gate passes without repair. */
+  balanceSettings?: { retrieveInterval?: string; updateInterval?: string };
 } = {}) {
   const calls: string[] = [];
   const refundAmounts: (number | undefined)[] = [];
@@ -143,6 +146,16 @@ function fakeStripe(opts: {
             return opts.v2Account;
           },
         },
+      },
+    },
+    balanceSettings: {
+      retrieve: async (_undefined: unknown, o: { stripeAccount: string }) => {
+        calls.push(`balanceSettings.retrieve:${o.stripeAccount}`);
+        return { payments: { payouts: { schedule: { interval: opts.balanceSettings?.retrieveInterval ?? "manual" } } } };
+      },
+      update: async (_a: unknown, o: { stripeAccount: string }) => {
+        calls.push(`balanceSettings.update:${o.stripeAccount}`);
+        return { payments: { payouts: { schedule: { interval: opts.balanceSettings?.updateInterval ?? "manual" } } } };
       },
     },
   } as unknown as Stripe;
@@ -887,6 +900,42 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     expect(row.process_error).toBeNull();
     const badge = await db.query("SELECT count(*)::int AS c FROM notifications WHERE dedupe_key = $1", [`payouts_enabled:${acct}`]);
     expect(badge.rows[0].c).toBe(1);
+  });
+
+  it("rule 6: flag-on v2 reprocess goes through the F3 gate — non-manual schedule with a failed repair never flips (SB-2 F1)", async () => {
+    n += 1;
+    const acct = `acct_v2_gate_${n}`;
+    await db.query("INSERT INTO sellers (api_key_hash, display_name, email, stripe_account_id) VALUES ($1,$2,$3,$4)", [
+      `thg_v2gt${n}`, `v2gt${n}`, `v2gt${n}@t.dev`, acct,
+    ]);
+    await seedV2WebhookEvent(`evt_v2_gate_${n}`, acct);
+    const { client, calls } = fakeStripe({
+      v2Account: v2AccountFixture(acct, "active"),
+      // Schedule drifted off manual; the ONE repair attempt still reads weekly
+      // (accepted-but-unapplied) → PayoutScheduleNotManualError → fail-closed.
+      balanceSettings: { retrieveInterval: "daily", updateInterval: "weekly" },
+    });
+    setStripeForTests(client);
+    // Operator alerts are log-only without OPERATOR_ALERT_EMAIL (by design,
+    // same as seller-security.test.ts); the dedupe assertions below need rows.
+    process.env.OPERATOR_ALERT_EMAIL = "ops@test.dev";
+    try {
+      const report = await runSweeps({ ...cfg, sellerManualPayouts: true });
+      expect(report["6-reprocess"].acted).toBe(1); // notification settles — gate + opalert, no retry loop
+      expect(calls).toContain(`balanceSettings.retrieve:${acct}`); // the gate RAN on the recovery path (F1)
+      expect(calls.filter((c) => c.startsWith("balanceSettings.update:")).length).toBe(1); // ONE repair attempt, never a loop
+      expect((await db.query("SELECT stripe_onboarded_at FROM sellers WHERE api_key_hash = $1", [`thg_v2gt${n}`])).rows[0].stripe_onboarded_at).toBeNull();
+      const alerts = await db.query<{ dedupe_key: string }>(
+        "SELECT dedupe_key FROM email_outbox WHERE dedupe_key = $1",
+        [`opalert:schedule_not_manual:${acct}`],
+      );
+      expect(alerts.rows).toEqual([{ dedupe_key: `opalert:schedule_not_manual:${acct}` }]); // deduped, fail-closed
+      const row = (await db.query("SELECT processed_at, process_error FROM webhook_events WHERE external_id = $1", [`v2:evt_v2_gate_${n}`])).rows[0];
+      expect(row.processed_at).not.toBeNull();
+      expect(row.process_error).toBeNull();
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
   });
 
   it("rule 6: v2 row with an unknown object_id fails safe — stays unprocessed, no flip, backoff honored (THI-1698)", async () => {

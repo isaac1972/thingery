@@ -647,20 +647,29 @@ ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_onboarded_at TIMESTAMPTZ;  -
 -- reads it fail-closed (NULL ⇒ not allowed when an allowlist is set).
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_country CHAR(2);
 
--- THI-2294 seller-balance payout-security columns (additive, nullable, no
--- backfill — expand-safe). SB-3 carries them so its endpoints can read both:
+-- Seller-balance security (THI-2294 seller-balance payout-security columns):
+-- additive nullable columns — expand-safe, no backfill, no defaults (O5).
+-- SB-3 carries the first two so its endpoints can read both; SB-2 (spec rev 6)
+-- adds prev_email and starts WRITING the hold:
 -- • last_credential_auth_at (RA1): the time of the last ACTUAL password
 --   verification, written only by the credential-verification path in
 --   src/auth.ts (never on token validation or cookie refresh). Read by the
---   account-session mint gate (§S2): fresh credential auth unlocks the
---   bank-editing component set. NULL ⇒ stale ⇒ reauth_required (fail closed
---   against a stolen long-lived stateless cookie — RA1).
--- • payout_hold_until (O4): 72-hour payout hold after a bank-detail mutation.
---   Written (idempotently, RA4) by SB-2's account.updated bank-diff path;
---   read by the whole-balance endpoint and the sweep. NULL ⇒ no active hold
---   (correct until SB-2's bank-change detection starts writing it).
+--   SB-3 account-session mint gate (§S2): fresh credential auth unlocks the
+--   bank-editing component set; it also arms SB-2's email-change step-up
+--   clock. NULL ⇒ stale ⇒ reauth_required (fail closed against a stolen
+--   long-lived stateless cookie — RA1).
+-- • payout_hold_until (O4/F4): 72h payout pause after a bank add/replace.
+--   Written only inside SB-2's account.updated bank-diff event transaction
+--   (src/notify/seller-security.ts), idempotently — webhook redelivery
+--   (deduped) and failed attempts (rolled back) can never extend a running
+--   hold (RA4). Read by the SB-3 whole-balance endpoint and the sweep;
+--   SB-2's payout path honors it too. NULL ⇒ no active hold.
+-- • prev_email (N4): the previous sign-in address, kept when a
+--   platform-account email change goes through SB-2's RA1 step-up path;
+--   security notices go to BOTH addresses.
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS last_credential_auth_at TIMESTAMPTZ;
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS payout_hold_until TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS prev_email TEXT;
 
 -- Seller upload quota (THI-110 / docs/security.md §6 H3): per-seller daily
 -- count + byte caps for item-image uploads. The upload path upsert-increments

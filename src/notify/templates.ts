@@ -837,6 +837,124 @@ export function renderSellerPayoutsEnabled(baseUrl?: string): RenderedEmail {
   return { subject, text, html };
 }
 
+// --- THI-2294 seller-balance SB-2 (spec rev 6 §S1) -------------------------
+
+const REQUIREMENTS_URL_PATH = "/order/payout-setup";
+
+function formatIsoUtc(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString().replace("T", " ").replace("Z", " UTC");
+}
+
+/** `seller.payout_requirements.v1` — Stripe asked the connected account for
+ *  information (requirements.currently_due / currently_pending / deadline).
+ *  With `dashboard: none` Thingery is the only chaser; the email links the
+ *  Thingery activation page. Never auto-submits anything — the seller
+ *  finishes the steps in Thingery (spec §S1). */
+export function renderSellerPayoutRequirements(p: { baseUrl?: string; deadlineIso?: string }): RenderedEmail {
+  const subject = "Action needed on your payout account — Thingery";
+  const deadline = p.deadlineIso ? formatIsoUtc(p.deadlineIso) : "";
+  const paragraph =
+    "Stripe needs more information before money from your sales can reach you. " +
+    "Payouts stay paused until you finish the steps on your payout page." +
+    (deadline ? ` Stripe's deadline for this: ${deadline}.` : "") +
+    " We will never ask you to approve account changes anywhere else — finish the steps in Thingery.";
+  const activationUrl = p.baseUrl ? `${p.baseUrl}${REQUIREMENTS_URL_PATH}` : "";
+  const text =
+    "Stripe needs more information before money from your sales can reach you.\n" +
+    "Payouts stay paused until you finish the steps on your payout page." +
+    (deadline ? ` Stripe's deadline for this: ${deadline}.` : "") +
+    (activationUrl ? `\n\nFinish your payout setup: ${activationUrl}` : "") +
+    `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    tone: "problem",
+    heading: "Action needed on your payout account.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: activationUrl ? { label: "Finish your payout setup", url: activationUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `security.bank_change.v1` — the payout bank account was added or replaced.
+ *  States the 72-hour payout hold AND its expiry when one applies (spec F4:
+ *  "and its expiry"). Security mail: always delivered to both the current
+ *  and previous sign-in address (N4). */
+export function renderSellerBankChange(p: {
+  baseUrl?: string;
+  holdUntilIso?: string;
+  addedCount?: number;
+  removedCount?: number;
+}): RenderedEmail {
+  const subject = "Bank details changed on your payout account — Thingery";
+  const hold = p.holdUntilIso ? formatIsoUtc(p.holdUntilIso) : "";
+  const paragraph =
+    "The bank account for your payouts on Thingery changed. " +
+    (hold
+      ? `As a security measure, payouts to your bank are paused for 72 hours — until ${hold}. This delay happens after every bank change and cannot be skipped. `
+      : "") +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — money moves to the bank on file.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Bank details changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `security.account_email_change.v1` — the contact email on the
+ *  Stripe-connected payout account itself changed (RA3: this notice binds to
+ *  the Thingery sign-in address, never the connected-account email). */
+export function renderSecurityAccountEmailChange(p: { baseUrl?: string }): RenderedEmail {
+  const subject = "Your payout account's contact email changed — Thingery";
+  const paragraph =
+    "The contact email on the Stripe-connected payout account for your Thingery shop changed. " +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — someone may be rerouting your payouts.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Payout account email changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `security.email_change.v1` — the Thingery sign-in email changed (N4).
+ *  The same notice goes to the previous address (the alarm) and the new one
+ *  (the confirmation); `perspective` says which copy this row renders. */
+export function renderSecurityEmailChange(p: {
+  baseUrl?: string;
+  perspective: "old" | "new";
+  fromEmail: string;
+  toEmail: string;
+}): RenderedEmail {
+  const subject = "Your Thingery sign-in email changed — Thingery";
+  const paragraph =
+    `The sign-in email on your Thingery account changed from ${p.fromEmail} to ${p.toEmail}. ` +
+    (p.perspective === "old"
+      ? `Security notices for your account now go to ${p.toEmail}. `
+      : "Security notices for your account go to this address. ") +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — sign-in and payout emails can be rerouted by whoever controls the address.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Sign-in email changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
 /** `seller.stale_sale_warning.v1` / `seller.stuck_transit_warning.v1` — the
  * sweep's early warning before the hard deadline cancels/refunds. */
 export function renderSellerDeadlineWarning(p: OrderFacts & { kind: "stale_sale" | "stuck_transit" }): RenderedEmail {
@@ -1020,6 +1138,31 @@ export function renderOrderEmail(
     // THI-780 PR 3: item/account-level events.
     case "seller.payouts_enabled":
       return renderSellerPayoutsEnabled(baseUrl);
+    // THI-2294 SB-2: Stripe asked the seller for information — the chase
+    // links the Thingery activation page (never auto-submits, spec §S1).
+    case "seller.payout_requirements":
+      return renderSellerPayoutRequirements({
+        baseUrl,
+        deadlineIso: str("deadline_iso"),
+      });
+    // THI-2294 SB-2 security notices (N4): account-less rows, always
+    // delivered to both the current and previous sign-in address.
+    case "security.bank_change":
+      return renderSellerBankChange({
+        baseUrl,
+        holdUntilIso: str("hold_until_iso"),
+        addedCount: num("added_count"),
+        removedCount: num("removed_count"),
+      });
+    case "security.account_email_change":
+      return renderSecurityAccountEmailChange({ baseUrl });
+    case "security.email_change":
+      return renderSecurityEmailChange({
+        baseUrl,
+        perspective: str("perspective") === "new" ? "new" : "old",
+        fromEmail: str("from_email") ?? "",
+        toEmail: str("to_email") ?? "",
+      });
     case "seller.stale_sale_warning":
       return renderSellerDeadlineWarning({ ...facts, kind: "stale_sale" });
     case "seller.stuck_transit_warning":
@@ -1062,6 +1205,17 @@ export function renderOrderEmail(
     case "operator.post_payout_chargeback":
     case "operator.reversal_failed": // §A4: a transfer reversal failed — tracked debt, rule 11 retries
     case "operator.reversal_escalated": { // §A4: bounded retries exhausted — manual recovery
+      const lines = Array.isArray(payload.lines)
+        ? (payload.lines as unknown[]).map(String)
+        : [];
+      return renderOperatorAlert({ title: str("title") ?? "Thingery operator alert", lines });
+    }
+    // THI-2294 SB-2 payout-security alerts (same plain operator renderer;
+    // payload carries title + PII-free lines from the webhook handler).
+    case "operator.payout_requirements":
+    case "operator.payout_bank_change":
+    case "operator.payout_account_email_change":
+    case "operator.payout_schedule_not_manual": {
       const lines = Array.isArray(payload.lines)
         ? (payload.lines as unknown[]).map(String)
         : [];
