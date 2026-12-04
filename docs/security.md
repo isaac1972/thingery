@@ -414,7 +414,9 @@ phishing concerns — threat-model them before building, not after.
   collaborator, approvals via its classic PAT — scope `repo`, the minimum classic scope
   containing PR read/write; migrated from the orphaned `thingery-review-bot` fine-grained
   PAT per the ADR 0007 identity-migration amendment, THI-2214/THI-2216, board direction
-  THI-2758). The PAT is held solely by
+  THI-2758; retired 2026-12-04 — THI-2774: its approvals count only for merges before
+  2026-12-04T20:10:14Z, the historical-approval grandfather (ADR 0007 retirement
+  amendment), and it never satisfies a live gate). The PAT is held solely by
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
   flow: author agent opens PR → CI green → independent reviewer approves → author merges.
@@ -1237,7 +1239,10 @@ are met and names where the remediation is tracked.
   least-privilege PAT (identity + write-denial probes + persistence receipts on
   THI-497), then merged through the gate as squash `98b3ec5` — no admin override.
   (Historical record — the reviewer identity was migrated to `thingery-review-machine`
-  in 2026-12; see the ADR 0007 identity-migration amendment, THI-2214.)
+  in 2026-12; see the ADR 0007 identity-migration amendment, THI-2214; retired
+  2026-12-04 with the historical-approval grandfather — approvals by the retired identity
+  count only for merges before 2026-12-04T20:10:14Z (ADR 0007 retirement amendment,
+  THI-2774).)
   Historical context: accepted as interim 2026-10-31 (board confirmation of THI-225,
   CEO ruling = phased Option 1; compensating controls: strict checks, `enforce_admins`,
   mandatory Security pre-merge review for sensitive changes, THI-224 F1–F5).
