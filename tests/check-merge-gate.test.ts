@@ -31,7 +31,7 @@ import {
 
 const botApproval = (overrides: Record<string, unknown> = {}) => ({
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: "2026-11-27T12:00:00Z",
   body: "Approved. Head 9ba70f5 pinned. Verdict: THI-1634 @ 2026-11-27T11:00:00Z",
   ...overrides,
@@ -53,7 +53,7 @@ const mergedPr = (overrides: Record<string, unknown> = {}) => ({
 
 const botReview = (overrides: Record<string, unknown> = {}) => ({
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: postEffectiveIso(30),
   body: "Head 902b191 pinned.",
   ...overrides,

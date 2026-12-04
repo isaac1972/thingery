@@ -7,7 +7,7 @@
  * not depend on couriers reading tickets:
  *
  *   Rule 1 — gated-PR-first merge order: while a PR is under an active
- *   bot-approval merge gate (a decisional `thingery-review-bot` verdict
+ *   bot-approval merge gate (a decisional `thingery-review-machine` verdict
  *   pinned to a specific head, ADR 0007 Decision 7 / THI-1989 pin format),
  *   other main-side merges hold until it lands. An explicitly authorized
  *   freeze window (the `ops/merge-freeze.json` state file on branch
@@ -82,7 +82,7 @@ const STATE_BRANCH = "ops/merge-freeze";
 const STATE_PATH = "ops/merge-freeze.json";
 const TRACKING_TITLE = "Merge-freeze state";
 const MAX_PAGES = 20;
-const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-bot[bot]"]);
+const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-machine", "thingery-review-bot[bot]"]);
 
 // THI-1989 B1 pin extraction — kept in sync with scripts/check-merge-gate.mjs
 // (canonical helper emission first, loose legacy fallback second).

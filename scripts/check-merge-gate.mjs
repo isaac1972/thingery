@@ -21,7 +21,7 @@
  *      tracking issue ("Merge-gate integrity alerts"), deduplicated per PR
  *      and per drift fingerprint so repeated runs never double-report.
  *   5. Since ADR 0007 Decision 7 (THI-1641, effective 2026-11-27T00:00:00Z):
- *      a counted `thingery-review-bot` approval must cite the verdict on the
+ *      a counted `thingery-review-machine` approval must cite the verdict on the
  *      review issue (`Verdict: THI-<n> @ <ISO-8601 UTC>`), the cited
  *      timestamp must not postdate the approval, and every citation in the
  *      body must be parsable (kind `malformed` otherwise — THI-1646 F1: a
@@ -124,7 +124,7 @@ const BOT_LOGINS = new Set(["github-actions[bot]"]);
 // sync with the effective time written in docs/adr/0007-merge-gate-review-bot.md
 // (Decision 7).
 const VERDICT_CITATION_EFFECTIVE_MS = Date.parse("2026-11-27T00:00:00Z");
-const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-bot[bot]"]);
+const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-machine", "thingery-review-bot[bot]"]);
 const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/gi;
 
 // ADR 0007, Decision 7 (THI-1989, head coverage): bot approvals submitted at
