@@ -6,6 +6,7 @@ import {
   signSession,
   parseSession,
   sellerFromSession,
+  sellerFromSessionBearer,
   SESSION_COOKIE,
   SESSION_MAX_AGE_S,
 } from "../src/auth.js";
@@ -27,7 +28,7 @@ describe("password hashing", () => {
   });
 });
 
-describe("session tokens (THI-115: server-side expiry + epoch)", () => {
+describe("session tokens (THI-115: server-side expiry + epoch; RC2: random sid)", () => {
   const DAY_MS = 24 * 3600 * 1000;
 
   it("signs and parses a seller id (round-trip at the default epoch)", () => {
@@ -35,11 +36,20 @@ describe("session tokens (THI-115: server-side expiry + epoch)", () => {
     expect(parseSession(token)).toBe("11111111-2222-3333-4444-555555555555");
   });
 
-  it("emits sellerId.iat.mac with iat pinned to the issue time", () => {
+  it("emits sellerId.iat.sid.mac with iat pinned to the issue time", () => {
     const now = Date.now();
     const parts = signSession("seller-a", 0, now).split(".");
-    expect(parts).toHaveLength(3);
+    expect(parts).toHaveLength(4);
     expect(parts[1]).toBe(String(Math.floor(now / 1000)));
+    expect(parts[2].length).toBeGreaterThan(0); // random sid (RC2)
+  });
+
+  it("RC2: two mints in the same millisecond carry different sids (rotation)", () => {
+    const now = Date.now();
+    const a = signSession("seller-a", 0, now);
+    const b = signSession("seller-a", 0, now);
+    expect(a).not.toBe(b); // the deterministic pre-RC2 mint collided here
+    expect(a.split(".")[2]).not.toBe(b.split(".")[2]);
   });
 
   it("rejects tokens older than 30 days (server-side expiry)", () => {
@@ -49,35 +59,58 @@ describe("session tokens (THI-115: server-side expiry + epoch)", () => {
   });
 
   it("rejects a tampered iat — the MAC covers it", () => {
-    const [sellerId, , mac] = signSession("seller-a").split(".");
+    const [sellerId, , sid, mac] = signSession("seller-a").split(".");
     // Same MAC, forged later issue time: not expired, so only the MAC can reject it.
-    const forged = `${sellerId}.${Math.floor(Date.now() / 1000) + 3600}.${mac}`;
+    const forged = `${sellerId}.${Math.floor(Date.now() / 1000) + 3600}.${sid}.${mac}`;
     expect(parseSession(forged)).toBeNull();
   });
 
   it("rejects tampered tokens", () => {
-    const [sellerId, iat, mac] = signSession("seller-a").split(".");
-    const forged = `seller-b.${iat}.${mac}`;
+    const [, iat, sid, mac] = signSession("seller-a").split(".");
+    const forged = `seller-b.${iat}.${sid}.${mac}`;
     expect(parseSession(forged)).toBeNull();
     expect(parseSession("nonsense")).toBeNull();
     expect(parseSession(undefined)).toBeNull();
   });
 
-  it("rejects the pre-THI-115 two-part cookie format", () => {
-    // All existing cookies look like this on deploy → logged out once.
-    expect(parseSession(`seller-a.${"A".repeat(43)}`)).toBeNull();
+  it("rejects a tampered sid — the MAC covers it too (RC2)", () => {
+    const [sellerId, iat, sid, mac] = signSession("seller-a").split(".");
+    const forged = `${sellerId}.${iat}.${sid}x.${mac}`;
+    expect(parseSession(forged)).toBeNull();
   });
 
-  it("rejects a non-numeric or negative iat", () => {
+  it("rejects the pre-THI-115 two-part and pre-RC2 three-part cookie formats", () => {
+    // Legacy shapes parse to null at the boundary (fail closed) — every
+    // existing cookie logs in again once on deploy (documented trade-off).
+    expect(parseSession(`seller-a.${"A".repeat(43)}`)).toBeNull();
+    expect(parseSession(`seller-a.${Math.floor(Date.now() / 1000)}.${"A".repeat(43)}`)).toBeNull();
+  });
+
+  it("rejects a non-numeric or negative iat, and an empty sid", () => {
     const mac = "A".repeat(43);
-    expect(parseSession(`seller-a.notanumber.${mac}`)).toBeNull();
-    expect(parseSession(`seller-a.-5.${mac}`)).toBeNull();
-    expect(parseSession(`seller-a..${mac}`)).toBeNull();
+    expect(parseSession(`seller-a.notanumber.xxxxxx.${mac}`)).toBeNull();
+    expect(parseSession(`seller-a.-5.xxxxxx.${mac}`)).toBeNull();
+    expect(parseSession(`seller-a..xxxxxx.${mac}`)).toBeNull();
+    expect(parseSession(`seller-a.${Math.floor(Date.now() / 1000)}.${mac}`)).toBeNull(); // missing sid
   });
 
   it("epoch bump invalidates old cookies; re-signing at the new epoch works", () => {
     expect(parseSession(signSession("seller-a", 0), 1)).toBeNull(); // bumped → revoked
     expect(parseSession(signSession("seller-a", 1), 1)).toBe("seller-a");
+  });
+
+  it("sellerFromSessionBearer resolves only from a thgs_ bearer header", async () => {
+    const reqWith = (headers: Record<string, string>): Request => ({ headers }) as unknown as Request;
+    const bearer = `thgs_${signSession("11111111-2222-3333-4444-555555555555")}`;
+    // No header / wrong scheme / API-key prefix / cookie: rejected before any
+    // DB access (header-shape gate), so this test runs without Postgres.
+    await expect(sellerFromSessionBearer(reqWith({}))).resolves.toBeNull();
+    await expect(sellerFromSessionBearer(reqWith({ authorization: `Bearer ${bearer}` }))).resolves.toBeNull(); // thg_ API key shape
+    await expect(sellerFromSessionBearer(reqWith({ authorization: `thgs_${bearer}` }))).resolves.toBeNull(); // not Bearer
+    // A valid thgs_ bearer with a NON-UUID seller id is rejected by the same
+    // UUID gate as cookies (no 22P02 throw).
+    const bad = `Bearer thgs_seller-a.${Math.floor(Date.now() / 1000)}.xxxxxxxxxxxx.${"A".repeat(43)}`;
+    await expect(sellerFromSessionBearer(reqWith({ authorization: bad }))).resolves.toBeNull();
   });
 });
 
