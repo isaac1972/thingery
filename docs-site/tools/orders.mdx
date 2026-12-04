@@ -274,7 +274,7 @@ Buyer opens a dispute on a delivered order (within the dispute window). Payout i
 
 **Release funds** · Needs an account · Writes, cannot be undone
 
-Buyer waives the remaining dispute window and releases the seller's payout immediately (delivered → payout_pending for Stripe orders; → completed for off-platform). Use when everything arrived fine and you want the seller paid now.
+Buyer waives the remaining dispute window and releases the seller's payout immediately (delivered → payout_pending — the seller's money is committed and lands on their Thingery balance on manual-payouts deployments, or sweeps to their bank on other deployments; → completed for off-platform). Use when everything arrived fine and you want the seller paid now.
 
 **Parameters**
 
