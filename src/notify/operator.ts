@@ -34,7 +34,10 @@ export type OperatorAlertKind =
   // THI-1611 §A3: dispute on a terminal order (never a silent drop) and its
   // escalation twin when the automatic transfer reversal fails.
   | "post_payout_chargeback"
-  | "reversal_failed";
+  // THI-1611 §A4: failed transfer reversal (tracked debt, rule 11 retries)
+  // and its escalation twin when the bounded retries exhaust.
+  | "reversal_failed"
+  | "reversal_escalated";
 
 /** Shared account-less outbox writer: one row (notification_id NULL) with
  *  ON CONFLICT (dedupe_key) DO NOTHING, ride-or-own transaction. Riding

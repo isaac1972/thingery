@@ -12,6 +12,8 @@ import { runSweeps } from "../src/orders-sweep.js";
 import { confirmReceipt } from "../src/fulfillment.js";
 import { orderFlowConfig, type OrderFlowConfig } from "../src/config.js";
 import { applyTransition, type PaymentMode } from "../src/orders.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -35,7 +37,13 @@ const available = await dbAvailable();
 function fakeStripe(opts: {
   sessionPaymentStatus?: string;
   transferFails?: boolean;
+  /** Rule-11 (THI-1622): reconcile arm outcome + retry-arm failure toggle. */
+  retrieveReversed?: boolean;
+  reversalFails?: boolean;
   retrieveEvent?: Stripe.Event;
+  /** THI-2479 A1: FX settlement PI — GBP-presented £18.99 charge settling
+   *  at €22.77 (probe THI-2473 P1 shape). Default: the EUR 10500 baseline. */
+  fxPayout?: boolean;
   /** THI-1698: v2 reprocessor seam — the related-account GET
    *  (stripe.v2.core.accounts.retrieve, the v2 API path). */
   v2Account?: unknown;
@@ -46,16 +54,32 @@ function fakeStripe(opts: {
   const n = Math.random().toString(36).slice(2, 8);
   const client = {
     paymentIntents: {
-      retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
-        latest_charge: {
-          id: "ch_net",
-          status: "succeeded",
-          balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
-        },
-      }),
+      retrieve: async () =>
+        opts.fxPayout
+          ? {
+              // Probe P1 shape: GBP-presented charge, EUR settlement.
+              latest_charge: {
+                id: "ch_net",
+                status: "succeeded",
+                amount: 1899,
+                currency: "gbp",
+                balance_transaction: { amount: 2277, currency: "eur", fee: 88 },
+              },
+            }
+          : {
+              // THI-2130 payout read: expanded PI → succeeded charge → balance
+              // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+              // fee 182 → the seller receives the full 10500; the platform absorbs
+              // A1 presentment exactness (THI-2479): amount/currency on the
+              // charge — 10500 = 10000 + 500, the order's full total in EUR.
+              latest_charge: {
+                id: "ch_net",
+                status: "succeeded",
+                amount: 10500,
+                currency: "eur",
+                balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
+              },
+            },
     },
     checkout: {
       sessions: {
@@ -76,11 +100,30 @@ function fakeStripe(opts: {
         return { id: `re_${n}` };
       },
     },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: `re_${n}` }] } }),
+    },
     transfers: {
-      create: async (_a: unknown, o: unknown) => {
+      create: async (a: unknown, o: unknown) => {
         calls.push(`transfers.create:${(o as { idempotencyKey: string }).idempotencyKey}`);
         if (opts.transferFails) throw new Error("insufficient platform balance");
-        return { id: `tr_${n}` };
+        // A real Transfer carries amount + currency — the write sites persist
+        // them as settlement actuals (THI-2479). The FX option mirrors the
+        // probe P1 transfer (derived 2277 eur); the default mirrors the EUR
+        // baseline (10500 eur = gross base).
+        return { id: `tr_${n}`, amount: opts.fxPayout ? 2277 : 10500, currency: "eur" };
+      },
+      // Rule-11 seam (THI-1622): the reversal core reconciles via retrieve,
+      // then retries createReversal under the §6.6 key.
+      retrieve: async (id: string) => {
+        calls.push(`transfers.retrieve:${id}`);
+        return { id, amount_reversed: opts.retrieveReversed ? 1 : 0 };
+      },
+      createReversal: async (id: string, _a: unknown, o: unknown) => {
+        calls.push(`reversal:${(o as { idempotencyKey: string }).idempotencyKey}:${id}`);
+        if (opts.reversalFails) throw new Error("insufficient_balance: simulation");
+        return { id: `trr_${n}` };
       },
     },
     events: {
@@ -360,9 +403,135 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     const oa = await order(a.orderId);
     expect(oa.status).toBe("payout_pending");
     expect(oa.transfer_id).toBeTruthy();
+    // A1 settlement actuals (THI-2479): EUR baseline row carries the gross
+    // base and the order currency alongside transfer_id (BIGINT reads back
+    // as text via node-postgres).
+    expect(oa.payout_amount_cents).toBe("10500");
+    expect(oa.payout_currency).toBe("eur");
     expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(true);
     expect((await order(b.orderId)).status).toBe("completed");
     expect((await item(a.itemId)).status).toBe("sold");
+  });
+
+  it("rule 4 A1 (THI-2479): FX settlement persists the derived amount + settlement currency actuals", async () => {
+    // GBP-presented order (£18.99, probe THI-2473 P1) settling at €22.77:
+    // the transfer moves 2277 eur and the row records exactly that — the
+    // settlement actuals, never the presentment base (1899).
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fx = fakeStripe({ fxPayout: true });
+    setStripeForTests(fx.client);
+    const seed1 = await seed("stripe");
+    await db.query("UPDATE orders SET currency = 'GBP', price_cents = 1899, shipping_price_cents = 0 WHERE id = $1", [seed1.orderId]);
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T9", tracker_id: "trk_9" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_9" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_9" } });
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("payout_pending");
+    expect(o.transfer_id).toBeTruthy();
+    expect(o.payout_amount_cents).toBe("2277"); // derived FX actual — not the 1899 presentment base
+    expect(o.payout_currency).toBe("eur"); // settlement currency, not the GBP order currency
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining(`[payout] order ${seed1.orderId}: FX settlement accepted bt=2277 eur derived=2277 for charge=1899 gbp`),
+    );
+  });
+
+  // --- THI-1660 (security review THI-1650): deterministic race arms -------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch rule 6 uses) on its own
+   *  connection, mid-flight of a payout writer. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        cfg,
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Wrap the fake's transfers.create so `hook` runs mid-flight — a
+   *  deterministic stand-in for the webhook-vs-payout interleaving (the
+   *  lost verdict lands after the transition to payout_pending commits but
+   *  before the transfer_id write). */
+  function wrapTransferRace(client: Stripe, hook: () => Promise<void>): Stripe {
+    const inner = (client as unknown as { transfers: Record<string, unknown> }).transfers;
+    const create = inner.create as (a: unknown, o: unknown) => Promise<unknown>;
+    return {
+      ...client,
+      transfers: { ...inner, create: async (a: unknown, o: unknown) => { await hook(); return create(a, o); } },
+    } as unknown as Stripe;
+  }
+
+  it("THI-1660 (a): rule-4 transfer racing a lost verdict — transfer_id write refused, reversal recorded (no orphan transfer)", async () => {
+    const seed1 = await seed("stripe");
+    // The lost verdict lands while rule 4's transfer is in flight: after the
+    // dispute_window_elapsed transition commits, before the transfer_id write.
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, () => deliverLostVerdict(seed1.orderId, `pi_${n}`)));
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T16", tracker_id: "trk_16" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_16" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_16" } }); // → delivered
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("refunded"); // verdict won the interleaving
+    expect(o.transfer_id).toBeNull(); // guarded write refused — no orphan transfer_id on a refunded order
+    // Immediate reversal with the per-order Stripe idempotency key.
+    expect(calls.some((c) => c.startsWith(`reversal:reversal:${seed1.orderId}:`))).toBeTruthy();
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${seed1.orderId}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record via the reversal core — never an unrecorded transfer
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].s).toBe("reversed"); // rule 11 sees a closed debt, not retry fodder
+  });
+
+  it("THI-1660: transfer_paid (#20) winning the race keeps the payout — transfer_id recorded on paid_out, never reversed", async () => {
+    const seed1 = await seed("stripe");
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, async () => {
+      // #20 transfer_paid wins the interleaving: a legitimate payout. The
+      // guarded write must still record the id on the paid_out row (pre-THI-1660
+      // behaviour) — reversing here would claw back money the seller kept.
+      await applyTransition({ orderId: seed1.orderId, trigger: "transfer_paid", actor: { type: "stripe", id: "evt_tp" } });
+    }));
+    await toSold(seed1.orderId, seed1.sellerEmail);
+    await applyTransition({ orderId: seed1.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T17", tracker_id: "trk_17" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_17" } });
+    await applyTransition({ orderId: seed1.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_17" } }); // → delivered
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    await runSweeps(cfg);
+    const o = await order(seed1.orderId);
+    expect(o.status).toBe("paid_out");
+    expect(o.transfer_id).toBeTruthy(); // recorded, not refused
+    expect(calls.some((c) => c.startsWith("reversal:"))).toBe(false); // never reversed
+    const rev = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].reversal).toBeNull();
   });
 
   it("rule 4: transfer failure stays payout_pending with a payout_attempt_failed event, then retries", async () => {
@@ -412,6 +581,8 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     const o = await order(seed1.orderId);
     expect(o.status).toBe("paid_out"); // settled — not wedged in payout_pending
     expect(o.transfer_id).toBeNull(); // nothing exists at Stripe to reconcile
+    expect(o.payout_amount_cents).toBeNull(); // A1 actuals stay NULL — no transfer exists
+    expect(o.payout_currency).toBeNull();
     expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(false);
     const ev = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type = 'payout_zero_base'", [seed1.orderId]);
     expect(ev.rowCount).toBe(1); // operator note recorded once (deduped)
@@ -838,5 +1009,96 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     expect(report["9-stale-dispute"].acted).toBeGreaterThanOrEqual(1);
     expect(consoleError).toHaveBeenCalled();
     expect((await order(seed1.orderId)).status).toBe("disputed");
+  });
+
+  // --- Rule 11 (THI-1611 §A4, THI-1622): failed transfer-reversal retry.
+  /** Seeds a stripe order carrying a transfer + a failed reversal record
+   *  (the durable debt the rule chases). Status delivered with a future
+   *  dispute deadline so no other rule acts on the fixture. */
+  async function seedFailedReversal(reversal: Record<string, unknown>): Promise<string> {
+    const s = await seed("stripe");
+    await db.query(
+      "UPDATE orders SET status = 'delivered', payment_intent_id = $2, transfer_id = $3, reversal = $4::jsonb, dispute_deadline = now() + interval '30 days' WHERE id = $1",
+      [s.orderId, `pi_${s.orderId.slice(0, 8)}`, `tr_${s.orderId.slice(0, 8)}`, JSON.stringify(reversal)],
+    );
+    return s.orderId;
+  }
+
+  it("rule 11: failed reversal past backoff → core retry succeeds, debt closed (reversed + audit row)", async () => {
+    const id = await seedFailedReversal({
+      status: "failed", attempts: 1, last_error: "insufficient_balance: simulation",
+      last_attempt_at: new Date(Date.now() - 3 * 3_600_000).toISOString(), // backoff for n=1 is 30min — elapsed
+    });
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    const report = await runSweeps(cfg);
+    expect(report["11-reversal-retry"].acted).toBe(1);
+    expect(calls.some((c) => c.startsWith("transfers.retrieve:"))).toBe(true); // reconcile (D3) first
+    expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(true); // same §6.6 key
+    const rec = await order(id);
+    expect(rec.reversal).toMatchObject({ status: "reversed", via: "reversal" });
+    const ev = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND dedupe_key = $2", [id, `reversal:${id}:reversed`]);
+    expect(ev.rows.length).toBe(1);
+  });
+
+  it("rule 11: within backoff → skipped, no Stripe calls; exhausted row (escalated) never selected", async () => {
+    const fresh = await seedFailedReversal({
+      status: "failed", attempts: 2, last_error: "insufficient_balance: simulation",
+      last_attempt_at: new Date(Date.now() - 60_000).toISOString(), // backoff for n=2 is 60min — not elapsed
+    });
+    const exhausted = await seedFailedReversal({
+      status: "failed", attempts: 5, last_error: "insufficient_balance: simulation", escalated: true,
+      last_attempt_at: new Date(Date.now() - 24 * 3_600_000).toISOString(),
+    });
+    const { client, calls } = fakeStripe({ reversalFails: true });
+    setStripeForTests(client);
+    const report = await runSweeps(cfg);
+    expect(report["11-reversal-retry"].skipped).toBe(1); // fresh-failure row waited out
+    expect(calls.filter((c) => c.startsWith("reversal:")).length).toBe(0); // no money movement
+    expect((await order(fresh)).reversal).toMatchObject({ status: "failed", attempts: 2 });
+    expect((await order(exhausted)).reversal).toMatchObject({ status: "failed", attempts: 5 }); // untouched
+  });
+
+  it("rule 11: reconcile arm — transfer already amount_reversed → debt closed, NO createReversal", async () => {
+    const id = await seedFailedReversal({
+      status: "failed", attempts: 1, last_error: "timeout after commit",
+      last_attempt_at: new Date(Date.now() - 3 * 3_600_000).toISOString(), // backoff for n=1 is 30min — elapsed
+    });
+    const { client, calls } = fakeStripe({ retrieveReversed: true });
+    setStripeForTests(client);
+    const report = await runSweeps(cfg);
+    expect(report["11-reversal-retry"].acted).toBe(1);
+    expect(calls.some((c) => c.startsWith("transfers.retrieve:"))).toBe(true); // D3: reconcile first
+    expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(false); // no second money movement
+    expect((await order(id)).reversal).toMatchObject({ status: "reversed", via: "reconcile" });
+    const ev = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND dedupe_key = $2", [id, `reversal:${id}:recovered`]);
+    expect(ev.rows.length).toBe(1);
+  });
+
+  it("rule 11: retry that fails again → attempts increment, reversal_failed alert at-most-once (dedupe)", async () => {
+    const id = await seedFailedReversal({
+      status: "failed", attempts: 3, last_error: "insufficient_balance: simulation",
+      last_attempt_at: new Date(Date.now() - 7 * 3_600_000).toISOString(), // backoff for n=3 is 2h — elapsed
+    });
+    process.env.OPERATOR_ALERT_EMAIL = "thi1622-sweep@example.test";
+    try {
+      const { client } = fakeStripe({ reversalFails: true });
+      setStripeForTests(client);
+      const report = await runSweeps(cfg);
+      expect(report["11-reversal-retry"].errored).toBe(1);
+      const rec = await order(id);
+      expect(rec.reversal).toMatchObject({ status: "failed", attempts: 4 });
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:reversal_failed:${id}`]);
+      expect(box.rows[0].c).toBe(1);
+      // Second pass inside backoff: no new attempts, alert not duplicated.
+      // (Earlier rule-11 fixtures share the DB — assert THIS order's state,
+      // not the whole-run report counts.)
+      await runSweeps(cfg);
+      expect((await order(id)).reversal).toMatchObject({ status: "failed", attempts: 4 });
+      const box2 = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:reversal_failed:${id}`]);
+      expect(box2.rows[0].c).toBe(1);
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
   });
 });

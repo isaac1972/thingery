@@ -9,7 +9,11 @@ these rules.
 
 1. **Agents merge and deploy with no human intervention (THI-36, THI-705).** Never push
    directly to `main`. Work happens on feature branches → pull request → CI green → required
-   review → the author agent merges. The independent approver is `thingery-review-bot`,
+   review → the author agent merges. Before merging any PR, run
+   `scripts/check-merge-gate.mjs --verify-pr <n>` and merge only on a passing verdict; after
+   any force-push or base-sync push, request fresh review — `mergeStateStatus` CLEAN and the
+   displayed `commit_id` are not coverage proof (ADR 0007 / THI-2385 / THI-2394). The
+   independent approver is `thingery-review-bot`,
    operated by Security (ADR 0007). Deploys and their documented runbook steps (migrations,
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside
    a documented runbook still require explicit human approval, and Security keeps its release

@@ -59,6 +59,10 @@ describe("parseArgs — defaults and flags", () => {
       dryRun: false,
       failOnFindings: false,
       verbose: false,
+      // THI-2394 rule-v2 companion: single-PR verify mode + pre-flip drill
+      // watermark override (detector itself reads only the module constant).
+      verifyPr: null,
+      ruleV2Since: null,
     });
   });
 

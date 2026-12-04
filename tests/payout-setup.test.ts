@@ -17,6 +17,7 @@ import {
   payoutSetupLimiter,
   setStripeForTests,
   createCheckoutSession,
+  PayoutScheduleNotManualError,
 } from "../src/stripe.js";
 import { registerTools } from "../src/tools.js";
 
@@ -51,6 +52,9 @@ function fakeStripe(): { client: Stripe; calls: Array<{ method: string; arg: unk
     if (method === "v2.core.accounts.create") return { id: `acct_${calls.length}` };
     if (method === "v2.core.accountLinks.create") return { url: `https://onboard.test/${calls.length}` };
     if (method === "accounts.retrieve") return { id: "acct_r", type: "none", country: "EE", capabilities: {} };
+    // SB-1: canned confirmed-manual response — the module must verify the
+    // RESPONSE interval, so a non-manual return would throw instead.
+    if (method === "balanceSettings.update") return { payments: { payouts: { schedule: { interval: "manual" } } } };
     if (method === "checkout.sessions.create") return { id: "cs_test_1", url: "https://pay.test/cs1" };
     return {};
   };
@@ -65,6 +69,7 @@ function fakeStripe(): { client: Stripe; calls: Array<{ method: string; arg: unk
     checkout: { sessions: { create: rec("checkout.sessions.create"), expire: rec("checkout.sessions.expire") } },
     transfers: { create: rec("transfers.create") },
     refunds: { create: rec("refunds.create") },
+    balanceSettings: { update: rec("balanceSettings.update") },
   } as unknown as Stripe;
   return { client, calls };
 }
@@ -72,6 +77,7 @@ function fakeStripe(): { client: Stripe; calls: Array<{ method: string; arg: unk
 afterEach(() => {
   setStripeForTests(null); // reset singleton; env decides next
   delete process.env.STRIPE_SECRET_KEY;
+  delete process.env.SELLER_MANUAL_PAYOUTS; // SB-1 flag: default off for every test
 });
 
 describe("charge/payout money helpers (rev 3 §11.4 + buyer-paid-shipping §3)", () => {
@@ -223,6 +229,85 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     await getOrCreateStripeAccount(deId, fake.client);
     const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
     expect((create.arg as { identity: { country: string } }).identity.country).toBe("DE");
+  });
+
+  // --- THI-2294 SB-1: SELLER_MANUAL_PAYOUTS flag → dashboard:none + manual schedule ---
+
+  it("SB-1 flag off (default): creation byte-identical — express dashboard, NO balance_settings call", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1off', 'sb1off', 'sb1off@t.dev')");
+    const offId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1off'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const id = await getOrCreateStripeAccount(offId, fake.client);
+    expect(id).toBe("acct_1");
+    expect(fake.calls.find((c) => c.method === "v2.core.accounts.create")!.arg).toMatchObject({ dashboard: "express" });
+    expect(fake.calls.filter((c) => c.method === "balanceSettings.update")).toHaveLength(0);
+  });
+
+  it("SB-1 flag on: creates dashboard:none with the probe-accepted v2 shape and sets the manual payout schedule", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1on', 'sb1on', 'sb1on@t.dev')");
+    const onId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1on'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const id = await getOrCreateStripeAccount(onId, fake.client);
+    expect(id).toBe("acct_1");
+    // Same probe-accepted recipient shape, only the dashboard differs.
+    expect(fake.calls.find((c) => c.method === "v2.core.accounts.create")!.arg).toMatchObject({
+      dashboard: "none",
+      identity: { country: "EE" },
+      contact_email: "sb1on@t.dev",
+      metadata: { seller_id: onId },
+      defaults: { responsibilities: { fees_collector: "application", losses_collector: "application" } },
+      configuration: { recipient: { capabilities: { stripe_balance: { stripe_transfers: { requested: true } } } } },
+    });
+    // Schedule set IMMEDIATELY after creation, on the connected account.
+    const upd = fake.calls.find((c) => c.method === "balanceSettings.update")!;
+    expect(upd.arg).toEqual({ payments: { payouts: { schedule: { interval: "manual" } } } });
+    expect(upd.opts).toEqual({ stripeAccount: "acct_1" });
+    // Second call reuses the stored account — one create, one schedule set
+    // (creation-time only; SB-2/SB-3 own the re-assertion surfaces).
+    await getOrCreateStripeAccount(onId, fake.client);
+    expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "balanceSettings.update")).toHaveLength(1);
+  });
+
+  it("SB-1 flag on: balance_settings failure → PayoutScheduleNotManualError (fail closed); id stored, retry reuses it", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1fail', 'sb1fail', 'sb1fail@t.dev')");
+    const failId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1fail'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    fake.client.balanceSettings!.update = (async () => {
+      throw new Error("balance_settings unavailable");
+    }) as never;
+    await expect(getOrCreateStripeAccount(failId, fake.client)).rejects.toThrow(PayoutScheduleNotManualError);
+    // The id IS stored (no orphan-account churn on retry); the caller treats
+    // the account as NOT activation-ready until the schedule is confirmed.
+    const stored = await client.query<{ stripe_account_id: string }>(
+      "SELECT stripe_account_id FROM sellers WHERE id = $1", [failId],
+    );
+    expect(stored.rows[0].stripe_account_id).toBe("acct_1");
+    // Retry returns the stored id — exactly one v2 create (no duplicates).
+    const id = await getOrCreateStripeAccount(failId, fake.client);
+    expect(id).toBe("acct_1");
+    expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(1);
+  });
+
+  it("SB-1 flag on: an accepted-but-unapplied schedule response (interval not manual) refuses too", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1drift', 'sb1drift', 'sb1drift@t.dev')");
+    const driftId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1drift'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    fake.client.balanceSettings!.update = (async () => ({
+      payments: { payouts: { schedule: { interval: "daily" } } },
+    })) as never;
+    await expect(getOrCreateStripeAccount(driftId, fake.client)).rejects.toThrow(PayoutScheduleNotManualError);
   });
 
   it("THI-1681: stored account pre-onboarding re-syncs identity.country to the seller's address country; onboarded/legacy accounts untouched", async () => {

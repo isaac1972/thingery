@@ -28,6 +28,7 @@ import {
 import { OrderFlowError } from "./order-flow.js";
 import { shippingAddressForSeller } from "./order-flow.js";
 import { createTransferForOrder, getStripe } from "./stripe.js";
+import { reverseTransferForOrder } from "./reversal.js";
 import { createEasyPostTracker } from "./easypost.js";
 // THI-1246: the provider transport is reached only via the ShippingProvider
 // interface (src/shipping/registry.ts → src/shipping/provider.ts); easypost.ts
@@ -305,12 +306,14 @@ function storedAddressToDomain(a: Record<string, unknown>): ProviderAddress {
 /** A2: the platform's persisted label spend for the current UTC day, derived
  *  from label_purchase rows (the source of truth — replay-safe, no drift).
  *  bought_at is always ISO UTC, so its 10-char date prefix IS the UTC date. */
-async function todayLabelSpendCents(): Promise<number> {
+async function todayLabelSpendCents(eurOnly = false): Promise<number> {
   const { rows } = await pool.query<{ cents: number }>(
     `SELECT COALESCE(SUM((label_purchase->>'cost_cents')::int), 0) AS cents
        FROM orders
       WHERE label_purchase IS NOT NULL
-        AND left(label_purchase->>'bought_at', 10) = to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD')`,
+        AND left(label_purchase->>'bought_at', 10) = to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD')
+        AND ($1 = false OR label_purchase->>'currency' = 'EUR')`,
+    [eurOnly],
   );
   // SUM() is bigint — node-pg hands those back as strings; coerce here so
   // every caller (and the security-event payload) carries a real number.
@@ -710,16 +713,30 @@ export async function buyShippingLabel(
   }
 
   // Selection (spec §3): non-base-currency rates are skipped here so every
-  // stored cost_cents is comparable by plain integer; then cheapest (or the
-  // cheapest carrier-preference match) wins.
-  const selectable = shipment.rates.filter((r: ShipmentRate) => r.currency.toUpperCase() === LABEL_BASE_CURRENCY);
-  const rate = pickRate(selectable, input.carrierPreference);
+  // stored cost_cents is comparable by plain integer — unless the deployment
+  // explicitly allowlists extra currencies (LABEL_NON_EUR_CURRENCIES, e.g.
+  // "GBP") while Stripe runs in TEST mode: no real money moves, and the gate
+  // auto-closes in live mode. EUR still wins whenever any EUR rate matches
+  // (today's behavior); non-EUR rates become eligible only when no EUR rate
+  // does, so the integer cheapest-compare never mixes currencies (a
+  // single-currency allowlist is the intended shape; a multi-currency one
+  // compares integer-naively in the no-EUR fallback). The A2 budget sum below
+  // stays EUR-only so the two ledgers never mix.
+  const nonEurCurrencies = cfg.stripeMode === "test" ? cfg.labelNonEurCurrencies : [];
+  const currencyOk = (r: ShipmentRate) => {
+    const c = r.currency.toUpperCase();
+    return c === LABEL_BASE_CURRENCY || nonEurCurrencies.includes(c);
+  };
+  const selectable = shipment.rates.filter(currencyOk);
+  const eurSelectable = selectable.filter((r: ShipmentRate) => r.currency.toUpperCase() === LABEL_BASE_CURRENCY);
+  const rate = pickRate(eurSelectable, input.carrierPreference) ?? pickRate(selectable, input.carrierPreference);
   if (!rate) {
+    const currencyPhrase = `the account currency (${LABEL_BASE_CURRENCY}${nonEurCurrencies.length > 0 ? ` or ${nonEurCurrencies.join("/")}` : ""})`;
     throw new OrderFlowError(
       "label_no_rate",
       input.carrierPreference
-        ? `No rate matched carrier preference "${input.carrierPreference}" in the account currency (${LABEL_BASE_CURRENCY}) — drop the preference or try another carrier.`
-        : `No rates were quoted for this shipment in the account currency (${LABEL_BASE_CURRENCY}).`,
+        ? `No rate matched carrier preference "${input.carrierPreference}" in ${currencyPhrase} — drop the preference or try another carrier.`
+        : `No rates were quoted for this shipment in ${currencyPhrase}.`,
     );
   }
 
@@ -733,8 +750,11 @@ export async function buyShippingLabel(
 
   // A2 platform daily budget, derived from persisted spend (spec §“Spend
   // controls”): 0 = kill switch — every purchase is refused while tracker-only
-  // flows continue unchanged. Every refusal emits the alert event.
-  const spentToday = await todayLabelSpendCents();
+  // flows continue unchanged. Every refusal emits the alert event. When non-EUR
+  // rates are active the sum is EUR-only so currencies never mix in one
+  // integer ledger (non-EUR spend is bounded by the A1 cap in its own currency
+  // + the per-seller quota instead; it is test-mode-only).
+  const spentToday = await todayLabelSpendCents(nonEurCurrencies.length > 0);
   if (cfg.labelDailyBudgetCents <= 0 || spentToday + rate.costCents > cfg.labelDailyBudgetCents) {
     logSecurityEvent(
       { type: "label_budget_exceeded", cost_cents: rate.costCents, daily_total_cents: spentToday, budget_cents: cfg.labelDailyBudgetCents },
@@ -901,11 +921,41 @@ export async function releaseFunds(orderId: string, buyerId: string): Promise<Re
 
   try {
     const transfer = await createTransferForOrder(order, destination, stripe);
-    const { rows } = await pool.query<OrderRow>(
-      "UPDATE orders SET transfer_id = $2 WHERE id = $1 RETURNING *",
-      [orderId, transfer.id],
+    // A1 settlement actuals (spec THI-2467 §7): persist what the transfer
+    // really moved — amount and settlement currency — in the same write as
+    // transfer_id. Zero-base payouts (THI-1013) carry id null: no transfer
+    // exists, so both actuals stay NULL.
+    // THI-1660 (security review THI-1650): guarded write — see
+    // releaseWithReconcile (routes.ts). If the order left payout_pending
+    // while the transfer was in flight (lost-dispute verdict #22l), refuse
+    // the transfer_id, reverse immediately through the reversal core;
+    // a #20 transfer_paid race winner is legitimate — record the id.
+    const guarded = await pool.query<OrderRow>(
+      "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'payout_pending' RETURNING *",
+      [orderId, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
     );
-    return { order: rows[0] };
+    if (guarded.rowCount === 1) return { order: guarded.rows[0] };
+    const after = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [orderId]);
+    const winner = after.rows[0];
+    if (winner?.status === "paid_out" && typeof transfer.id === "string") {
+      await pool.query(
+        "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'paid_out' AND transfer_id IS NULL",
+        [orderId, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
+      );
+      const landed = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [orderId]);
+      return { order: landed.rows[0] ?? winner };
+    }
+    if (winner && winner.status !== "payout_pending" && typeof transfer.id === "string") {
+      console.error(
+        `[fulfillment] order ${orderId}: transfer ${transfer.id} arrived after the order left payout_pending (${winner.status}) — reversing (THI-1660)`,
+      );
+      await reverseTransferForOrder({ ...winner, transfer_id: transfer.id }, { stripe });
+      return {
+        order: winner,
+        note: "Funds were released, but the order was refunded by a lost chargeback while the payout was in flight — the payout transfer is being reversed.",
+      };
+    }
+    return { order: winner ?? next };
   } catch (err) {
     await pool.query(
       `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)

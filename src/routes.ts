@@ -125,6 +125,7 @@ import {
   escapeHtml,
 } from "./web-pages.js";
 import { getStripe, createRefundForOrder, createTransferForOrder, isNothingDueRefund, retrieveTransfer, getPayoutSetup } from "./stripe.js";
+import { reverseTransferForOrder } from "./reversal.js";
 
 const authAttemptLimiter = new RateLimiter(10, 60 * 60_000); // 10 signups/logins per IP per hour
 const apiKeyRotateLimiter = new RateLimiter(10, 60 * 60_000); // 10 key rotations per seller per hour (THI-114)
@@ -2400,19 +2401,19 @@ api.post("/admin/reviews/:id/hide", asyncHandler(async (req: Request, res: Respo
 const ADMIN = { type: "admin" as const };
 
 /** §6.6 refund-after-transfer: reverse the transfer (full, idempotent per
- * order), then refund the charge from the platform balance; alert the
- * operator to any shortfall — never silently drop funds. */
+ * order), then refund the charge from the platform balance. The reversal
+ * core (src/reversal.ts, THI-1611 §A4) owns the clawback outcome — durable
+ * orders.reversal state + deduped audit events + operator alerts; a failed
+ * reversal is tracked debt that rule 11 retries (never a lost log line).
+ * The refund below proceeds regardless — buyer-first is correct. */
 async function refundAfterTransfer(order: OrderRow): Promise<{ refundId: string | null; nothingDue: boolean }> {
   const stripe = getStripe();
   if (!stripe) throw new Error("payments_not_configured");
   if (order.transfer_id && !order.refund_id) {
-    await stripe.transfers
-      .createReversal(order.transfer_id, {}, { idempotencyKey: `reversal:${order.id}` })
-      .catch((err: unknown) => console.error(`[admin] reversal of ${order.transfer_id} failed (${(err as Error).message}) — refund continues from platform balance`));
-    console.error(
-      `[admin] operator alert: order ${order.id} refunded after transfer ${order.transfer_id} — ` +
-        `platform-balance shortfall possible (transfer ${order.transfer_id} reversed; reserve policy §6.4)`,
-    );
+    // Outcome-based logging lives in the core (D7): one info line on
+    // success, the operator-alert floor on failure — the old unconditional
+    // "shortfall possible" console.error fired even on success.
+    await reverseTransferForOrder(order, { stripe });
   }
   if (order.refund_id) return { refundId: null, nothingDue: false }; // refund already in flight — reconcile, never duplicate (F3)
   // §6 admin policy default: with a platform label bought, the line is
@@ -2459,7 +2460,33 @@ async function releaseWithReconcile(order: OrderRow): Promise<void> {
   const destination = dest.rows[0]?.stripe_account_id;
   if (!destination) throw new Error("inconsistent_state: seller payout account missing");
   const transfer = await createTransferForOrder(order, destination, stripe);
-  await pool.query("UPDATE orders SET transfer_id = $2 WHERE id = $1", [order.id, transfer.id]);
+  // THI-1660 (security review THI-1650): the payout_pending status is part of
+  // the write. A lost-dispute verdict (#22l) that terminalized the order
+  // while this transfer was in flight must never receive the transfer_id —
+  // on CAS loss the transfer is reversed immediately through the reversal
+  // core (idempotency `reversal:{order_id}`; rule 11 retries on failure) —
+  // never an unrecorded transfer on a refunded order. A #20 transfer_paid
+  // race winner is legitimate: record the id on the paid_out row, never
+  // reverse it.
+  const guarded = await pool.query(
+    "UPDATE orders SET transfer_id = $2 WHERE id = $1 AND status = 'payout_pending'",
+    [order.id, transfer.id],
+  );
+  if (guarded.rowCount === 0 && typeof transfer.id === "string") {
+    const { rows } = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [order.id]);
+    const winner = rows[0];
+    if (winner?.status === "paid_out") {
+      await pool.query(
+        "UPDATE orders SET transfer_id = $2 WHERE id = $1 AND status = 'paid_out' AND transfer_id IS NULL",
+        [order.id, transfer.id],
+      );
+    } else if (winner && winner.status !== "payout_pending") {
+      console.error(
+        `[admin] order ${order.id}: transfer ${transfer.id} arrived after the order left payout_pending (${winner.status}) — reversing (THI-1660)`,
+      );
+      await reverseTransferForOrder({ ...winner, transfer_id: transfer.id }, { stripe });
+    }
+  }
 }
 
 /** Shared dispute-resolution core (spec admin-dispute-ui.md, THI-569 PR-C):

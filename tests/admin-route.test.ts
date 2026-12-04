@@ -14,6 +14,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { mountApiRoutes, adminAttemptLimiter } from "../src/routes.js";
 import { setStripeForTests } from "../src/stripe.js";
 import { applyTransition } from "../src/orders.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
+import { orderFlowConfig } from "../src/config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -39,12 +42,15 @@ function fakeStripe(opts: { reversalFails?: boolean } = {}) {
   const client = {
     paymentIntents: {
       retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
+        // THI-2130 payout read: expanded PI → succeeded charge → balance
+        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+        // fee 182 → the seller receives the full 10500; the platform absorbs
+        // A1 presentment exactness (THI-2479): amount/currency on the charge.
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),
@@ -54,6 +60,10 @@ function fakeStripe(opts: { reversalFails?: boolean } = {}) {
         calls.push(`refunds.create:${(o as { idempotencyKey: string }).idempotencyKey}`);
         return { id: `re_${n}` };
       },
+    },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: `re_${n}` }] } }),
     },
     transfers: {
       create: async (_a: unknown, o: unknown) => {
@@ -243,9 +253,46 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     const r = await resolve(seed1.orderId, { outcome: "refund", note: "chargeback won by buyer" });
     expect(r.status).toBe(200);
     expect(((await r.json()) as { status: string }).status).toBe("refunding");
-    expect(calls.some((c) => c.startsWith("reversal:"))).toBe(true);
+    expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(true);
     expect(calls.some((c) => c.startsWith("refunds.create:"))).toBe(true);
-    expect(consoleError).toHaveBeenCalled(); // shortfall alert
+    // D7 (THI-1622): success logs one info line — the old unconditional
+    // "[admin] … shortfall possible" console.error fired even when the
+    // reversal landed. Success also persists the durable reversal state.
+    expect(consoleError).not.toHaveBeenCalled();
+    const rec = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rec.rows[0].reversal).toMatchObject({ status: "reversed", via: "reversal" });
+  });
+
+  it("outcome=refund with a FAILING reversal: refund proceeds + tracked debt recorded + alert (THI-1622 §A4)", async () => {
+    const { client, calls } = fakeStripe({ reversalFails: true });
+    setStripeForTests(client);
+    const seed1 = await seedDisputed("stripe", true, false);
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [seed1.orderId]);
+    const { runSweeps } = await import("../src/orders-sweep.js");
+    const { orderFlowConfig } = await import("../src/config.js");
+    const idle = { ...orderFlowConfig(), disputeStaleDays: 999, disputeAutorefundHours: 999, staleSoldDays: 999, inTransitStuckDays: 999, pickupAutoconfirmDays: 999, stuckMoneyAlertDays: 999 };
+    await runSweeps(idle);
+    await applyTransition({ orderId: seed1.orderId, trigger: "chargeback", actor: { type: "stripe", id: "dp_" }, restoreTo: "delivered" });
+    process.env.OPERATOR_ALERT_EMAIL = "thi1622@example.test";
+    consoleError.mockClear();
+    try {
+      const r = await resolve(seed1.orderId, { outcome: "refund", note: "chargeback won by buyer" });
+      expect(r.status).toBe(200); // buyer-first: the refund proceeds regardless
+      expect(((await r.json()) as { status: string }).status).toBe("refunding");
+      expect(calls.some((c) => c.startsWith("reversal:reversal:"))).toBe(true); // same §6.6 idempotency key
+      expect(calls.some((c) => c.startsWith("refunds.create:"))).toBe(true);
+      // The gap is now tracked debt, not a lost log line: durable state +
+      // deduped audit row + operator alert.
+      const rec = await db.query("SELECT reversal FROM orders WHERE id = $1", [seed1.orderId]);
+      expect(rec.rows[0].reversal).toMatchObject({ status: "failed", attempts: 1 });
+      const ev = await db.query("SELECT dedupe_key FROM order_events WHERE order_id = $1 AND dedupe_key = $2", [seed1.orderId, `reversal:${seed1.orderId}:failed:1`]);
+      expect(ev.rows.length).toBe(1);
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:reversal_failed:${seed1.orderId}`]);
+      expect(box.rows[0].c).toBe(1);
+      expect(consoleError).toHaveBeenCalled(); // console floor on failure
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
   });
 
   it("outcome=release (stripe): payout_pending + transfer created", async () => {
@@ -258,6 +305,75 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     expect(body.status).toBe("payout_pending"); // #19
     expect(body.transfer_id).toBeTruthy();
     expect(calls.some((c) => c.startsWith("transfers.create:payout:"))).toBe(true);
+  });
+
+  // --- THI-1660 (security review THI-1650): deterministic race arm --------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch rule 6 uses) on its own
+   *  connection, mid-flight of the admin release. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        orderFlowConfig(),
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Wrap the fake's transfers.create so `hook` runs mid-flight — the lost
+   *  verdict lands after #19 commits but before the transfer_id write. */
+  function wrapTransferRace(client: Stripe, hook: () => Promise<void>): Stripe {
+    const inner = (client as unknown as { transfers: Record<string, unknown> }).transfers;
+    const create = inner.create as (a: unknown, o: unknown) => Promise<unknown>;
+    return {
+      ...client,
+      transfers: { ...inner, create: async (a: unknown, o: unknown) => { await hook(); return create(a, o); } },
+    } as unknown as Stripe;
+  }
+
+  it("THI-1660 (b): admin release racing a lost verdict — transfer_id write refused, reversal recorded", async () => {
+    const seed1 = await seedDisputed("stripe", true);
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, () => deliverLostVerdict(seed1.orderId, `pi_${n}`)));
+    const r = await resolve(seed1.orderId, { outcome: "release", note: "racing the verdict" });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as { status: string; transfer_id: string | null };
+    expect(body.status).toBe("refunded"); // verdict won the interleaving
+    expect(body.transfer_id).toBeNull(); // guarded write refused
+    const row = await status(seed1.orderId);
+    expect(row.status).toBe("refunded");
+    expect(row.transfer_id).toBeNull();
+    // Immediate reversal with the per-order Stripe idempotency key, through
+    // the reversal core (rule 11 retries on failure).
+    expect(calls.find((c) => c.startsWith(`reversal:reversal:${seed1.orderId}:`))).toBeTruthy();
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${seed1.orderId}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record — the transfer is never unrecorded
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].s).toBe("reversed");
   });
 
   it("outcome=release with existing transfer: reconcile, never recreate (F3)", async () => {
@@ -341,12 +457,15 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     const client = {
     paymentIntents: {
       retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
+        // THI-2130 payout read: expanded PI → succeeded charge → balance
+        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+        // fee 182 → the seller receives the full 10500; the platform absorbs
+        // A1 presentment exactness (THI-2479): amount/currency on the charge.
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),

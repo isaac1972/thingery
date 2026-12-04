@@ -737,7 +737,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["street"],
       score: "high",
-      recommended: { street1: "Via del Corso 100", street2: null, city: "ROMA", zip_code: "00186", country: "IT" },
+      recommended: { address_line_1: "Via del Corso 100", address_line_2: null, city_locality: "ROMA", postal_code: "00186", country_code: "IT" },
     });
     const provider = new ShippoShippingProvider();
     const outcome = await provider.verifyAddress(IT_STREET_FIXTURE_INPUT);
@@ -758,7 +758,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["postal"],
       score: "high",
-      recommended: { street1: "Via Montenapoleone 1", city: "Milano", zip_code: "20121", country: "IT" },
+      recommended: { address_line_1: "Via Montenapoleone 1", city_locality: "Milano", postal_code: "20121", country_code: "IT" },
     });
     const provider = new ShippoShippingProvider();
     const outcome = await provider.verifyAddress({
@@ -775,7 +775,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["state_province"],
       score: "high",
-      recommended: { street1: "Via del Corso 100", city: "Roma", zip_code: "00186", country: "IT", state_province: "RM" },
+      recommended: { address_line_1: "Via del Corso 100", city_locality: "Roma", postal_code: "00186", country_code: "IT", state_province: "RM" },
     });
     const provider = new ShippoShippingProvider();
     const outcome = await provider.verifyAddress(IT_STREET_FIXTURE_INPUT);
@@ -788,7 +788,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
     state.body = validateResponse({
       value: "invalid",
       reason: "address_premise_invalid",
-      recommended: { street1: "Piazza del Duomo 1", city: "Milano", zip_code: "20122", country: "IT" },
+      recommended: { address_line_1: "Piazza del Duomo 1", city_locality: "Milano", postal_code: "20122", country_code: "IT" },
     });
     const provider = new ShippoShippingProvider();
     const outcome = await provider.verifyAddress({
@@ -816,7 +816,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["postal"],
       score: "high",
-      recommended: { street1: "Kurfürstendamm 21", city: "Berlin", zip_code: "10719", country: "DE" },
+      recommended: { address_line_1: "Kurfürstendamm 21", city_locality: "Berlin", postal_code: "10719", country_code: "DE" },
     });
     const provider = new ShippoShippingProvider();
     const outcome = await provider.verifyAddress({
@@ -854,7 +854,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["name_tag"],
       score: "high",
-      recommended: { street1: "Via del Corso 100", city: "Roma", zip_code: "00186", country: "IT" },
+      recommended: { address_line_1: "Via del Corso 100", city_locality: "Roma", postal_code: "00186", country_code: "IT" },
     });
     const provider = new ShippoShippingProvider();
     await expect(provider.verifyAddress(IT_STREET_FIXTURE_INPUT)).resolves.toEqual({ status: "unverified" });
@@ -871,7 +871,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["street"],
       score: "high",
-      recommended: { street1: "Via del Corso 100", city: "Roma", zip_code: "00186", country: "IT" },
+      recommended: { address_line_1: "Via del Corso 100", city_locality: "Roma", postal_code: "00186", country_code: "IT" },
       recommendedInAnalysis: true,
     });
     const provider = new ShippoShippingProvider();
@@ -884,7 +884,7 @@ describe("verifyAddress — the nine fixtures (6-row mapping)", () => {
       value: "partially_valid",
       changed: ["street"],
       score: "high",
-      recommended: { street1: "Via del Corso 100" }, // city/zip/country missing
+      recommended: { address_line_1: "Via del Corso 100" }, // city/zip/country missing
     });
     const provider = new ShippoShippingProvider();
     await expect(provider.verifyAddress(IT_STREET_FIXTURE_INPUT)).resolves.toEqual({ status: "unverified" });
@@ -905,13 +905,64 @@ describe("verifyAddress — wire hygiene", () => {
     expect(url.startsWith("https://api.goshippo.com/v2/addresses/validate?")).toBe(true);
     expect(init.method).toBe("GET");
     const params = new URL(url).searchParams;
-    expect(params.get("street1")).toBe("Via del Corso 100");
-    expect(params.get("street2")).toBe("Int 3");
-    expect(params.get("city")).toBe("Roma");
-    expect(params.get("zip_code")).toBe("00186");
-    expect(params.get("country")).toBe("IT");
-    expect([...params.keys()].sort()).toEqual(["city", "country", "street1", "street2", "zip_code"].sort());
+    expect(params.get("address_line_1")).toBe("Via del Corso 100");
+    expect(params.get("address_line_2")).toBe("Int 3");
+    expect(params.get("city_locality")).toBe("Roma");
+    expect(params.get("postal_code")).toBe("00186");
+    expect(params.get("country_code")).toBe("IT");
+    expect([...params.keys()].sort()).toEqual(["city_locality", "country_code", "address_line_1", "address_line_2", "postal_code"].sort());
     expect(params.get("name")).toBeNull();
+  });
+
+  // Fixture 1b — verbatim Shippo TEST-mode evidence (recorded 2026-12-02,
+  // GET /v2/addresses/validate, US zip typo): partially_valid + changed
+  // [postal_code, state_province, address_line_1] + recommended_address
+  // confidence high → row 3 (suggested). Proves the suggested branch is
+  // reachable in TEST mode — no live key required.
+  it("1b. TEST-mode US zip typo (recorded evidence) → suggested", async () => {
+    setEnv("SHIPPO_API_KEY", "shippo_test_KEY");
+    const state = {
+      body: {
+        original_address: {
+          address_line_1: "1600 Amphitheatre Parkway", city_locality: "Mountain View",
+          postal_code: "94043x", country_code: "US",
+        },
+        recommended_address: {
+          address_line_1: "1600 Amphitheatre Pkwy", city_locality: "Mountain View",
+          state_province: "CA", postal_code: "94043-1351", country_code: "US",
+          complete_address: "1600 Amphitheatre Pkwy; Mountain View CA 94043-1351; US",
+          confidence_result: {
+            score: "high", code: "postal_data_match",
+            description: "The address has been completely verified to the most granular level possible.",
+          },
+        },
+        analysis: {
+          validation_result: {
+            value: "partially_valid",
+            reasons: [{ code: "address_abbreviation_fixed", type: "correction", description: "Address inputted was standardized for abbreviations according to postal authority rules." }],
+          },
+          address_type: "commercial",
+          changed_attributes: ["postal_code", "state_province", "address_line_1"],
+        },
+        geo: { latitude: 37.42356, longitude: -122.08652 },
+      },
+    };
+    const { calls } = stubValidate(state);
+    const provider = new ShippoShippingProvider();
+    const outcome = await provider.verifyAddress({
+      name: "Probe Buyer", line1: "1600 Amphitheatre Parkway", city: "Mountain View", postalCode: "94043x", country: "US",
+    });
+    expect(calls.length).toBe(1);
+    expect(outcome).toEqual({
+      status: "suggested",
+      suggestion: {
+        name: "Probe Buyer",
+        line1: "1600 Amphitheatre Pkwy",
+        city: "Mountain View",
+        postalCode: "94043-1351",
+        country: "US",
+      },
+    });
   });
 
   it("respects the caller's signal (passed through to fetch)", async () => {

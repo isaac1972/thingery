@@ -1031,21 +1031,42 @@ becomes payout-ready. Confirm one seller onboarding (flag flips in `sellers`)
 before declaring live mode operational; the test-mode rehearsal step with its
 evidence checklist is `stripe-live-rehearsal.md` in thingery/platform (THI-571).
 
-**Payout verification (seller-borne fees).** Sellers bear the Stripe processing
-fee (ADR 0003 amendment): the seller transfer is **gross − fee**
-(`src/stripe.ts` `sellerNetTransferCents`), with the fee read at payout time
-from the PaymentIntent's latest-charge **balance transaction** (settlement
-source of truth). Expected €1 verification order: buyer pays €1.00, seller
-receives ~€0.73 (~€0.27 standard EEA fee) — that is correct behavior under the
-model, not a bug; platform net cost per completed order is €0. When verifying a
-payout (read-only, e.g. Stripe CLI `payment_intents retrieve … --expand
-latest_charge.balance_transaction`): the transfer amount must equal
-`bt.amount − bt.fee`, and `bt.amount` must equal the order gross (Security
-THI-375 R1 invariant — a mismatch fails closed, never nets against a wrong
-base). If the platform account settles in a currency ≠ the item currency,
-payouts fail closed by design (currency invariant): the order stays
-`payout_pending`, the deadline sweep retries, and the rule-7 alert fires —
-that is a funding-setup signal (platform payout currency), not a code bug.
+**Payout verification (platform-covered fees, THI-2130; A1 settlement, THI-2479).** The platform covers
+the Stripe processing fee (ADR 0003 amendment 2): the seller transfer is the
+**full gross payout base** (`src/stripe.ts` `sellerNetTransfer`) in the charge's
+**settlement currency** (ADR 0003 amendment 3, spec THI-2467 §7). The buyer's latest-charge
+**balance transaction** is the settlement source of truth, checked against two
+invariants before any money moves: the charge must present the order currency
+for the order's full total (**presentment exactness**), and the balance
+transaction must name that charge as its `source` (**structural settlement
+binding**) — any mismatch fails closed, never transfers against a wrong base.
+Expected €1 verification order: buyer pays €1.00, seller receives
+**€1.00**; ~€0.27 (standard EEA fee) stays on the platform balance as the
+absorbed fee — that is correct behavior under the model, not a bug. When
+verifying a payout (read-only, e.g. Stripe CLI `payment_intents retrieve …
+--expand latest_charge.balance_transaction`):
+
+- **Same-currency settlement** (`bt.currency` = order currency): the transfer
+  amount must equal the order's payout base (item + shipping), and `bt.amount`
+  must equal the order's full charge total — the pre-A1 invariants, unchanged.
+- **FX settlement** (`bt.currency` ≠ order currency; probe-confirmed live for
+  GBP→EUR at current rates — THI-2473; other pairs rely on fail-closed retry +
+  rule-7 alerting, never generalized): the transfer amount is the **derived
+  settlement share** `round(payout base × bt.amount / charge total)` in
+  `bt.currency`, persisted on the order (`payout_amount_cents`/`payout_currency`),
+  with one structured `[payout] … FX settlement accepted …` log line per payout.
+
+**Configuration surface (settlement payouts).** The settlement change adds no
+configuration: no new env keys, no mode flags, and no TEST/LIVE branch — one
+code path, identical in both Stripe modes. The only schema delta is two
+nullable `orders` columns (`payout_amount_cents BIGINT`, `payout_currency
+CHAR(3)`) recording what the seller transfer actually moved; the standard
+idempotent schema step applies them on the next deploy (additive, no
+backfill, no down-migration). They are written in the same UPDATE as
+`transfer_id` at the two payout write sites (inline release, sweep retry);
+rows predating the deploy and zero-base orders (no transfer exists) stay
+NULL. Surfacing them in order payloads is a later, read-side change.
+
 On refunded orders buyers are refunded in full and Stripe keeps the fee; the
 platform's exposure per refunded order is bounded by that fee.
 
@@ -1070,6 +1091,41 @@ future payouts offset until the negative balance clears. If a dispute is later
 WON after a reversal pulled the payout back, compensate the seller with a
 manual Stripe-dashboard transfer — there is no re-release transition from
 `paid_out` by design.
+
+**Failed transfer reversals — tracked debt (THI-1611 A4).** The §6.6
+refund-after-transfer path and the sweep retry (rule 11) share one core
+(`src/reversal.ts`) and one durable record: the `orders.reversal` JSONB
+column plus deduped `transfer_reversal` `order_events` rows. The A3
+post-payout recovery records its own deduped `transfer_reversal` audit row
+and shares the same §6.6 idempotency key and `reversal_failed` alert ref —
+adopting the shared core there is the next step. A FAILED reversal never
+blocks the buyer refund (buyer-first: the platform carries the gap as
+tracked debt, not a lost log line). Operator-visible signal
+(`OPERATOR_ALERT_EMAIL` set):
+
+- `operator.reversal_failed.v1` — first failure per order (at-most-once
+  dedupe, shared across paths). Real money is still with the seller; the
+  sweep (rule 11) retries automatically — 5 attempts, backoff
+  min(15min·2ⁿ, 6h). No action needed until escalation.
+- `operator.reversal_escalated.v1` — retries exhausted (terminal for
+  automation). **Action: reverse the transfer manually via the Stripe
+  dashboard; the seller's future earnings carry the negative balance.** The
+  order row stays `reversal = failed` until the debt is closed.
+
+Tracked-debt listing query (any failed reversal not yet closed):
+
+```sql
+SELECT id, created_at, reversal->>'attempts' AS attempts,
+       reversal->>'last_error' AS last_error
+FROM orders WHERE reversal->>'status' = 'failed'
+ORDER BY created_at;
+```
+
+The retry arm reconciles before every attempt (a reversal whose response was
+lost shows up via `transfers.retrieve` as already `amount_reversed` — marked
+reversed without a second money movement) and reuses the §6.6 idempotency
+key `reversal:{order_id}`, so manual dashboard actions and automatic retries
+never double-reverse.
 
 **Rollback (documented path back to the kill switch).** Comment out or remove the
 `STRIPE_*` lines in `/opt/thingery/.env`, then

@@ -14,6 +14,9 @@ import { createOrder, shareShippingAddress } from "../src/order-flow.js";
 import { OrderFlowError, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds, buyShippingLabel, MAX_LABELS_PER_SELLER_PER_DAY } from "../src/fulfillment.js";
 import { runSweeps } from "../src/orders-sweep.js";
 import { registerTools } from "../src/tools.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
+import { orderFlowConfig } from "../src/config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -42,21 +45,41 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
     checkout: { sessions: { create: async () => ({ id: `cs_${n0}_${++csSeq}`, url: `https://pay.test/${n0}/${csSeq}` }) } },
     paymentIntents: {
       retrieve: async () => ({
-        // THI-374 netting read: expanded PI → succeeded charge → balance
-        // transaction. Test orders are 10000 + 500 = 10500 gross (eur);
-        // fee 182 → seller transfer 10318, platform keeps 0.
+        // THI-2130 payout read: expanded PI → succeeded charge → balance
+        // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
+        // fee 182 → the seller receives the full 10500; the platform absorbs
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
+          // A1 presentment exactness (THI-2479): the charge must carry the
+          // order's currency for its full total (10500 = 10000 + 500).
+          amount: 10500,
+          currency: "eur",
           balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
         },
       }),
+    },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: "re_lost" }] } }),
     },
     transfers: {
       create: async (a: unknown, o: unknown) => {
         calls.push(`transfers.create:${(o as { idempotencyKey: string }).idempotencyKey}:${(a as { amount: number }).amount}`);
         if (transferImpl) return transferImpl();
-        return { id: `tr_${n0}` };
+        // Real-Transfer shape incl. settlement actuals (THI-2479): the
+        // release write persists transfer.amount/currency.
+        return { id: `tr_${n0}`, amount: (a as { amount: number }).amount, currency: "eur" };
+      },
+      // THI-1660 seam: the reversal core reconciles via retrieve, then
+      // createReversal under the §6.6 per-order idempotency key.
+      retrieve: async (id: string) => {
+        calls.push(`transfers.retrieve:${id}`);
+        return { id, amount_reversed: 0 };
+      },
+      createReversal: async (id: string, _a: unknown, o: unknown) => {
+        calls.push(`createReversal:${(o as { idempotencyKey: string }).idempotencyKey}:${id}`);
+        return { id: `trr_${n0}`, amount: 10500 };
       },
     },
   } as unknown as Stripe;
@@ -297,7 +320,13 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     const result = await releaseFunds(order.id, buyerId);
     expect(result.order.status).toBe("payout_pending");
     expect(result.order.transfer_id).toBe(`tr_${n0}`);
-    expect(calls).toEqual([`transfers.create:payout:${order.id}:10318`]); // net of the 182c fee (THI-374)
+    expect(calls).toEqual([`transfers.create:payout:${order.id}:10500`]); // full gross — the platform covers the fee (THI-2130)
+    // A1 settlement actuals (THI-2479): the release write persists what the
+    // transfer really moved — the gross base in the settlement currency
+    // (BIGINT reads back as text via node-postgres).
+    const stored = await db.query("SELECT payout_amount_cents, payout_currency FROM orders WHERE id = $1", [order.id]);
+    expect(stored.rows[0].payout_amount_cents).toBe("10500");
+    expect(stored.rows[0].payout_currency).toBe("eur");
   });
 
   it("release_funds stripe: transfer failure keeps payout_pending, logs payout_attempt_failed", async () => {
@@ -317,6 +346,67 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     expect(evt.rows[0].c).toBe(1);
   });
 
+  // --- THI-1660 (security review THI-1650): deterministic race arm ---------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch the webhook uses) on its own
+   *  connection, mid-flight of release_funds' transfer. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        orderFlowConfig(),
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  it("THI-1660 (c): release_funds transfer racing a lost verdict — write guarded, reversal recorded, row surfaced refunded", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: "pi_c_race" } });
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T10" });
+    await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt" } });
+    await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt2" } }); // delivered
+    const { client, calls } = fakeStripe(async () => {
+      // The lost verdict lands while the transfer is in flight: after #17
+      // moved the order to payout_pending, before the transfer_id write.
+      await deliverLostVerdict(order.id, "pi_c_race");
+      return { id: "tr_c_race" };
+    });
+    setStripeForTests(client);
+    const result = await releaseFunds(order.id, buyerId);
+    expect(result.order.status).toBe("refunded"); // verdict won the interleaving
+    expect(result.order.transfer_id).toBeNull(); // guarded write refused
+    expect(result.note).toContain("lost chargeback");
+    expect(calls).toContain(`createReversal:reversal:${order.id}:tr_c_race`); // immediate reversal, per-order idempotency key
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${order.id}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record via the reversal core — never an unrecorded transfer
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [order.id]);
+    expect(rev.rows[0].s).toBe("reversed");
+  });
+
   // -------------------------------------------------------------------------
   // buy_shipping_label (#5b — spec docs/specs/label-purchase.md, THI-568 PR-B)
   // -------------------------------------------------------------------------
@@ -324,6 +414,9 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
   const FROM_ADDR = { name: "Seller", line1: "Corso Buenos Aires 2", city: "Milan", postalCode: "20122", country: "IT" };
   const RATE_DHL_EUR = { id: "rate_dhl_eur", carrier: "DHLExpress", service: "ExpressWorldwide", rate: "9.90", currency: "EUR" };
   const RATE_USPS_EUR = { id: "rate_usps_eur", carrier: "USPS", service: "Priority", rate: "12.30", currency: "EUR" };
+  // THI-2459: GBP rates are what GB→GB lanes actually quote (THI-2439) — the
+  // Shippo-test-purchasable carriers (Hermes UK, DPD UK) are GBP-only.
+  const RATE_HERMES_GBP = { id: "rate_hermes_gbp", carrier: "Hermes", service: "ParcelShopDropoff", rate: "2.85", currency: "GBP" };
 
   /** EasyPost fetch stub: quotes `rates` on /v2/shipments, buys on /buy.
    *  `onBuy` runs inside the /buy handler — the hook for the cancel race.
@@ -663,6 +756,100 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
       expect(tracked.order.status).toBe("label_issued");
     } finally {
       spy.mockRestore();
+      restore();
+    }
+  });
+
+  // --- THI-2459: test-mode non-EUR flat-label allowance (LABEL_NON_EUR_CURRENCIES) ---
+
+  function cleanupNonEur() {
+    delete process.env.LABEL_NON_EUR_CURRENCIES;
+    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.LABEL_MAX_COST_CENTS;
+  }
+
+  it("default stays EUR-only: GBP-only shipment → label_no_rate, no /buy (behavior byte-identical when the allowlist is unset)", async () => {
+    const { order, ep, restore } = await seedSoldOrderWithLabels([RATE_HERMES_GBP]);
+    try {
+      const err = await buyShippingLabel(order.id, sellerId, BUY_INPUT).catch((e: unknown) => e as OrderFlowError);
+      expect((err as OrderFlowError).code).toBe("label_no_rate");
+      expect((err as OrderFlowError).message).toContain("account currency (EUR)");
+      expect(ep.buyCalls()).toBe(0);
+    } finally {
+      cleanupNonEur();
+      restore();
+    }
+  });
+
+  it("allowlist + Stripe test mode: GBP-only shipment buys the GBP rate; the A2 EUR ledger stays EUR-only", async () => {
+    process.env.LABEL_NON_EUR_CURRENCIES = "GBP";
+    const { order, ep, restore } = await seedSoldOrderWithLabels([RATE_HERMES_GBP]);
+    const s1 = sellerId;
+    // Two prior labels today: EUR 19000 (counts) + GBP 1600 (must NOT count —
+    // unfiltered sum 19000+1600+285=20885 would refuse; filtered 19000+285 passes).
+    const other = await seedOrder();
+    await confirmPayment(other.id, sellerId); // harness rotates sellerId per seed
+    await db.query(`UPDATE orders SET label_purchase = $2 WHERE id = $1`, [
+      other.id, JSON.stringify({ shipment_id: "shp_eur", rate_id: "r", carrier: "X", service: "S", cost_cents: 19000, currency: "EUR", bought_at: new Date().toISOString() }),
+    ]);
+    const gbpSeed = await seedOrder();
+    await confirmPayment(gbpSeed.id, sellerId);
+    await db.query(`UPDATE orders SET label_purchase = $2 WHERE id = $1`, [
+      gbpSeed.id, JSON.stringify({ shipment_id: "shp_gbp", rate_id: "r", carrier: "Hermes", service: "S", cost_cents: 1600, currency: "GBP", bought_at: new Date().toISOString() }),
+    ]);
+    // Set the test-mode key only after seeding — confirmPayment on off_platform
+    // orders must run in the same env as the other tests.
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    try {
+      const result = await buyShippingLabel(order.id, s1, BUY_INPUT);
+      expect(result.order.status).toBe("label_issued");
+      expect(result.label.cost).toBe("GBP 2.85"); // rate's own currency, £2.85
+      expect(ep.buyCalls()).toBe(1);
+    } finally {
+      cleanupNonEur();
+      restore();
+    }
+  });
+
+  it("allowlist ignored when Stripe runs in live mode: the gate auto-closes, no /buy", async () => {
+    process.env.LABEL_NON_EUR_CURRENCIES = "GBP";
+    process.env.STRIPE_SECRET_KEY = "sk_live_k1";
+    const { order, ep, restore } = await seedSoldOrderWithLabels([RATE_HERMES_GBP]);
+    try {
+      const err = await buyShippingLabel(order.id, sellerId, BUY_INPUT).catch((e: unknown) => e as OrderFlowError);
+      expect((err as OrderFlowError).code).toBe("label_no_rate");
+      expect(ep.buyCalls()).toBe(0);
+    } finally {
+      cleanupNonEur();
+      restore();
+    }
+  });
+
+  it("EUR-preferred: with the allowlist on, an EUR rate still wins over an allowed GBP rate", async () => {
+    process.env.LABEL_NON_EUR_CURRENCIES = "GBP";
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const { order, ep, restore } = await seedSoldOrderWithLabels([RATE_HERMES_GBP, RATE_DHL_EUR]);
+    try {
+      const result = await buyShippingLabel(order.id, sellerId, BUY_INPUT);
+      expect(result.label.cost).toBe("EUR 9.90"); // DHL EUR, not £2.85 Hermes
+    } finally {
+      cleanupNonEur();
+      restore();
+    }
+  });
+
+  it("A1 cap applies in the rate's own minor units: LABEL_MAX_COST_CENTS=100 refuses £2.85", async () => {
+    process.env.LABEL_NON_EUR_CURRENCIES = "GBP";
+    process.env.LABEL_MAX_COST_CENTS = "100";
+    const { order, ep, restore } = await seedSoldOrderWithLabels([RATE_HERMES_GBP]);
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    try {
+      const err = await buyShippingLabel(order.id, sellerId, BUY_INPUT).catch((e: unknown) => e as OrderFlowError);
+      expect((err as OrderFlowError).code).toBe("label_cost_exceeds_cap");
+      expect((err as OrderFlowError).message).toContain("GBP 2.85");
+      expect(ep.buyCalls()).toBe(0);
+    } finally {
+      cleanupNonEur();
       restore();
     }
   });

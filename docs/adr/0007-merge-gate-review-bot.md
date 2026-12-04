@@ -2,7 +2,7 @@
 
 - **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage.
 - **Date:** 2026-10
-- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR)
+- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR), THI-2385 (CTO Decision 1: public-repo scope ruling — raw `gh pr merge` + pre-merge coverage verification is the sanctioned public path; the driver stays platform-scoped), THI-2318 (platform rule v2: `scripts/approval-validity.mjs`, Security sign-off THI-2328), THI-2394 (rule-v2 companion + `--verify-pr` standing SOP; this amendment)
 
 ## Context
 
@@ -438,3 +438,40 @@ dismissal 11 s after a content push vs PR #450's un-dismissed main-side-only syn
 carries the THI-1065 remediation (retroactive review of the merged diff, incident record).
 A post-effective bot approval with no parsable pin at all is `unpinned` (fail-closed:
 evidence chain broken, suspect per the Decision 7 validity rule).
+
+Since 2026-12-03 (THI-2394, rule-v2 companion) the detector additionally carries the
+**public-repo mirror of platform's rule v2** (THI-2318 `scripts/approval-validity.mjs`,
+Security sign-off THI-2328 — re-implemented, never imported across repos): for merges at
+or after the `RULE_V2_SINCE` watermark, a counted approval — **bot and human** — must
+additionally postdate the earliest check-run timestamp on the recorded head (server-side
+push evidence; the API exposes `started_at`, see the mirror's `earliestCheckRunAt` field
+note), and bot approvals keep the THI-1989 pin requirement under the platform
+maximal-hex-token matcher (12–40 hex, token-boundary aware); human approvals accept
+`commit_id` == head ("approval postdating the last push with commit_id == live head",
+the THI-2385 coaching rule). The incident shape of 2026-12-01 (pre-rewrite approvals
+whose `commit_id` GitHub repainted onto the rewritten head — #461/#485/#488, THI-2385)
+refuses under S1 even though the repainted `commit_id` matches the merged head.
+**Activation is coordinated, never unilateral**: the watermark stays `null` — every
+merge keeps its v1 verdict — until the same gated change that flips platform's
+`RULE_V2_SINCE` (THI-2318 step 4: rewrite drills → desync runbook → watermark → CEO
+activation sign-off); pre-watermark merges are never retro-flagged (expand-contract).
+The detector also emits a **desync finding** (S0-equivalent of the platform driver's
+exit-7 guard, mirrored per THI-2385): a merge whose merge commit's second parent differs
+from the PR's recorded `head.sha` — the pull-ref staleness signature (dropped for 3 of 5
+THI-2318 incident pushes) — meaning the merge shipped an input the PR's reviews may
+never have covered; remediation follows the THI-1065 pattern plus a **retro purity
+attestation** where the hop delta is claimed content-neutral (the THI-2349 `f2e82f50`
+pattern, recorded on the owning verdict task per THI-2385).
+
+THI-2385's scope ruling makes pre-merge coverage verification the sanctioned public-repo
+path for every merge, driver or raw `gh`. The mechanical step is **standing SOP**:
+
+> Before merging any PR, run `node scripts/check-merge-gate.mjs --verify-pr <n>` and
+> merge only on a passing verdict (exit 0 — it prints the exact head to pin with
+> `--match-head-commit`); after any force-push or base-sync push, request fresh review —
+> `mergeStateStatus` CLEAN and the displayed `commit_id` are not coverage proof.
+
+`--verify-pr` refuses (exit 3/5/7) with the failed check and observed values per
+reviewer; `--rule-v2-since <iso>` runs the rule-v2 semantics before the coordinated flip
+for drills only (verify-only, strengthen-only — the retrospective detector has no
+override, so drills can never retro-flag history).
