@@ -1683,6 +1683,26 @@ export function registerTools(
     },
   );
 
+  // THI-2294 SB-7 (seller-balance spec §S8): the description is selected at
+  // registration from the deployment's SELLER_MANUAL_PAYOUTS flag (orderFlowConfig
+  // re-reads env per call; registration happens once at server start, so the
+  // selection follows the deployment flag). Each deployment serves the text
+  // that is TRUE for its mode — no aspirational copy at any commit (O5/§S7).
+  const payoutSetupDescription = orderFlowConfig().sellerManualPayouts
+    ? "Get set up to receive payouts when your items sell: returns Thingery's payout activation " +
+      "page URL (activation_url) and balance page URL (balance_url) when payments are enabled for this " +
+      "deployment, plus current activation status. On this deployment seller money lands on the " +
+      "seller's Thingery balance; bank transfers are whole-balance only and are done by the seller " +
+      "on the balance page (or automatically at the holding limit) — agents cannot move money and " +
+      "there is no transfer tool. Activation is optional — items stay buyable as off-platform orders " +
+      "without it — but platform payment (Stripe Checkout with buyer protection) requires it. " +
+      "Rate-limited (10 per hour per seller). Requires seller auth."
+    : "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
+      "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
+      "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
+      "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
+      "are single-use and rate-limited (10 per hour per seller). Requires seller auth.";
+
   server.registerTool(
     "get_payout_setup",
     {
@@ -1694,12 +1714,7 @@ export function registerTools(
         idempotentHint: false,
         openWorldHint: false,
       },
-      description:
-        "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
-        "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
-        "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
-        "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
-        "are single-use and rate-limited (10 per hour per seller). Requires seller auth.",
+      description: payoutSetupDescription,
       inputSchema: {},
     },
     async () => {
@@ -1731,7 +1746,16 @@ export function registerTools(
           return err("Payout setup limit reached (10 per hour) — try again later.", "rate_limited");
         }
         const accountId = await getOrCreateStripeAccount(seller.id, stripe);
-        const link = await createOnboardingLink(accountId, publicBaseUrl(), stripe);
+        // THI-2294 SB-7 (seller-balance spec §S8): on flag-on deployments NO
+        // Stripe-hosted link is minted — the tool returns Thingery's own
+        // activation page + the balance page (F2 makes createOnboardingLink
+        // refuse outright, so this branch is the contract, the guard the
+        // seatbelt). No link minted → no single-use-link semantics; the
+        // 10/hour limiter above still applies (account creation and status
+        // reads remain real work). email_required and the card-only note are
+        // mode-independent. Flag off ⇒ byte-identical hosted-link path (O5).
+        const manualPayouts = orderFlowConfig().sellerManualPayouts;
+        const link = manualPayouts ? null : await createOnboardingLink(accountId, publicBaseUrl(), stripe);
         const setup = await getPayoutSetup(seller.id);
         // THI-1625 B-2 (thi1611 spec §B2): under card-only mode the seller is
         // told why card orders may still be blocked after onboarding — the
@@ -1753,8 +1777,23 @@ export function registerTools(
               " Your payout account's country is not enabled for card orders on this deployment — onboarded listings still cannot be ordered with card payment.";
           }
         }
+        if (manualPayouts) {
+          return ok({
+            activation_url: `${publicBaseUrl()}/order/payout-setup`,
+            balance_url: `${publicBaseUrl()}/account/balance`,
+            onboarded: setup?.onboardedAt != null,
+            stripe_account_id: accountId,
+            ...(cardOrdersBlockedReason ? { card_orders_blocked_reason: cardOrdersBlockedReason } : {}),
+            note: setup?.onboardedAt
+              ? "Payout account is activated — your listings accept platform payment." + countryBlockedNote
+              : "Open the activation URL to finish payout setup (~5 minutes). Money lands on your " +
+                  "Thingery balance and moves to your bank from the balance page (always the whole " +
+                  "available balance) or automatically at the holding limit — it is never sent by an agent." +
+                  countryBlockedNote,
+          });
+        }
         return ok({
-          onboarding_url: link.url,
+          onboarding_url: link!.url,
           onboarded: setup?.onboardedAt != null,
           stripe_account_id: accountId,
           ...(cardOrdersBlockedReason ? { card_orders_blocked_reason: cardOrdersBlockedReason } : {}),

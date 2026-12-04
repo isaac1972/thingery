@@ -769,14 +769,48 @@ export async function getOrCreateStripeAccount(
   return reread.rows[0]?.stripe_account_id ?? account.id;
 }
 
+/** THI-2294 F2 (seller-balance spec §S2/§S8, rev 6): Stripe ACCEPTS hosted
+ *  onboarding links for `dashboard: none` accounts (THI-2293 spike evidence),
+ *  so "dead" is enforced here, fail closed — on a SELLER_MANUAL_PAYOUTS
+ *  deployment no Stripe-hosted flow may ever exist (board decision 1: the
+ *  platform owns requirement collection on its own activation page). The
+ *  mint throws this explicit error and fires a deduped operator alert
+ *  (opalert:payout_hosted_link_disabled:{account_id}); callers surface it as
+ *  a machine-readable failure, never a hosted URL. Flag off ⇒ byte-identical
+ *  behaviour (O5). */
+export class PayoutHostedLinkDisabledError extends Error {
+  constructor(readonly stripeAccountId: string) {
+    super(
+      `payout hosted onboarding link disabled for ${stripeAccountId} — SELLER_MANUAL_PAYOUTS deployment; use the Thingery activation page`,
+    );
+    this.name = "PayoutHostedLinkDisabledError";
+  }
+}
+
 /** Stripe-hosted onboarding link (Accounts v2 account_links, §6.3 + THI-1681).
  *  Single-use, HTTPS-only URLs (even in sandbox); refresh/return both land on
- *  the payout-setup page, which re-calls get_payout_setup for a fresh link. */
+ *  the payout-setup page, which re-calls get_payout_setup for a fresh link.
+ *  THI-2294 F2: refused outright on flag-on deployments — see
+ *  PayoutHostedLinkDisabledError. */
 export async function createOnboardingLink(
   stripeAccountId: string,
   baseUrl: string,
   stripe: Stripe = getStripe() ?? undefined!,
 ): Promise<Stripe.V2.Core.AccountLink> {
+  if (orderFlowConfig().sellerManualPayouts) {
+    console.error(
+      `[payouts] hosted onboarding link refused for ${stripeAccountId} — SELLER_MANUAL_PAYOUTS deployment (THI-2294 F2)`,
+    );
+    // The console.error floor already fired; the alert must never break the
+    // refusal path itself (same posture as alertLabelRefundStackIfPresent).
+    await planOperatorAlert({
+      kind: "payout_hosted_link_disabled",
+      ref: `payout_hosted_link_disabled:${stripeAccountId}`,
+      subject: "Hosted onboarding link mint attempted on a manual-payouts deployment",
+      payload: { stripe_account_id: stripeAccountId },
+    }).catch(() => undefined);
+    throw new PayoutHostedLinkDisabledError(stripeAccountId);
+  }
   return stripe.v2.core.accountLinks.create({
     account: stripeAccountId,
     use_case: {
