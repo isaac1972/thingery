@@ -257,15 +257,20 @@ export const SESSION_MAX_AGE_S = 30 * 24 * 3600;
  * server-side after SESSION_MAX_AGE_S; the seller's `session_epoch`
  * (sellers.session_epoch — bumped by the key-regeneration endpoint POST
  * /api/me/api-key, THI-114 spec item 3, the first revocation trigger) kills
- * every outstanding cookie for one seller at once. Cookie format: `${sellerId}.${iat}.${mac}`. One-time effect on
- * deploy: cookies in the old `sellerId.mac` format stop validating — every
- * existing session logs in again once (same accepted trade-off as the THI-11
- * `session:` prefix rollout).
+ * every outstanding cookie for one seller at once. The random `sid` (RC2,
+ * THI-2294 §S2) makes every mint a fresh unpredictable session id, so a
+ * step-up re-auth genuinely rotates the presented credential.
+ *
+ * Cookie format: `${sellerId}.${iat}.${sid}.${mac}`. One-time effect on
+ * deploy: cookies in the pre-RC2 `sellerId.${iat}.${mac}` (and pre-THI-115
+ * `sellerId.${mac}`) formats stop validating — every existing session logs
+ * in again once (same accepted trade-off as the THI-11 `session:` prefix and
+ * THI-115 `iat` rollouts).
  */
-function sessionMac(sellerId: string, iat: number, epoch: number): string {
+function sessionMac(sellerId: string, iat: number, sid: string, epoch: number): string {
   return crypto
     .createHmac("sha256", SESSION_SECRET)
-    .update(`session:${sellerId}:${iat}:${epoch}`)
+    .update(`session:${sellerId}:${iat}:${sid}:${epoch}`)
     .digest("base64url");
 }
 
@@ -274,28 +279,38 @@ export interface SessionToken {
   sellerId: string;
   /** Issue time, unix seconds. */
   iat: number;
+  /** Random per-mint session id (RC2) — rotation = a new unpredictable one. */
+  sid: string;
   mac: string;
 }
 
-/** Splits `${sellerId}.${iat}.${mac}` into parts without verifying anything. */
+/** Splits `${sellerId}.${iat}.${sid}.${mac}` into parts without verifying
+ *  anything. Legacy two-/three-part formats parse to null (fail closed at the
+ *  boundary; the MAC gate never sees them). */
 export function splitSessionToken(cookieValue: string | undefined): SessionToken | null {
   if (!cookieValue) return null;
-  // Split from the right: the mac (base64url) and iat (digits) never contain
-  // dots, so a hostile dot-riddled sellerId still parses deterministically.
+  // Split from the right: the mac (base64url) and sid (base64url) never
+  // contain dots, so a hostile dot-riddled sellerId still parses
+  // deterministically.
   const macDot = cookieValue.lastIndexOf(".");
   if (macDot <= 0) return null;
   const head = cookieValue.slice(0, macDot);
-  const iatDot = head.lastIndexOf(".");
+  const sidDot = head.lastIndexOf(".");
+  if (sidDot <= 0) return null;
+  const sid = head.slice(sidDot + 1);
+  if (sid.length === 0) return null;
+  const rest = head.slice(0, sidDot);
+  const iatDot = rest.lastIndexOf(".");
   if (iatDot <= 0) return null;
-  const iat = Number(head.slice(iatDot + 1));
+  const iat = Number(rest.slice(iatDot + 1));
   if (!Number.isInteger(iat) || iat < 0) return null;
-  return { sellerId: head.slice(0, iatDot), iat, mac: cookieValue.slice(macDot + 1) };
+  return { sellerId: rest.slice(0, iatDot), iat, sid, mac: cookieValue.slice(macDot + 1) };
 }
 
 /** Freshness + constant-time MAC check against the seller's *current* epoch. */
 function verifySessionToken(token: SessionToken, epoch: number, nowMs: number = Date.now()): boolean {
   if (nowMs / 1000 - token.iat > SESSION_MAX_AGE_S) return false;
-  const expected = sessionMac(token.sellerId, token.iat, epoch);
+  const expected = sessionMac(token.sellerId, token.iat, token.sid, epoch);
   const a = Buffer.from(token.mac);
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -306,10 +321,17 @@ function verifySessionToken(token: SessionToken, epoch: number, nowMs: number = 
  * `sellers.session_epoch` (0 until the regeneration endpoint exists) — a
  * cookie signed at a stale epoch fails verification immediately. `nowMs` is
  * injectable for tests.
- */
+ *
+ * RC2 (THI-2294 seller-balance spec §S2): each mint carries a fresh random
+ * `sid`, so the session id is genuinely rotated on every credential
+ * authentication — a step-up re-auth (login while already holding a session)
+ * always yields an unpredictable new value, never a recomputation of the old
+ * one (the pre-RC2 deterministic mint could emit an identical token when two
+ * mints landed in the same second). */
 export function signSession(sellerId: string, epoch = 0, nowMs = Date.now()): string {
   const iat = Math.floor(nowMs / 1000);
-  return `${sellerId}.${iat}.${sessionMac(sellerId, iat, epoch)}`;
+  const sid = crypto.randomBytes(12).toString("base64url");
+  return `${sellerId}.${iat}.${sid}.${sessionMac(sellerId, iat, sid, epoch)}`;
 }
 
 /** Verifies structure, 30-day freshness, and the MAC for the given epoch. */
@@ -343,6 +365,40 @@ export interface SessionSeller extends SellerRow {
 
 export async function sellerFromSession(req: Request): Promise<SessionSeller | null> {
   return sellerFromSessionValue(readCookie(req, SESSION_COOKIE));
+}
+
+/** Resolves the logged-in seller ONLY from a `thgs_` Authorization bearer —
+ *  never the cookie (THI-2294 §S5/F1): the whole-balance payout endpoint
+ *  accepts the session-bearer form exclusively, because a cross-site request
+ *  cannot attach an Authorization header while browsers attach cookies
+ *  unprompted. API keys (thg_) and OAuth tokens (thgo_) deliberately do NOT
+ *  authenticate here — no static credential can move seller money. */
+export async function sellerFromSessionBearer(req: Request): Promise<SessionSeller | null> {
+  const header = req.headers.authorization;
+  if (!header?.startsWith(`Bearer ${SESSION_BEARER_PREFIX}`)) return null;
+  return sellerFromSessionValue(header.slice(`Bearer ${SESSION_BEARER_PREFIX}`.length).trim());
+}
+
+/** RA1 (THI-2294 §S2): the seller's last ACTUAL password verification — the
+ *  only signal the account-session mint gate trusts, because sessions are
+ *  stateless HMAC cookies and a stolen long-lived cookie passes any
+ *  session-age check forever. Written ONLY here and by the credential
+ *  paths below (never on token validation or cookie refresh). */
+export async function markCredentialAuth(sellerId: string): Promise<void> {
+  await pool.query("UPDATE sellers SET last_credential_auth_at = now() WHERE id = $1", [sellerId]);
+}
+
+/** RA1 gate read: has this seller proven their credential within the last
+ *  `windowMinutes`? NULL (never verified, e.g. API-key-seeded sellers) counts
+ *  as stale — fail closed; the step-up sign-in refreshes the column. */
+export async function hasFreshCredentialAuth(sellerId: string, windowMinutes: number): Promise<boolean> {
+  const { rows } = await pool.query<{ fresh: boolean }>(
+    `SELECT (last_credential_auth_at IS NOT NULL
+             AND last_credential_auth_at >= now() - ($2 || ' minutes')::interval) AS fresh
+       FROM sellers WHERE id = $1`,
+    [sellerId, String(windowMinutes)],
+  );
+  return rows[0]?.fresh === true;
 }
 
 /** Verifies a raw session value (MAC, 30-day expiry, live `session_epoch`) —
