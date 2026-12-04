@@ -221,7 +221,7 @@ FROM (
    NULL::text, '{}'::text[]),
   ('kids', 'Baby and kids: gear, clothing, toys (leaf unspecified)', '[]',
    NULL::text, '{}'::text[]),
-  ('electronics', 'Consumer electronics (misc; see phones, computers, cameras, games, pc-components, networking, nas)',
+  ('electronics', 'Consumer electronics (misc; see phones, computers, cameras, games, pc-components, networking, nas, camera-lenses, camera-accessories)',
    '[{"key":"model","type":"string","description":"Model name/number"},
      {"key":"warranty_months","type":"number"}]',
    NULL::text, '{}'::text[]),
@@ -299,9 +299,16 @@ FROM (
      {"key":"form_factor","type":"string","enum":["tower","desktop","sff","all_in_one","rack","laptop","other"]},
      {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount chassis"}]',
    'electronics', '{"laptop"}'::text[]),
-  ('cameras', 'Cameras, lenses, drones',
+  ('cameras', 'Camera bodies (lenses → camera-lenses, accessories → camera-accessories)',
    '[{"key":"model","type":"string"},
-     {"key":"shutter_count","type":"number"}]',
+     {"key":"shutter_count","type":"number"},
+     {"key":"type","type":"string","enum":["dslr","mirrorless","compact","film","instant","action","drone","other"]},
+     {"key":"sensor_format","type":"string","enum":["full_frame","aps_c","micro_four_thirds","1_inch","medium_format","other"]},
+     {"key":"lens_mount","type":"string","description":"body mount, e.g. Canon RF, Sony E, Nikon Z, MFT"},
+     {"key":"megapixels","type":"number"},
+     {"key":"video_max_res","type":"string","enum":["720p","1080p","4k","6k","8k","other"]},
+     {"key":"ibis","type":"boolean","description":"in-body image stabilization"},
+     {"key":"weather_sealed","type":"boolean"}]',
    'electronics', '{}'::text[]),
   ('games', 'Video games and consoles (tabletop → board-games)',
    '[{"key":"platform","type":"string","enum":["nintendo_switch","ps4","ps5","xbox_one","xbox_series","pc","other"],"required":true}]',
@@ -334,6 +341,22 @@ FROM (
      {"key":"cpu_model","type":"string","description":"internal CPU, e.g. Ryzen V1500B"},
      {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount NAS"}]',
    'electronics', '{"storage-server","network-storage","diskstation"}'::text[]),
+  ('camera-lenses', 'Interchangeable lenses for camera bodies: primes and zooms',
+   '[{"key":"lens_mount","type":"string","required":true,"description":"e.g. Canon EF, Sony E, Nikon F, MFT"},
+     {"key":"focal_length_mm","type":"string","description":"focal length or range, e.g. 50, 24-70"},
+     {"key":"max_aperture","type":"string","description":"e.g. f/1.8, f/2.8-4"},
+     {"key":"zoom","type":"boolean"},
+     {"key":"image_stabilization","type":"boolean"},
+     {"key":"filter_thread_mm","type":"number"},
+     {"key":"series","type":"string","description":"e.g. Canon L, Sony G Master, Sigma Art"}]',
+   'electronics', '{"lens","lenses"}'::text[]),
+  ('camera-accessories', 'Camera gear accessories: flashes, tripods, filters, bags',
+   '[{"key":"type","type":"string","enum":["flash","tripod","filter","battery","grip","strap","bag","memory_card","light","remote","cable","cleaning","other"],"required":true},
+     {"key":"compatible_mount","type":"string","description":"mount the accessory fits, e.g. Sony E"},
+     {"key":"filter_size_mm","type":"number"},
+     {"key":"capacity_mah","type":"number","description":"battery capacity"},
+     {"key":"load_kg","type":"number","description":"tripod max load"}]',
+   'electronics', '{"tripod","speedlight","camera-bag"}'::text[]),
   -- home leaves
   ('tools', 'DIY, power tools, garden',
    '[{"key":"type","type":"string","enum":["power","hand","garden","other"]}]',
@@ -624,20 +647,29 @@ ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_onboarded_at TIMESTAMPTZ;  -
 -- reads it fail-closed (NULL ⇒ not allowed when an allowlist is set).
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_country CHAR(2);
 
--- THI-2294 seller-balance payout-security columns (additive, nullable, no
--- backfill — expand-safe). SB-3 carries them so its endpoints can read both:
+-- Seller-balance security (THI-2294 seller-balance payout-security columns):
+-- additive nullable columns — expand-safe, no backfill, no defaults (O5).
+-- SB-3 carries the first two so its endpoints can read both; SB-2 (spec rev 6)
+-- adds prev_email and starts WRITING the hold:
 -- • last_credential_auth_at (RA1): the time of the last ACTUAL password
 --   verification, written only by the credential-verification path in
 --   src/auth.ts (never on token validation or cookie refresh). Read by the
---   account-session mint gate (§S2): fresh credential auth unlocks the
---   bank-editing component set. NULL ⇒ stale ⇒ reauth_required (fail closed
---   against a stolen long-lived stateless cookie — RA1).
--- • payout_hold_until (O4): 72-hour payout hold after a bank-detail mutation.
---   Written (idempotently, RA4) by SB-2's account.updated bank-diff path;
---   read by the whole-balance endpoint and the sweep. NULL ⇒ no active hold
---   (correct until SB-2's bank-change detection starts writing it).
+--   SB-3 account-session mint gate (§S2): fresh credential auth unlocks the
+--   bank-editing component set; it also arms SB-2's email-change step-up
+--   clock. NULL ⇒ stale ⇒ reauth_required (fail closed against a stolen
+--   long-lived stateless cookie — RA1).
+-- • payout_hold_until (O4/F4): 72h payout pause after a bank add/replace.
+--   Written only inside SB-2's account.updated bank-diff event transaction
+--   (src/notify/seller-security.ts), idempotently — webhook redelivery
+--   (deduped) and failed attempts (rolled back) can never extend a running
+--   hold (RA4). Read by the SB-3 whole-balance endpoint and the sweep;
+--   SB-2's payout path honors it too. NULL ⇒ no active hold.
+-- • prev_email (N4): the previous sign-in address, kept when a
+--   platform-account email change goes through SB-2's RA1 step-up path;
+--   security notices go to BOTH addresses.
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS last_credential_auth_at TIMESTAMPTZ;
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS payout_hold_until TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS prev_email TEXT;
 
 -- Seller upload quota (THI-110 / docs/security.md §6 H3): per-seller daily
 -- count + byte caps for item-image uploads. The upload path upsert-increments

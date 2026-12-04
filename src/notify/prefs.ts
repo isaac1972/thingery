@@ -128,6 +128,11 @@ export const MONEY_EVENT_TYPES: ReadonlySet<string> = new Set([
   "seller.chargeback",
   "seller.dispute_resolved",
   "seller.payout_paid",
+  // THI-2294 spec rev 6 §S1: the payout-requirements chase. With
+  // `dashboard: none` Stripe never emails the seller — this notice is the
+  // only thing chasing a blocked payout account, so it rides the locked
+  // money class (cannot be opted out) for the same reason payout_paid does.
+  "seller.payout_requirements",
 ]);
 
 /** The policy class of an event type (or outbox template key, with or
