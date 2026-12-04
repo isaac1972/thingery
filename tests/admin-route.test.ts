@@ -14,6 +14,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { mountApiRoutes, adminAttemptLimiter } from "../src/routes.js";
 import { setStripeForTests } from "../src/stripe.js";
 import { applyTransition } from "../src/orders.js";
+import { pool } from "../src/db.js";
+import { processStripeEvent } from "../src/webhooks-stripe.js";
+import { orderFlowConfig } from "../src/config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const schemaPath = path.resolve(__dirname, "..", "db", "schema.sql");
@@ -57,6 +60,10 @@ function fakeStripe(opts: { reversalFails?: boolean } = {}) {
         calls.push(`refunds.create:${(o as { idempotencyKey: string }).idempotencyKey}`);
         return { id: `re_${n}` };
       },
+    },
+    charges: {
+      // THI-1660: lostDisputeRefundId reads the auto-refund id off the charge.
+      retrieve: async () => ({ id: "ch_lost", refunds: { data: [{ id: `re_${n}` }] } }),
     },
     transfers: {
       create: async (_a: unknown, o: unknown) => {
@@ -298,6 +305,75 @@ describe.skipIf(!available)("admin resolve-dispute route (DB + HTTP)", () => {
     expect(body.status).toBe("payout_pending"); // #19
     expect(body.transfer_id).toBeTruthy();
     expect(calls.some((c) => c.startsWith("transfers.create:payout:"))).toBe(true);
+  });
+
+  // --- THI-1660 (security review THI-1650): deterministic race arm --------
+
+  /** Deliver a charge.dispute.closed(lost) verdict through the real handler
+   *  (processStripeEvent — the same dispatch rule 6 uses) on its own
+   *  connection, mid-flight of the admin release. */
+  async function deliverLostVerdict(orderId: string, paymentIntentId: string) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await processStripeEvent(
+        {
+          id: `evt_lost_${Math.random().toString(36).slice(2, 10)}`,
+          type: "charge.dispute.closed",
+          livemode: false,
+          data: {
+            object: {
+              object: "dispute",
+              id: `dp_${Math.random().toString(36).slice(2, 10)}`,
+              payment_intent: paymentIntentId,
+              status: "lost",
+              charge: "ch_lost",
+            },
+          },
+        } as unknown as Stripe.Event,
+        client,
+        orderFlowConfig(),
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Wrap the fake's transfers.create so `hook` runs mid-flight — the lost
+   *  verdict lands after #19 commits but before the transfer_id write. */
+  function wrapTransferRace(client: Stripe, hook: () => Promise<void>): Stripe {
+    const inner = (client as unknown as { transfers: Record<string, unknown> }).transfers;
+    const create = inner.create as (a: unknown, o: unknown) => Promise<unknown>;
+    return {
+      ...client,
+      transfers: { ...inner, create: async (a: unknown, o: unknown) => { await hook(); return create(a, o); } },
+    } as unknown as Stripe;
+  }
+
+  it("THI-1660 (b): admin release racing a lost verdict — transfer_id write refused, reversal recorded", async () => {
+    const seed1 = await seedDisputed("stripe", true);
+    const { client, calls } = fakeStripe();
+    setStripeForTests(wrapTransferRace(client, () => deliverLostVerdict(seed1.orderId, `pi_${n}`)));
+    const r = await resolve(seed1.orderId, { outcome: "release", note: "racing the verdict" });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as { status: string; transfer_id: string | null };
+    expect(body.status).toBe("refunded"); // verdict won the interleaving
+    expect(body.transfer_id).toBeNull(); // guarded write refused
+    const row = await status(seed1.orderId);
+    expect(row.status).toBe("refunded");
+    expect(row.transfer_id).toBeNull();
+    // Immediate reversal with the per-order Stripe idempotency key, through
+    // the reversal core (rule 11 retries on failure).
+    expect(calls.find((c) => c.startsWith(`reversal:reversal:${seed1.orderId}:`))).toBeTruthy();
+    const ev = await db.query("SELECT event_type FROM order_events WHERE dedupe_key = $1", [`reversal:${seed1.orderId}:reversed`]);
+    expect(ev.rows.length).toBe(1); // durable record — the transfer is never unrecorded
+    expect(ev.rows[0].event_type).toBe("transfer_reversal");
+    const rev = await db.query("SELECT reversal->>'status' AS s FROM orders WHERE id = $1", [seed1.orderId]);
+    expect(rev.rows[0].s).toBe("reversed");
   });
 
   it("outcome=release with existing transfer: reconcile, never recreate (F3)", async () => {
