@@ -108,6 +108,8 @@ const TRACKING_TITLE = "Pipeline watchdog alerts";
 // Mon/Thu ops triage routine (reads run history via the API) is the
 // Actions-independent backstop for those gaps (THI-2287).
 const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
+const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
+const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
 /** Hard fetch timeout in ms. WATCHDOG_FETCH_TIMEOUT_MS override; zero,
  * garbage or negative → 30s fallback / abort, fail-closed either way
@@ -116,8 +118,6 @@ export function fetchTimeoutMs() {
   const n = Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS);
   return Number.isFinite(n) && n > 0 ? n : 30_000;
 }
-const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
-const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
 // ---------------------------------------------------------------- helpers
 
@@ -229,29 +229,31 @@ export function snapshotVars(varsJson) {
 
 /** Pure: diff two snapshots. `drill` overrides the CURRENT values (drill
  * only — production variables are untouched). Critical = deploy arm switch.
- * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
- * occurrence of a change alerts once — a later repeat of the same flip gets
- * a fresh fingerprint and alerts again — while a rerun of the same run
- * reuses the fingerprint and stays deduplicated.
  * Drill findings carry their own fingerprint namespace (`drill|var|…`): a
  * drill must never produce the marker a later REAL change of the same shape
  * would compute, or the drill's alert would permanently dedupe it away
- * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2). */
-export function varFindings(prev, next, occurrence = "", { drill = false } = {}) {
-  const out = [];
+ * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2).
+ * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
+ * occurrence of a change alerts once — a later repeat of the same flip gets
+ * a fresh fingerprint and alerts again — while a rerun of the same run
+ * reuses the fingerprint and stays deduplicated. The third argument is an
+ * options object `{ drill, occurrence }`; a bare string is accepted as the
+ * occurrence (pre-drill-namespace call shape, kept for compatibility). */
+export function varFindings(prev, next, opts = {}) {
+  const { drill = false, occurrence = "" } = typeof opts === "string" ? { occurrence: opts } : opts ?? {};
   const fpns = drill ? "drill|var" : "var";
-  const occPart = occurrence ? `|${occurrence}` : "";
+  const out = [];
   const names = [...new Set([...Object.keys(prev), ...Object.keys(next)])].sort();
   for (const name of names) {
     const from = prev[name];
     const to = next[name];
     const critical = /ENABLED$/i.test(name);
     if (from === undefined && to !== undefined) {
-      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}|${occurrence}`) });
     } else if (from !== undefined && to === undefined) {
-      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|${occurrence}`) });
     } else if (from !== to) {
-      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}|${occurrence}`) });
     }
   }
   return out;
@@ -631,7 +633,9 @@ async function modeWatchdog(args) {
   // the drill override participates in the diff (drill findings get reported,
   // in the drill fingerprint namespace) but NEVER in the saved baseline — the
   // state must track reality only
-  const findings = prior ? varFindings(prior.vars, snap, occurrenceId(), { drill: Object.keys(args.drillVars ?? {}).length > 0 }) : [];
+  const findings = prior
+    ? varFindings(prior.vars, snap, { drill: Object.keys(args.drillVars ?? {}).length > 0, occurrence: occurrenceId() })
+    : [];
   if (!prior) console.log("pipeline-watchdog: no prior state — recording baseline (no variable alerts this run)");
   if (Object.keys(args.drillVars ?? {}).length) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);
