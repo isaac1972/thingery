@@ -37,7 +37,19 @@ export type OperatorAlertKind =
   // THI-1611 §A4: failed transfer reversal (tracked debt, rule 11 retries)
   // and its escalation twin when the bounded retries exhaust.
   | "reversal_failed"
-  | "reversal_escalated";
+  | "reversal_escalated"
+  // THI-2294 §S4 (SB-6): holding-limit sweep invariant arm + N3/RA5
+  // deadline-escalation ladder. deadline_withhold is the RA5 fail-secure
+  // branch (fraud indicator — money stays put past the Stripe period);
+  // holding_override is its audited twin (no indicator — documented admin
+  // override releases the payout despite the hold).
+  | "holding_limit"
+  | "deadline_risk"
+  | "deadline_escalation"
+  | "deadline_withhold"
+  | "holding_override"
+  | "sweep_payout_error"
+  | "balance_sweep_backlog";
 
 /** Shared account-less outbox writer: one row (notification_id NULL) with
  *  ON CONFLICT (dedupe_key) DO NOTHING, ride-or-own transaction. Riding
