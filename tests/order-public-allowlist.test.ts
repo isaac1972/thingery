@@ -171,4 +171,16 @@ describe("order tools expose an explicit allowlist of fields", () => {
     vi.mocked(getOrderView).mockResolvedValue({ ...orderView, payment_url: null } as never);
     expect((await orderReturnedBy("get_order")).payment_url).toBeNull();
   });
+
+  it("get_order publishes the party names and nothing else about the accounts", async () => {
+    vi.mocked(getOrderView).mockResolvedValue({
+      ...orderView,
+      buyer_display_name: "Ana",
+      seller_display_name: "Marta",
+    } as never);
+
+    const order = await orderReturnedBy("get_order");
+
+    expect(Object.keys(order).sort()).toEqual([...VIEW_FIELDS, "buyer_display_name", "seller_display_name"].sort());
+  });
 });

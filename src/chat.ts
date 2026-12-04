@@ -549,6 +549,7 @@ function orderToPublic(order: {
   payment_deadline: Date | null; dispute_deadline: Date | null;
   status_changed_at: Date; created_at: Date; updated_at: Date; payment_url?: string | null;
   label_quote?: { amount_cents: number; currency: string; carrier: string; service: string } | null;
+  buyer_display_name?: string; seller_display_name?: string;
 }) {
   return {
     id: order.id,
@@ -569,6 +570,8 @@ function orderToPublic(order: {
     updated_at: order.updated_at,
     item_title: order.item_title,
     payment_url: order.payment_url,
+    buyer_display_name: order.buyer_display_name,
+    seller_display_name: order.seller_display_name,
     // §9: the label quote's only public projection — mode + amount, never
     // the snapshot's origin/destination addresses (party PII).
     shipping: order.label_quote

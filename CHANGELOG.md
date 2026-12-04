@@ -12,6 +12,10 @@ may change without a major version bump.
 
 ### Added
 
+- **Order parties see each other's display names.** `get_order` returns
+  `buyer_display_name` and `seller_display_name`, and order messages carry
+  `sender_display_name`. Names that signup derived from the email address are
+  masked; no email or handle is returned.
 - **Order messages have a private read position.** `list_order_messages`
   returns `last_read` and takes `mark_read` (default `true`): reading the
   first page marks the thread read for the caller's account. The other party

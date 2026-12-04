@@ -11,6 +11,7 @@
 // RECONCILE-don't-recreate on replay (THI-8 F3). The F2 paid-check refuses
 // to cancel a paid-but-webhook-pending order instead of stranding money.
 
+import { partyDisplayName } from "./display-names.js";
 import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
@@ -53,6 +54,9 @@ export type {
 export type OrderView = OrderRow & {
   item_title: string;
   payment_url: string | null;
+  /** Party names as the counterparty may see them; only single-order reads carry them. */
+  buyer_display_name?: string;
+  seller_display_name?: string;
 };
 
 export interface CreateOrderInput {
@@ -409,13 +413,22 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
 
 /** Buyer or seller only — outsiders get not_found (no existence leak). */
 export async function getOrderView(orderId: string, viewerId: string): Promise<OrderView | null> {
-  const { rows } = await pool.query<OrderRow & { item_title: string }>(
-    `SELECT o.*, i.title AS item_title FROM orders o JOIN items i ON i.id = o.item_id
+  // The emails are mask input only and are dropped before the view is built.
+  const { rows } = await pool.query<
+    OrderRow & { item_title: string; buyer_name: string; buyer_email: string | null; seller_name: string; seller_email: string | null }
+  >(
+    `SELECT o.*, i.title AS item_title,
+            b.display_name AS buyer_name, b.email AS buyer_email,
+            s.display_name AS seller_name, s.email AS seller_email
+     FROM orders o
+     JOIN items i ON i.id = o.item_id
+     JOIN sellers b ON b.id = o.buyer_id
+     JOIN sellers s ON s.id = o.seller_id
      WHERE o.id = $1 AND (o.buyer_id = $2 OR o.seller_id = $2)`,
     [orderId, viewerId],
   );
-  const order = rows[0];
-  if (!order) return null;
+  if (!rows[0]) return null;
+  const { buyer_name, buyer_email, seller_name, seller_email, ...order } = rows[0];
 
   let paymentUrl: string | null = null;
   if (order.status === "pending" && order.payment_mode === "stripe" && order.checkout_session_id) {
@@ -425,7 +438,12 @@ export async function getOrderView(orderId: string, viewerId: string): Promise<O
       paymentUrl = session?.url ?? null;
     }
   }
-  return { ...order, payment_url: paymentUrl };
+  return {
+    ...order,
+    payment_url: paymentUrl,
+    buyer_display_name: partyDisplayName(buyer_name, buyer_email),
+    seller_display_name: partyDisplayName(seller_name, seller_email),
+  };
 }
 
 /** Checkout-session URL lookup for the order capability page (spec
