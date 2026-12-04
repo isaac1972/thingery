@@ -127,6 +127,22 @@ const VERDICT_CITATION_EFFECTIVE_MS = Date.parse("2026-11-27T00:00:00Z");
 const BOT_REVIEWER_LOGINS = new Set(["thingery-review-machine", "thingery-review-bot[bot]"]);
 const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/gi;
 
+// Pinned verdict-citation exemptions, keyed by PR number. THI-2608
+// adjudication (2026-12-04): the thingery-review-machine approval on #522
+// (review id 6196036052, submitted 2026-12-04T20:08:33Z) cites its verdict in
+// prose ("verdict of record in THI-2608, comment createdAt
+// 2026-12-04T16:13:31.885Z") but not the canonical `Verdict: THI-<n> @ <ISO>`
+// line. Substance is verified — the verdict exists on THI-2608 and precedes
+// the approval (independently confirmed by DevOps pre-merge verification and
+// Security) — and reviews are immutable, so the informational flag is
+// permanently unfixable on that PR. This is NOT a regex loosening: the strict
+// VERDICT_CITATION_RE is what catches racing/fabricated approvals, so it
+// stays untouched; a review is exempt only when BOTH the PR number and the
+// review id match the pinned entry.
+const VERDICT_CITATION_EXEMPT = new Map([
+  [522, { reviewId: 6196036052, reason: "THI-2608 adjudication 2026-12-04: citation substance verified; prose form; reviews immutable" }],
+]);
+
 // ADR 0007, Decision 7 (THI-1989, head coverage): bot approvals submitted at
 // or after this time are valid only when their body pins the merged head, and
 // merged heads must be covered by approval body pins. Earlier approvals are
@@ -585,6 +601,16 @@ export function headCoverageViolation(pr, botReviews, v2 = false) {
  * well-formed citation elsewhere. GitHub-side only: whether the cited verdict
  * actually exists on the review tracker is an agent-audit control, not
  * checkable here. */
+
+/** THI-2608 adjudication: true only when BOTH the PR number and the review id
+ * match the pinned VERDICT_CITATION_EXEMPT entry. A different review on #522,
+ * or the same review id on a different PR, stays subject to the citation
+ * check — the pin exempts exactly one (pr, review) pair, nothing more. */
+export function verdictCitationExempt(prNumber, review) {
+  const pin = VERDICT_CITATION_EXEMPT.get(prNumber);
+  return pin !== undefined && pin.reviewId === review?.id;
+}
+
 export function verdictCitationViolation(review) {
   if (!review || review.state !== "APPROVED") return null;
   if (!BOT_REVIEWER_LOGINS.has(review.user?.login ?? "")) return null;
@@ -1109,7 +1135,9 @@ export async function main(argv = process.argv.slice(2)) {
         const d = desyncFinding(pr, mc.ok ? mc.json : null);
         if (d) desync.push({ number: pr.number, merged_at: pr.merged_at, ...d });
       }
-      const citeFindings = valid.map((r) => verdictCitationViolation(r)).filter(Boolean);
+      const citeFindings = valid
+        .map((r) => (verdictCitationExempt(pr.number, r) ? null : verdictCitationViolation(r)))
+        .filter(Boolean);
       if (citeFindings.length) citations.push({ number: pr.number, findings: citeFindings });
       details.push({
         number: pr.number,
