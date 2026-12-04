@@ -30,7 +30,7 @@ import {
   type AccountAddressRow,
 } from "./addresses.js";
 import { CountryCodeError, isIsoCountryCode, normalizeCountryCode } from "./countries.js";
-import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, payoutSetupLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
+import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
 import { orderFlowConfig } from "./config.js";
 import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
 import { ORDER_STATUSES, type OrderStatus } from "./orders.js";
@@ -96,6 +96,16 @@ export const SESSION_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "list_connected_apps",
   "revoke_connected_app",
   "get_api_key_info",
+]);
+
+/** Flag-conditional tools (THI-2294 SB-8, seller-balance spec §S8/O5):
+ *  registered ONLY when the deployment sets SELLER_MANUAL_PAYOUTS — flag-off
+ *  deployments keep a byte-identical tool list (there is no Thingery balance
+ *  surface to read there; the REST counterpart 404s for the same reason).
+ *  Exported so the drift tests can carve them out of the flag-off pins and
+ *  pin the flag-on surface instead. */
+export const FLAG_CONDITIONAL_TOOLS: ReadonlySet<string> = new Set([
+  "get_seller_balance",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1820,6 +1830,78 @@ export function registerTools(
 
   // ---- Order flow (spec THI-3 rev 2 §4.1 + rev 3 §11.2; PR-4) ----
 
+  // THI-2294 SB-8 (seller-balance spec §S8): read-only balance snapshot tool.
+  // Registered ONLY on manual-payouts deployments — flag-off deployments keep
+  // a byte-identical tool list (O5; there is no Thingery balance surface to
+  // read there, the REST counterpart GET /api/payouts/balance 404s for the
+  // same reason). Board decision (§S8, standing): agents never move money —
+  // there is no transfer tool; the person transfers the whole balance on the
+  // balance page. This tool is the read side only (readOnlyHint: true).
+  // Deliberately NOT in PROTECTED_TOOLS: that pin requires unconditional
+  // registration (tests/protected-tools.test.ts: every entry is a registered
+  // tool), so this flag-conditional tool self-challenges at handler level
+  // instead (unauthorized without a seller — pinned in
+  // tests/seller-balance-tool.test.ts).
+
+  if (orderFlowConfig().sellerManualPayouts) {
+    server.registerTool(
+      "get_seller_balance",
+      {
+        title: "Get seller balance",
+        annotations: {
+          title: "Get seller balance",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        description:
+          "Your seller balance on this deployment (manual-payouts mode): per-currency available and " +
+          "pending amounts (minor-unit cents), your last payouts (id, amount, currency, status, arrival), " +
+          "the estimated days until the automatic holding-limit transfer, the holding-limit configuration, " +
+          "and the configured manual-transfer minimum (manual_payout_minimum_eur — 0 means off). Read-only. " +
+          "Money moves to your bank only via whole-balance transfers you make on the balance page " +
+          "(balance_url) or automatically at the holding limit — agents cannot move money and there is " +
+          "no transfer tool. A deployment-set minimum gates only manual transfers from the balance page, " +
+          "never the automatic holding-limit transfer, and never how much moves (whole balance only). " +
+          "Rate-limited (30 per hour per seller). Requires seller auth.",
+        inputSchema: {},
+      },
+      async () => {
+        const seller = requireSeller();
+        if (!seller) return err("Missing or invalid Authorization: Bearer API key (thg_...) or OAuth token (thgo_...)", "unauthorized");
+        // Kill switch first — unconfigured deployments keep the stable
+        // payments_not_configured error and never consume the limiter bucket
+ // (same posture as get_payout_setup).
+        if (!stripeConfigured()) {
+          return err("Stripe payments are not configured on this Thingery deployment (STRIPE_SECRET_KEY unset).", "payments_not_configured");
+        }
+        const stripe = getStripe();
+        if (!stripe) return err("Stripe payments are not configured on this deployment.", "payments_not_configured");
+        // §S8: 30/hour per seller — real Stripe reads behind it. Over-limit
+        // fails closed with rate_limited and logs a rate_limit event
+        // (THI-112 H4.2), same as every other tool-side limiter.
+        if (!sellerBalanceLimiter.allow(`seller:${seller.id}`)) {
+          logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: seller.id });
+          return err("Balance read limit reached (30 per hour) — try again later.", "rate_limited");
+        }
+        // Shared with GET /api/payouts/balance (SB-3) — one snapshot
+        // implementation, two surfaces (spec §S8/§S9).
+        const snapshot = await getSellerBalanceSnapshot(seller.id, publicBaseUrl(), stripe);
+        if (!snapshot) {
+          return err("No payout account connected — call get_payout_setup to activate payouts first.", "payout_account_not_ready");
+        }
+        return ok({
+          ...snapshot,
+          note: "Transfers move the entire available balance to your bank — only from the balance page " +
+            "(balance_url) or automatically at the holding limit. A deployment-set minimum gates only " +
+            "manual transfers from the balance page, never the automatic one, and never how much moves. " +
+            "Agents cannot move money.",
+        });
+      },
+    );
+  }
+
   server.registerTool(
     "create_order",
     {
@@ -2513,7 +2595,9 @@ export function registerTools(
       },
       description:
         "Buyer waives the remaining dispute window and releases the seller's payout immediately " +
-        "(delivered → payout_pending for Stripe orders; → completed for off-platform). Use when " +
+        "(delivered → payout_pending — the seller's money is committed and lands on their Thingery " +
+        "balance on manual-payouts deployments, or sweeps to their bank on other deployments; " +
+        "→ completed for off-platform). Use when " +
         "everything arrived fine and you want the seller paid now.",
       inputSchema: { order_id: z.string().uuid() },
     },
