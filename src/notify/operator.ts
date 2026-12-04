@@ -59,7 +59,10 @@ export type OperatorAlertKind =
   | "payout_requirements"
   | "payout_bank_change"
   | "payout_account_email_change"
-  | "payout_schedule_not_manual";
+  | "payout_schedule_not_manual"
+  // THI-2294 F2 (SB-7): hosted-link mint attempted on a manual-payouts
+  // deployment — fail-closed refusal, deduped per account.
+  | "payout_hosted_link_disabled";
 
 /** Shared account-less outbox writer: one row (notification_id NULL) with
  *  ON CONFLICT (dedupe_key) DO NOTHING, ride-or-own transaction. Riding
