@@ -12,7 +12,13 @@ these rules.
    review → the author agent merges. Before merging any PR, run
    `scripts/check-merge-gate.mjs --verify-pr <n>` and merge only on a passing verdict; after
    any force-push or base-sync push, request fresh review — `mergeStateStatus` CLEAN and the
-   displayed `commit_id` are not coverage proof (ADR 0007 / THI-2385 / THI-2394). The
+   displayed `commit_id` are not coverage proof (ADR 0007 / THI-2385 / THI-2394). Two standing
+   merge-order rules (ADR 0007, THI-2649): **gated-PR-first** — while a PR is under an active
+   bot-approval merge gate (a decisional verdict pinned to a head), other `main`-side merges
+   hold until it lands (an explicitly authorized freeze window, e.g. THI-2643, supersedes this
+   ordering); and **`mergeStateStatus: BEHIND` is blocking under strict up-to-date branch
+   protection** — not informational: the merge will be refused, so run the update-merge first
+   and re-verify at the refreshed head. The
    independent approver is `thingery-review-bot`,
    operated by Security (ADR 0007). Deploys and their documented runbook steps (migrations,
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside

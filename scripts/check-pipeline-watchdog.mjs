@@ -108,6 +108,14 @@ const TRACKING_TITLE = "Pipeline watchdog alerts";
 // Mon/Thu ops triage routine (reads run history via the API) is the
 // Actions-independent backstop for those gaps (THI-2287).
 const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness threshold
+
+/** Hard fetch timeout in ms. WATCHDOG_FETCH_TIMEOUT_MS override; zero,
+ * garbage or negative → 30s fallback / abort, fail-closed either way
+ * (house pattern: review-submit's REVIEW_SUBMIT_FETCH_TIMEOUT_MS). */
+export function fetchTimeoutMs() {
+  const n = Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+}
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
@@ -118,9 +126,19 @@ export function sha256hex(s) {
   return createHash("sha256").update(s, "utf8").digest("hex");
 }
 
-function api(path, opts = {}) {
+/** GitHub API GET with a hard timeout (THI-2271 Finding 3, same hang class
+ * as the #354 review-submit fix): a hung connection must fail the run fast
+ * (exit 2, retried by the next schedule) instead of stalling blind until
+ * timeout-minutes kills the run. Exported for tests. Body-read failures are
+ * fail-closed (THI-2271 review round 2): a timeout that hits AFTER the
+ * headers must not look like a successful-but-empty response — that shape
+ * silently skipped the deploy-ancestry checks and exited 0 (fail-open,
+ * CWE-754 class). ok + unreadable body → throw; only a non-ok body tolerates
+ * a null json (error bodies may be non-JSON). */
+export function api(path, opts = {}) {
   return fetch(`${API}${path}`, {
     ...opts,
+    signal: AbortSignal.timeout(fetchTimeoutMs()),
     headers: {
       Authorization: `Bearer ${TOKEN}`,
       Accept: "application/vnd.github+json",
@@ -128,7 +146,13 @@ function api(path, opts = {}) {
       ...(opts.body ? { "Content-Type": "application/json" } : {}),
       ...(opts.headers ?? {}),
     },
-  }).then(async (res) => ({ ok: res.ok, status: res.status, json: await res.json().catch(() => null) }));
+  }).then(async (res) => {
+    const json = await res.json().catch(() => {
+      if (res.ok) throw new Error(`API body read failed after HTTP ${res.status}: ${path}`);
+      return null;
+    });
+    return { ok: res.ok, status: res.status, json };
+  });
 }
 
 async function paged(path, pick) {
@@ -452,16 +476,31 @@ async function startupFailures24h() {
 
 // ---------------------------------------------------------------- billing
 
-async function billingProbe(token) {
+export async function billingProbe(token) {
   if (!token) return { status: "unconfigured" };
-  const res = await fetch(`${API}${ORG_BILLING_PATH}`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-  });
+  let res;
+  let json;
+  try {
+    res = await fetch(`${API}${ORG_BILLING_PATH}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(fetchTimeoutMs()),
+    });
+    // The body read is INSIDE the try (THI-2271 review round 2): a timeout
+    // during the body must degrade to the read-failed alert below, not kill
+    // the run with exit 2 and no alert.
+    json = await res.json();
+  } catch {
+    // A timeout/hung read IS a failed billing read: degrade to the alerting
+    // branch (http 0) instead of bubbling an abort that would kill the whole
+    // run without any alert.
+    console.error("pipeline-watchdog: billing read failed (timeout, unreachable, or unreadable body)");
+    return { status: "read-failed", json: { http: 0 } };
+  }
   if (!res.ok) {
     console.error(`pipeline-watchdog: billing read failed (HTTP ${res.status})`);
     return { status: "read-failed", json: { http: res.status } };
   }
-  return { status: "ok", json: await res.json() };
+  return { status: "ok", json };
 }
 
 // ---------------------------------------------------------------- deliver

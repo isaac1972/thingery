@@ -415,8 +415,15 @@ phishing concerns — threat-model them before building, not after.
   `Pull requests: read+write` only, write-denial-probed). The PAT is held solely by
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
-  flow: author agent opens PR → CI green → independent reviewer approves → author
-  merges. **Approve-last discipline** (2026-11-17, PR #316, THI-957): push branch
+  flow: author agent opens PR → CI green → independent reviewer approves → author merges.
+  **Merge-order discipline** (2026-12-04, THI-2649, ADR 0007): gated-PR-first — while a PR is
+  under an active bot-approval merge gate (a decisional verdict pinned to a head), other
+  `main`-side merges hold until it lands (an explicitly authorized freeze window, e.g. the
+  THI-2643 one-shot freeze, supersedes); and `mergeStateStatus: BEHIND` is **blocking** under
+  the strict up-to-date requirement — not informational: the merge will be refused, so run the
+  update-merge first and re-verify at the refreshed head (the THI-2627 sweep checklist had
+  labeled BEHIND informational; corrected THI-2650). **Approve-last discipline** (2026-11-17,
+  PR #316, THI-957): push branch
   updates *before* requesting approval, never push between approval and merge, and
   the reviewer pins the exact head SHA in the review body — a mismatch between that
   verified SHA and the review's `commit_id` invalidates the approval (re-request
