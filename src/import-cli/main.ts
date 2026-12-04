@@ -7,15 +7,19 @@
 //   thingery-import dry-run <file> --mapping mapping.json [--report-json p] [--limit N]
 //   thingery-import sync <file> --mapping mapping.json [--apply] [--yes]
 //       [--require-sku] [--delist-missing] [--server URL] [--key KEY]
-//       [--state PATH] [--report-json PATH] [--limit N] [--delay-ms N] [--quiet]
+//       [--key-file PATH] [--state PATH] [--report-json PATH] [--limit N]
+//       [--delay-ms N] [--quiet]
 //
-// Credentials: `--key` or THINGERY_API_KEY (matches the repo's documented
-// convention). The key is passed to the MCP client and never printed or
-// persisted; report JSON never contains it.
+// Credentials: `--key`, `--key-file` (first line, trimmed) or THINGERY_API_KEY
+// (matches the repo's documented convention). Scheduled use should keep the
+// key out of the command line (THI-2837 F1): env var or --key-file. The key is
+// passed to the MCP client and never printed or persisted; report JSON never
+// contains it.
 //
 // Consented feeds only (plan D3): this tool ingests files the shop itself
 // provides. It never fetches marketplace listings from third-party platforms.
 
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { cmdInit, cmdDryRun, cmdSync, loadMappingFile, DEFAULT_SERVER, EXIT_OK, EXIT_USAGE } from "./run.js";
 import type { MappingFile } from "./mapping.js";
@@ -46,6 +50,8 @@ Options:
   --delist-missing     set status=deleted for SKUs that left the export
   --server <url>       MCP endpoint (default ${DEFAULT_SERVER}; env THINGERY_MCP_URL)
   --key <thg_...>      seller API key (env THINGERY_API_KEY); never logged
+  --key-file <path>    read the key from a file (first line, trimmed) — keeps
+                       it out of ps output and shell history
   --state <path>       re-sync state file (default: beside the mapping)
   --report-json <path> machine-readable report for cron/alerting
   --limit <n>          only map/plan the first n rows (try before full runs)
@@ -97,7 +103,7 @@ function parseArgs(argv: string[]): ParsedArgs | undefined {
     }
     if (arg.startsWith("--")) {
       const name = arg.slice(2);
-      const valueful = new Set(["mapping", "server", "key", "state", "report-json", "limit", "delay-ms", "header-row"]);
+      const valueful = new Set(["mapping", "server", "key", "key-file", "state", "report-json", "limit", "delay-ms", "header-row"]);
       if (valueful.has(name)) {
         const value = argv[i + 1];
         if (value === undefined) return undefined;
@@ -166,10 +172,25 @@ async function main(): Promise<number> {
         console.error(loaded.error);
         return EXIT_USAGE;
       }
+      const keyFlag = flagString(parsed.flags, "key");
+      const keyFile = flagString(parsed.flags, "key-file");
+      if (keyFlag !== undefined && keyFile !== undefined) {
+        console.error("Pass either --key or --key-file, not both (env THINGERY_API_KEY also works).");
+        return EXIT_USAGE;
+      }
       const serverUrl = flagString(parsed.flags, "server") ?? process.env.THINGERY_MCP_URL ?? DEFAULT_SERVER;
-      const apiKey = flagString(parsed.flags, "key") ?? process.env.THINGERY_API_KEY;
+      let apiKey = keyFlag ?? process.env.THINGERY_API_KEY;
+      if (keyFile !== undefined) {
+        // THI-2837 F1: file-sourced key for scheduled/shared use (no `ps`/history exposure).
+        const raw = (await readFile(keyFile, "utf8")).trim();
+        if (raw.length === 0) {
+          console.error(`--key-file ${keyFile} is empty — put the thg_... key on its first line.`);
+          return EXIT_USAGE;
+        }
+        apiKey = raw;
+      }
       if (command === "sync" && parsed.flags.get("apply") === true && apiKey === undefined) {
-        console.error("sync --apply needs a seller API key: pass --key thg_... or set THINGERY_API_KEY.");
+        console.error("sync --apply needs a seller API key: pass --key thg_..., --key-file <path> or set THINGERY_API_KEY.");
         return EXIT_USAGE;
       }
       const delayMs = flagNumber(parsed.flags, "delay-ms");

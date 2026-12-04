@@ -37,7 +37,7 @@ Sourcing policy: **consented feeds only.** Import files you own or are allowed t
     ```bash
     thingery-import sync export.csv --mapping thingery-import.mapping.json --apply --key thg_...
     ```
-    Uses your seller API key (from thingery.dev → settings). Without `--apply`, `sync` behaves like a dry-run with all checks on.
+    Uses your seller API key (from thingery.dev → settings). Without `--apply`, `sync` behaves like a dry-run with all checks on. For scripts and scheduled runs, keep the key out of the command line — see [scheduled runs](#scheduled-runs-cron) below.
   </Step>
 </Steps>
 
@@ -53,6 +53,25 @@ THINGERY_API_KEY=thg_... thingery-import sync export.csv --mapping thingery-impo
 - The re-sync state lives in `thingery-import.state.json` next to the mapping; keep both together.
 - `--report-json` writes a machine-readable report for alerting.
 - Exit codes: `0` ok · `1` row/action failures · `2` usage/config · `3` auth/network.
+
+### Scheduled runs (cron)
+
+Never put the key on the command line in scheduled or shared environments: `--key thg_...` lands in `ps` output, shell history and process monitors. Keep it in the environment instead — `THINGERY_API_KEY` sourced from a root-only env file — or point `--key-file` at a `chmod 600` file whose first line is the key:
+
+```bash
+# /etc/thingery/import.env (chmod 600, owned by the job's user)
+THINGERY_API_KEY=thg_...
+
+# crontab — the key never appears in the command line
+0 3 * * * . /etc/thingery/import.env && thingery-import sync /srv/exports/inventory.csv --mapping /srv/exports/thingery-import.mapping.json --apply --quiet --report-json /srv/exports/report.json
+```
+
+Or with a key file:
+
+```bash
+# /etc/thingery/key (chmod 600) — first line is the key
+0 3 * * * thingery-import sync /srv/exports/inventory.csv --mapping /srv/exports/thingery-import.mapping.json --apply --key-file /etc/thingery/key --quiet --report-json /srv/exports/report.json
+```
 
 <Note>
 Listing rows with no usable image URL import as **pending** — hidden from buyers until the first photo (server photo rule). Add image URL columns to the mapping when your source system has them, or upload photos afterwards.
