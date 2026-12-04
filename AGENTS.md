@@ -19,7 +19,7 @@ these rules.
    ordering); and **`mergeStateStatus: BEHIND` is blocking under strict up-to-date branch
    protection** — not informational: the merge will be refused, so run the update-merge first
    and re-verify at the refreshed head. The
-   independent approver is `thingery-review-bot`,
+   independent approver is `thingery-review-machine`,
    operated by Security (ADR 0007). Deploys and their documented runbook steps (migrations,
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside
    a documented runbook still require explicit human approval, and Security keeps its release

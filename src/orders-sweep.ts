@@ -597,7 +597,11 @@ async function reprocessStripeV2Events(report: SweepReport, cfg: OrderFlowConfig
     }
     await reprocessWebhookEvent(report, ev, now, async (client) => {
       if (!stripe) throw new Error("payments_not_configured");
-      await processStripeV2Notification(rebuildV2Notification(payload, stripe), client);
+      // cfg is REQUIRED here (SB-2 F3 / review F1): processStripeV2Notification's
+      // cfg is optional and its default is fail-open — dropping it would let a
+      // stranded v2 capability notification re-flip the seller without the
+      // manual-payout-schedule assert on this recovery path.
+      await processStripeV2Notification(rebuildV2Notification(payload, stripe), client, cfg);
     });
   }
 }

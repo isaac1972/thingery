@@ -49,7 +49,17 @@ export type OperatorAlertKind =
   | "deadline_withhold"
   | "holding_override"
   | "sweep_payout_error"
-  | "balance_sweep_backlog";
+  | "balance_sweep_backlog"
+  // THI-2294 seller-balance SB-2 (spec rev 6 §S1): account.updated-derived
+  // payout-security alerts. Refs (→ dedupe_key `opalert:{ref}`):
+  //   payout_requirements        requirements:{account_id}:{deadline-or-items-hash}
+  //   payout_bank_change         bank_change:{account_id}:{fingerprint}
+  //   payout_account_email_change account_email_change:{account_id}:{fingerprint}
+  //   payout_schedule_not_manual schedule_not_manual:{account_id} (F3 repair failure)
+  | "payout_requirements"
+  | "payout_bank_change"
+  | "payout_account_email_change"
+  | "payout_schedule_not_manual";
 
 /** Shared account-less outbox writer: one row (notification_id NULL) with
  *  ON CONFLICT (dedupe_key) DO NOTHING, ride-or-own transaction. Riding

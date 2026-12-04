@@ -410,9 +410,11 @@ phishing concerns — threat-model them before building, not after.
   `require_last_push_approval: true`), required checks `verify` +
   `Secret scan (gitleaks)` (strict — branch must be up to date with `main`), force pushes
   and deletions blocked, and `enforce_admins: true` — admins have no bypass. The
-  independent-reviewer arm is the machine user `thingery-review-bot` (Write
-  collaborator, approvals via its least-privilege fine-grained PAT — `Contents: read`,
-  `Pull requests: read+write` only, write-denial-probed). The PAT is held solely by
+  independent-reviewer arm is the machine user `thingery-review-machine` (Write
+  collaborator, approvals via its classic PAT — scope `repo`, the minimum classic scope
+  containing PR read/write; migrated from the orphaned `thingery-review-bot` fine-grained
+  PAT per the ADR 0007 identity-migration amendment, THI-2214/THI-2216, board direction
+  THI-2758). The PAT is held solely by
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
   flow: author agent opens PR → CI green → independent reviewer approves → author merges.
@@ -1234,6 +1236,8 @@ are met and names where the remediation is tracked.
   `isaac1972`) approved by the machine user `thingery-review-bot` via its
   least-privilege PAT (identity + write-denial probes + persistence receipts on
   THI-497), then merged through the gate as squash `98b3ec5` — no admin override.
+  (Historical record — the reviewer identity was migrated to `thingery-review-machine`
+  in 2026-12; see the ADR 0007 identity-migration amendment, THI-2214.)
   Historical context: accepted as interim 2026-10-31 (board confirmation of THI-225,
   CEO ruling = phased Option 1; compensating controls: strict checks, `enforce_admins`,
   mandatory Security pre-merge review for sensitive changes, THI-224 F1–F5).
