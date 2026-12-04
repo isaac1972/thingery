@@ -150,6 +150,18 @@ describe.skipIf(!available)("order message tools (DB)", () => {
     expect(send.body.error).toBe(list.body.error);
   });
 
+  it("returns last_read, and mark_read=false leaves it untouched", async () => {
+    const orderId = await seedOrder();
+    const sent = parse(await toolsFor(ids.buyerId).get("send_order_message")!({ order_id: orderId, body: "hi" }));
+    const seller = toolsFor(ids.sellerId);
+
+    const peek = parse(await seller.get("list_order_messages")!({ order_id: orderId, mark_read: false }));
+    expect(peek.body.last_read).toBeNull();
+    const read = parse(await seller.get("list_order_messages")!({ order_id: orderId, mark_read: true }));
+    expect(read.body.last_read.message_id).toBe(sent.body.message.id);
+    expect(typeof read.body.last_read.read_at).toBe("string");
+  });
+
   it("terminal orders: send forbidden, list still works", async () => {
     const orderId = await seedOrder("in_transit");
     const buyer = toolsFor(ids.buyerId);

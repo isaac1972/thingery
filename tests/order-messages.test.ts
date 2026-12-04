@@ -289,4 +289,78 @@ describe.skipIf(!available)("order messages (DB)", () => {
       expect(last.messages).toEqual([]);
     });
   });
+
+  describe("read marker", () => {
+    const say = (orderId: string, senderAccountId: string, body: string) =>
+      sendOrderMessage({ orderId, senderAccountId, body }, unlimited());
+    const read = (orderId: string, viewerAccountId: string, extra: { markRead?: boolean; limit?: number; cursor?: string } = {}) =>
+      listOrderMessages({ orderId, viewerAccountId, ...extra });
+    const markers = async (orderId: string) =>
+      (await db.query("SELECT reader_account_id FROM order_reads WHERE order_id = $1", [orderId])).rows;
+
+    it("marks the newest message on a first-page read, and replays change nothing", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+      const newest = await say(orderId, ids.sellerId, "two");
+
+      const first = await read(orderId, ids.buyerId);
+      expect(first.lastRead?.message_id).toBe(newest.id);
+      const again = await read(orderId, ids.buyerId);
+      expect(again.lastRead).toEqual(first.lastRead);
+    });
+
+    it("moves only to a strictly newer message, and never when paging back", async () => {
+      const orderId = await seedOrder();
+      const a = await say(orderId, ids.sellerId, "one");
+      const b = await say(orderId, ids.sellerId, "two");
+      await db.query("UPDATE order_messages SET created_at = '2026-01-01T00:00:00Z' WHERE order_id = $1", [orderId]);
+      const [first, second] = [a.id, b.id].sort();
+      await db.query(
+        "INSERT INTO order_reads (order_id, reader_account_id, last_read_message_id) VALUES ($1, $2, $3)",
+        [orderId, ids.buyerId, first],
+      );
+
+      const page = await read(orderId, ids.buyerId, { limit: 1 });
+      expect(page.messages[0].id).toBe(second);
+      expect(page.lastRead?.message_id).toBe(first);
+      expect((await read(orderId, ids.buyerId, { cursor: page.nextCursor! })).lastRead?.message_id).toBe(first);
+    });
+
+    it("reports without marking when markRead is false", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+
+      expect((await read(orderId, ids.buyerId, { markRead: false })).lastRead).toBeNull();
+      expect(await markers(orderId)).toEqual([]);
+    });
+
+    it("does not mark when paging back through history", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+      await say(orderId, ids.sellerId, "two");
+      const page = await read(orderId, ids.buyerId, { limit: 1, markRead: false });
+
+      expect((await read(orderId, ids.buyerId, { cursor: page.nextCursor! })).lastRead).toBeNull();
+    });
+
+    it("keeps each party's position private to them", async () => {
+      const orderId = await seedOrder("completed");
+      await db.query(
+        "INSERT INTO order_messages (order_id, sender_id, sender_role, body) VALUES ($1, $2, 'seller', 'done')",
+        [orderId, ids.sellerId],
+      );
+      await read(orderId, ids.buyerId);
+
+      expect((await read(orderId, ids.sellerId, { markRead: false })).lastRead).toBeNull();
+    });
+
+    it("writes nothing for an empty thread or an outsider", async () => {
+      const orderId = await seedOrder();
+      expect((await read(orderId, ids.buyerId)).lastRead).toBeNull();
+      await say(orderId, ids.sellerId, "one");
+
+      await expect(read(orderId, ids.outsiderId)).rejects.toMatchObject({ code: "not_found" });
+      expect(await markers(orderId)).toEqual([]);
+    });
+  });
 });

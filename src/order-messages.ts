@@ -1,6 +1,8 @@
 // Buyer↔seller order messaging (spec docs/specs/order-messaging.md, THI-562
 // work item 1, THI-567 PR-A): party-to-party text messages scoped to one
-// order. No notifications, read receipts or attachments in v1.
+// order. No notifications, read receipts or attachments in v1. Each party
+// has a private read position (spec docs/specs/order-reads-and-party-names.md)
+// that the counterparty can never see.
 //
 // Who may send: the order's buyer or seller while the order is non-terminal
 // (TERMINAL_STATUSES cutoff — history becomes read-only once the sale is
@@ -58,6 +60,12 @@ export interface OrderMessage {
   sender_role: "buyer" | "seller";
   body: string;
   created_at: Date;
+}
+
+/** The viewer's own read position: the newest message they have listed. */
+export interface OrderReadMarker {
+  message_id: string;
+  read_at: Date;
 }
 
 const NOT_FOUND = () => new OrderMessageError("not_found", "Order not found.");
@@ -144,13 +152,17 @@ export async function sendOrderMessage(
  * completion. The cursor is the last message id of the previous page; its
  * (created_at, id) is immutable and looked up scoped to this order, so a
  * message id from another thread cannot be used to probe this one.
+ *
+ * Listing the first page marks the thread read for the viewer unless
+ * markRead is false; lastRead is their position as stored after this call.
  */
 export async function listOrderMessages(params: {
   orderId: string;
   viewerAccountId: string;
   limit?: number;
   cursor?: string;
-}): Promise<{ messages: OrderMessage[]; nextCursor: string | null }> {
+  markRead?: boolean;
+}): Promise<{ messages: OrderMessage[]; nextCursor: string | null; lastRead: OrderReadMarker | null }> {
   const limit = Math.min(Math.max(params.limit ?? DEFAULT_MESSAGE_LIST_LIMIT, 1), MAX_MESSAGE_LIST_LIMIT);
   const cursor = params.cursor ?? null;
 
@@ -181,7 +193,40 @@ export async function listOrderMessages(params: {
     );
   }
   const messages = rows.slice(0, limit);
-  return { messages, nextCursor: rows.length > limit ? messages[messages.length - 1].id : null };
+  // Only the first page carries the newest message; paging back is not new reading.
+  if ((params.markRead ?? true) && !cursor && messages.length > 0) {
+    await advanceReadMarker(params.orderId, params.viewerAccountId, messages[0].id);
+  }
+  return {
+    messages,
+    nextCursor: rows.length > limit ? messages[messages.length - 1].id : null,
+    lastRead: await readMarker(params.orderId, params.viewerAccountId),
+  };
+}
+
+/** Moves the marker only to a strictly newer message, so replays and late calls are no-ops. */
+async function advanceReadMarker(orderId: string, readerAccountId: string, messageId: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO order_reads (order_id, reader_account_id, last_read_message_id, last_read_at)
+     VALUES ($1, $2, $3, now())
+     ON CONFLICT (order_id, reader_account_id) DO UPDATE
+       SET last_read_message_id = EXCLUDED.last_read_message_id,
+           last_read_at = now()
+       WHERE (SELECT n.created_at FROM order_messages n
+              WHERE n.id = EXCLUDED.last_read_message_id)
+           > (SELECT o.created_at FROM order_messages o
+              WHERE o.id = order_reads.last_read_message_id)`,
+    [orderId, readerAccountId, messageId],
+  );
+}
+
+async function readMarker(orderId: string, readerAccountId: string): Promise<OrderReadMarker | null> {
+  const { rows } = await pool.query<OrderReadMarker>(
+    `SELECT last_read_message_id AS message_id, last_read_at AS read_at
+     FROM order_reads WHERE order_id = $1 AND reader_account_id = $2`,
+    [orderId, readerAccountId],
+  );
+  return rows[0] ?? null;
 }
 
 async function isThreadCursor(orderId: string, cursor: string): Promise<boolean> {
