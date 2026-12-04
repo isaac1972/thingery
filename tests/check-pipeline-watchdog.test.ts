@@ -22,6 +22,7 @@ import {
   collectMarkers,
   deployFindings,
   driftDecision,
+  fetchTimeoutMs,
   hashShort,
   isDeployablePath,
   parseArgs,
@@ -81,23 +82,43 @@ describe("varFindings", () => {
   // THI-2271 (THI-2263 Finding 2): drill findings used to compute PRODUCTION
   // fingerprints, so a drill burned the exact marker a later real event of the
   // same shape would need to alert — an alert-suppression primitive.
+  // THI-2285: fingerprints carry an unconditional `|${occurrence}` suffix, so a
+  // direct (occurrence-less) call hashes a trailing empty segment (`…|TO|`).
   it("THE THI-2271 regression: drill findings are namespaced and never collide with production fingerprints", () => {
     const prev = { DEPLOY_ENABLED: SHA_A, GONE: SHA_B };
     const next = { DEPLOY_ENABLED: SHA_B, NEW: SHA_C };
     const prod = varFindings(prev, next);
-    const drill = varFindings(prev, next, "", { drill: true });
-    for (const f of drill) {
-      expect(f.fingerprint).toBe(sha256hex(`drill|var|${f.name}|${f.change}|${f.from ?? ""}|${f.to ?? ""}`));
-    }
-    for (const f of prod) {
-      expect(f.fingerprint).toBe(sha256hex(`var|${f.name}|${f.change}|${f.from ?? ""}|${f.to ?? ""}`));
-    }
+    const drill = varFindings(prev, next, { drill: true });
+    const expectedFp = (ns) => (f) =>
+      f.change === "added"
+        ? sha256hex(`${ns}|${f.name}|added||${f.to}|`)
+        : f.change === "removed"
+          ? sha256hex(`${ns}|${f.name}|removed|${f.from}|`)
+          : sha256hex(`${ns}|${f.name}|changed|${f.from}|${f.to}|`);
+    for (const f of drill) expect(f.fingerprint).toBe(expectedFp("drill|var")(f));
+    for (const f of prod) expect(f.fingerprint).toBe(expectedFp("var")(f));
     const prodSet = new Set(prod.map((f) => f.fingerprint));
     for (const f of drill) expect(prodSet.has(f.fingerprint)).toBe(false);
   });
 
+  // THI-2635 (byte-identity sync with the platform half): the third argument is
+  // the options object `{ drill, occurrence }`; a bare string is accepted as the
+  // occurrence. With a NON-EMPTY occurrence id both shapes must produce the
+  // identical fingerprint (this is what keeps saved markers meaningful across
+  // the public/platform halves — production always passes occurrenceId()).
+  it("fingerprint parity: options-object and bare-string occurrence shapes agree for a non-empty occurrence", () => {
+    const viaOpts = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, { occurrence: "run-42" })[0];
+    expect(viaOpts.fingerprint).toBe(sha256hex(`var|DEPLOY_ENABLED|changed|${SHA_A}|${SHA_B}|run-42`));
+    expect(viaOpts.critical).toBe(true);
+    const bareString = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, "run-42")[0];
+    expect(bareString.fingerprint).toBe(viaOpts.fingerprint);
+    // and the drill namespace composes with an explicit occurrence the same way
+    const drillOpts = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, { drill: true, occurrence: "run-42" })[0];
+    expect(drillOpts.fingerprint).toBe(sha256hex(`drill|var|DEPLOY_ENABLED|changed|${SHA_A}|${SHA_B}|run-42`));
+  });
+
   it("THE burn scenario: a reported drill marker does not suppress the later real alert", () => {
-    const drillFp = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, "", { drill: true })[0].fingerprint;
+    const drillFp = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B }, { drill: true })[0].fingerprint;
     const markers = collectMarkers([`<!-- watchdog-fp=${drillFp} -->`]);
     const realFinding = varFindings({ DEPLOY_ENABLED: SHA_A }, { DEPLOY_ENABLED: SHA_B })[0];
     expect(selectNewFindings(markers, [realFinding])).toHaveLength(1);
@@ -239,6 +260,19 @@ describe("dedup machinery", () => {
 });
 
 describe("drill plumbing and small helpers", () => {
+  // THI-2271 Finding 3: hard fetch timeouts (house pattern: review-submit's
+  // REVIEW_SUBMIT_FETCH_TIMEOUT_MS — #354).
+  it("fetchTimeoutMs: 30s default, env override, zero/garbage falls back (fail-closed)", () => {
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+    expect(fetchTimeoutMs()).toBe(30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "1234";
+    expect(fetchTimeoutMs()).toBe(1234);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "0";
+    expect(fetchTimeoutMs()).toBe(30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "garbage";
+    expect(fetchTimeoutMs()).toBe(30_000);
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+  });
   it("parseArgs accepts repeated drill vars and rejects malformed ones", () => {
     const args = parseArgs(["--mode", "watchdog", "--drill-var", "DEPLOY_ENABLED=false", "--drill-var", "OTHER=x", "--dry-run"]);
     expect(args.drillVars).toEqual({ DEPLOY_ENABLED: "false", OTHER: "x" });

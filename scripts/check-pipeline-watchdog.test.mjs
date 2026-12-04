@@ -83,3 +83,89 @@ describe("pipeline watchdog dedupe", () => {
     }
   });
 });
+
+// THI-2271 Finding 3 + review round 2: hard fetch timeouts + fail-closed body
+// reads. A hung connection or a stall DURING a response body used to hang the
+// run until timeout-minutes (Finding 3) or, worse, look like a successful
+// empty response (fail-open: deploy-ancestry checks silently skipped, exit 0
+// green). These tests pin both directions (ported from the platform half).
+
+import fs from "node:fs";
+import assert from "node:assert/strict";
+import { api, billingProbe, fetchTimeoutMs } from "./check-pipeline-watchdog.mjs";
+
+test("fetchTimeoutMs: 30s default, env override, zero/garbage/negative falls back (fail-closed)", () => {
+  const saved = process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+  try {
+    delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+    assert.equal(fetchTimeoutMs(), 30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "1234";
+    assert.equal(fetchTimeoutMs(), 1234);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "0";
+    assert.equal(fetchTimeoutMs(), 30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "garbage";
+    assert.equal(fetchTimeoutMs(), 30_000);
+    process.env.WATCHDOG_FETCH_TIMEOUT_MS = "-5";
+    assert.equal(fetchTimeoutMs(), 30_000); // RangeError-free fallback (review round 2)
+  } finally {
+    if (saved === undefined) delete process.env.WATCHDOG_FETCH_TIMEOUT_MS;
+    else process.env.WATCHDOG_FETCH_TIMEOUT_MS = saved;
+  }
+});
+
+test("source integrity: exactly 2 hard-timeout call sites — api() and billingProbe()", () => {
+  const src = fs.readFileSync(new URL("./check-pipeline-watchdog.mjs", import.meta.url), "utf8");
+  const sites = [...src.matchAll(/AbortSignal\.timeout\(fetchTimeoutMs\(\)\)/g)].length;
+  assert.equal(sites, 2, "expected AbortSignal.timeout(fetchTimeoutMs()) in api() and billingProbe() only");
+});
+
+test("api(): a stalled body on a 2xx THROWS — no silent skip, no ok-with-null-json (fail-closed)", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => {
+      throw new Error("AbortError: body stalled after headers");
+    },
+  });
+  try {
+    await assert.rejects(() => api("/repos/x/y/actions/runs"), /body read failed after HTTP 200/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("api(): an unreadable body on a NON-ok response still tolerates null json", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 500,
+    json: async () => {
+      throw new Error("not JSON");
+    },
+  });
+  try {
+    const out = await api("/repos/x/y/actions/runs");
+    assert.deepEqual(out, { ok: false, status: 500, json: null });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("billingProbe: a stalled body degrades to the read-failed alert (http 0), not a dead run", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => {
+      throw new Error("AbortError: body stalled after headers");
+    },
+  });
+  try {
+    const out = await billingProbe("token");
+    assert.equal(out.status, "read-failed");
+    assert.deepEqual(out.json, { http: 0 });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -111,6 +111,14 @@ const CANARY_MAX_AGE_MS = 24 * 60 * 60 * 1000; // scheduled workflow staleness t
 const STARTUP_SCAN_H = 24; // startup_failure/stuck scan window
 const ORG_BILLING_PATH = `/orgs/${OWNER}/settings/billing/actions`;
 
+/** Hard fetch timeout in ms. WATCHDOG_FETCH_TIMEOUT_MS override; zero,
+ * garbage or negative → 30s fallback / abort, fail-closed either way
+ * (house pattern: review-submit's REVIEW_SUBMIT_FETCH_TIMEOUT_MS). */
+export function fetchTimeoutMs() {
+  const n = Number(process.env.WATCHDOG_FETCH_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+}
+
 // ---------------------------------------------------------------- helpers
 
 /** Pure: SHA-256 hex of a string (values are hashed, never stored/printed). */
@@ -118,9 +126,19 @@ export function sha256hex(s) {
   return createHash("sha256").update(s, "utf8").digest("hex");
 }
 
-function api(path, opts = {}) {
+/** GitHub API GET with a hard timeout (THI-2271 Finding 3, same hang class
+ * as the #354 review-submit fix): a hung connection must fail the run fast
+ * (exit 2, retried by the next schedule) instead of stalling blind until
+ * timeout-minutes kills the run. Exported for tests. Body-read failures are
+ * fail-closed (THI-2271 review round 2): a timeout that hits AFTER the
+ * headers must not look like a successful-but-empty response — that shape
+ * silently skipped the deploy-ancestry checks and exited 0 (fail-open,
+ * CWE-754 class). ok + unreadable body → throw; only a non-ok body tolerates
+ * a null json (error bodies may be non-JSON). */
+export function api(path, opts = {}) {
   return fetch(`${API}${path}`, {
     ...opts,
+    signal: AbortSignal.timeout(fetchTimeoutMs()),
     headers: {
       Authorization: `Bearer ${TOKEN}`,
       Accept: "application/vnd.github+json",
@@ -128,7 +146,13 @@ function api(path, opts = {}) {
       ...(opts.body ? { "Content-Type": "application/json" } : {}),
       ...(opts.headers ?? {}),
     },
-  }).then(async (res) => ({ ok: res.ok, status: res.status, json: await res.json().catch(() => null) }));
+  }).then(async (res) => {
+    const json = await res.json().catch(() => {
+      if (res.ok) throw new Error(`API body read failed after HTTP ${res.status}: ${path}`);
+      return null;
+    });
+    return { ok: res.ok, status: res.status, json };
+  });
 }
 
 async function paged(path, pick) {
@@ -205,29 +229,31 @@ export function snapshotVars(varsJson) {
 
 /** Pure: diff two snapshots. `drill` overrides the CURRENT values (drill
  * only — production variables are untouched). Critical = deploy arm switch.
- * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
- * occurrence of a change alerts once — a later repeat of the same flip gets
- * a fresh fingerprint and alerts again — while a rerun of the same run
- * reuses the fingerprint and stays deduplicated.
  * Drill findings carry their own fingerprint namespace (`drill|var|…`): a
  * drill must never produce the marker a later REAL change of the same shape
  * would compute, or the drill's alert would permanently dedupe it away
- * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2). */
-export function varFindings(prev, next, occurrence = "", { drill = false } = {}) {
-  const out = [];
+ * (alert-suppression primitive, THI-2271 / THI-2263 Finding 2).
+ * `occurrence` (see occurrenceId) is mixed into every fingerprint: each
+ * occurrence of a change alerts once — a later repeat of the same flip gets
+ * a fresh fingerprint and alerts again — while a rerun of the same run
+ * reuses the fingerprint and stays deduplicated. The third argument is an
+ * options object `{ drill, occurrence }`; a bare string is accepted as the
+ * occurrence (pre-drill-namespace call shape, kept for compatibility). */
+export function varFindings(prev, next, opts = {}) {
+  const { drill = false, occurrence = "" } = typeof opts === "string" ? { occurrence: opts } : opts ?? {};
   const fpns = drill ? "drill|var" : "var";
-  const occPart = occurrence ? `|${occurrence}` : "";
+  const out = [];
   const names = [...new Set([...Object.keys(prev), ...Object.keys(next)])].sort();
   for (const name of names) {
     const from = prev[name];
     const to = next[name];
     const critical = /ENABLED$/i.test(name);
     if (from === undefined && to !== undefined) {
-      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "added", from: null, to, fingerprint: sha256hex(`${fpns}|${name}|added||${to}|${occurrence}`) });
     } else if (from !== undefined && to === undefined) {
-      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "removed", from, to: null, fingerprint: sha256hex(`${fpns}|${name}|removed|${from}|${occurrence}`) });
     } else if (from !== to) {
-      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}${occPart}`) });
+      out.push({ kind: "var-change", name, critical, change: "changed", from, to, fingerprint: sha256hex(`${fpns}|${name}|changed|${from}|${to}|${occurrence}`) });
     }
   }
   return out;
@@ -452,16 +478,31 @@ async function startupFailures24h() {
 
 // ---------------------------------------------------------------- billing
 
-async function billingProbe(token) {
+export async function billingProbe(token) {
   if (!token) return { status: "unconfigured" };
-  const res = await fetch(`${API}${ORG_BILLING_PATH}`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-  });
+  let res;
+  let json;
+  try {
+    res = await fetch(`${API}${ORG_BILLING_PATH}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(fetchTimeoutMs()),
+    });
+    // The body read is INSIDE the try (THI-2271 review round 2): a timeout
+    // during the body must degrade to the read-failed alert below, not kill
+    // the run with exit 2 and no alert.
+    json = await res.json();
+  } catch {
+    // A timeout/hung read IS a failed billing read: degrade to the alerting
+    // branch (http 0) instead of bubbling an abort that would kill the whole
+    // run without any alert.
+    console.error("pipeline-watchdog: billing read failed (timeout, unreachable, or unreadable body)");
+    return { status: "read-failed", json: { http: 0 } };
+  }
   if (!res.ok) {
     console.error(`pipeline-watchdog: billing read failed (HTTP ${res.status})`);
     return { status: "read-failed", json: { http: res.status } };
   }
-  return { status: "ok", json: await res.json() };
+  return { status: "ok", json };
 }
 
 // ---------------------------------------------------------------- deliver
@@ -592,7 +633,9 @@ async function modeWatchdog(args) {
   // the drill override participates in the diff (drill findings get reported,
   // in the drill fingerprint namespace) but NEVER in the saved baseline — the
   // state must track reality only
-  const findings = prior ? varFindings(prior.vars, snap, occurrenceId(), { drill: Object.keys(args.drillVars ?? {}).length > 0 }) : [];
+  const findings = prior
+    ? varFindings(prior.vars, snap, { drill: Object.keys(args.drillVars ?? {}).length > 0, occurrence: occurrenceId() })
+    : [];
   if (!prior) console.log("pipeline-watchdog: no prior state — recording baseline (no variable alerts this run)");
   if (Object.keys(args.drillVars ?? {}).length) {
     console.log(`pipeline-watchdog: DRILL — injected ${Object.keys(args.drillVars).join(", ")} into the comparison (production variables untouched)`);

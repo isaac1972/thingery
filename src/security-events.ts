@@ -63,7 +63,14 @@ export type SecurityEventRoute =
   | "/api/notifications/read-all"
   // THI-814 (P1-2 draft_listing extraction): per-seller limiter 429s on the
   // session-authenticated web-UI draft route (the MCP surface logs "/mcp").
-  | "/api/draft-listing";
+  | "/api/draft-listing"
+  // THI-2294 SB-3 (seller-balance spec §S9): payout REST endpoints —
+  // per-seller limiter 429s log these slugs (the account-session mint and
+  // the whole-balance transfer are Stripe-call-bearing surfaces; the balance
+  // read mirrors the get_seller_balance tool's limiter).
+  | "/api/payouts/account-session"
+  | "/api/payouts/whole-balance"
+  | "/api/payouts/balance";
 /** Fixed rejection reasons for image_upload events (THI-133; extended with
  *  the THI-110 upload-abuse reasons that landed via PR #69 — each is a
  *  reviewed one-line addition, which is the point of this union).

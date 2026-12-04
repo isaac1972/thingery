@@ -61,6 +61,10 @@ describe("SecurityEvent route/reason literal unions (THI-133)", () => {
       // THI-814 (P1-2 draft_listing extraction): per-seller limiter slug on
       // the session-authenticated web-UI draft route.
       | "/api/draft-listing"
+      // THI-2294 SB-3 (seller-balance spec §S9): payout REST limiter slugs.
+      | "/api/payouts/account-session"
+      | "/api/payouts/whole-balance"
+      | "/api/payouts/balance"
   >();
     const routes: SecurityEventRoute[] = [
       "/api/signup",
@@ -85,6 +89,9 @@ describe("SecurityEvent route/reason literal unions (THI-133)", () => {
       "/api/reviews/:id/report",
       "/api/items/:id/report",
       "/api/draft-listing",
+      "/api/payouts/account-session",
+      "/api/payouts/whole-balance",
+      "/api/payouts/balance",
   ];
     expectTypeOf(routes).toEqualTypeOf<SecurityEventRoute[]>();
   });

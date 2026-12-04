@@ -13,6 +13,9 @@ import {
   issueEmailVerification,
   regenerateApiKey,
   sellerFromSession,
+  sellerFromSessionBearer,
+  hasFreshCredentialAuth,
+  markCredentialAuth,
   sessionCookieOptions,
   signSession,
   SESSION_SECRET,
@@ -124,7 +127,24 @@ import {
   page,
   escapeHtml,
 } from "./web-pages.js";
-import { getStripe, createRefundForOrder, createTransferForOrder, isNothingDueRefund, retrieveTransfer, getPayoutSetup } from "./stripe.js";
+import {
+  createAccountSession,
+  createWholeBalancePayout,
+  getSellerBalanceSnapshot,
+  getOrCreateStripeAccount,
+  getStripe,
+  createRefundForOrder,
+  createTransferForOrder,
+  isNothingDueRefund,
+  retrieveTransfer,
+  getPayoutSetup,
+  NothingToTransferError,
+  PayoutBalanceConflictError,
+  PayoutBelowMinimumError,
+  PayoutScheduleNotManualError,
+  PayoutSetupEmailRequiredError,
+  stripeConfigured,
+} from "./stripe.js";
 import { reverseTransferForOrder } from "./reversal.js";
 
 const authAttemptLimiter = new RateLimiter(10, 60 * 60_000); // 10 signups/logins per IP per hour
@@ -296,6 +316,14 @@ api.post("/login", asyncHandler(async (req: Request, res: Response) => {
     return;
   }
   logSecurityEvent({ type: "login", outcome: "success" }, { sellerId: account.id, ip: clientIp(req) });
+  // RC2 (THI-2294 seller-balance spec §S2): this is the actual password
+  // verification — the ONLY path that refreshes last_credential_auth_at,
+  // the RA1 freshness signal the account-session mint gate reads. Awaited
+  // so the immediately-following step-up flow (page re-mint) already sees
+  // fresh credential auth. Session rotation: signSession mints a fresh
+  // random sid, so the step-up login always rotates the presented cookie
+  // (a previously stolen value is replaced, not recomputed).
+  await markCredentialAuth(account.id);
   // Sign at the live epoch (spec THI-115 §3): after a future epoch bump (key
   // regeneration), a cookie signed at a stale epoch would fail verification
   // immediately — so login always reads the seller's current epoch.
@@ -351,6 +379,262 @@ api.get("/me", asyncHandler(async (req: Request, res: Response) => {
       },
     },
   });
+}));
+
+// -------------------------------------------------------------------------
+// THI-2294 SB-3 — seller-balance payout REST endpoints (spec §S2/§S3/§S5/§S9).
+// All three are inert under the SELLER_MANUAL_PAYOUTS flag (404 — same
+// never-reveal posture as SB-1); refusals are machine-readable `code`s per
+// §S5. Security posture: per-seller RateLimiter buckets (draft-listing
+// convention) logging `rate_limit` events on breach; the whole-balance
+// mutation additionally sits behind a fail-closed same-origin gate (F1)
+// and accepts the thgs_ session-bearer ONLY (never the cookie — F1/§S5),
+// while account-session/balance accept cookie or bearer (they are reads
+// and non-money-minting). Amounts are never client-supplied anywhere.
+
+// §S2: 20 account-session mints per seller per hour (a mint is a Stripe API
+// call with per-call cost; 20 covers every legitimate re-render generously).
+const payoutAccountSessionLimiter = new RateLimiter(20, 60 * 60_000);
+// §S5: manual transfers are rare human actions — 10 per seller per hour.
+const payoutTransferLimiter = new RateLimiter(10, 60 * 60_000);
+// §S8 (tool parity): the balance read mirrors the get_seller_balance bucket.
+const payoutBalanceReadLimiter = new RateLimiter(30, 60 * 60_000);
+
+/** The deployment's public origin — the ONLY origin the F1 gate accepts on
+ *  payout mutations. Same env chain + dev default as tools.ts publicBaseUrl
+ *  (the onboarding return_url already trusts this exact value). */
+function deploymentOrigin(): string {
+  return (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
+}
+
+/** F1/§S5 — fail-closed same-origin gate for payout mutations, checked on
+ *  EVERY non-GET request before any auth: a cross-site attacker's browser
+ *  attaches cookies unprompted, so origin — not credentials — is the signal.
+ *  Missing/foreign Origin falls back to Referer's origin; both absent (curl,
+ *  direct fetch) or unparseable (Origin: "null", sandboxed frames) ⇒ 403.
+ *  Scheme + host + port must match the deployment origin exactly; path is
+ *  ignored (host-level trust). */
+function payoutOriginOk(req: Request): boolean {
+  const raw = req.headers.origin ?? req.headers.referer ?? "";
+  if (!raw) return false;
+  let presented: URL;
+  try {
+    presented = new URL(raw);
+  } catch {
+    return false;
+  }
+  let expected: URL;
+  try {
+    expected = new URL(deploymentOrigin());
+  } catch {
+    return false; // misconfigured deployment: fail closed
+  }
+  return presented.protocol === expected.protocol && presented.host === expected.host;
+}
+
+/** Session-auth resolution for the gated-payout surfaces: signed session
+ *  cookie OR thgs_ session-bearer (never thg_ API keys / thgo_ OAuth — no
+ *  static credential authenticates payout surfaces, §S9). */
+async function sellerFromCookieOrBearer(req: Request) {
+  return (await sellerFromSession(req).catch(() => null)) ?? (await sellerFromSessionBearer(req).catch(() => null));
+}
+
+/** Flag gate: when SELLER_MANUAL_PAYOUTS is off the payout REST surface does
+ *  not exist — a bare 404 exactly like SB-1's webhook side (O5: never reveal
+ *  feature existence; self-hosted byte-identical behavior). */
+function manualPayoutsOff(res: Response): boolean {
+  if (orderFlowConfig().sellerManualPayouts) return false;
+  res.status(404).json({ error: "Not found." });
+  return true;
+}
+
+/** Stripe-unconfigured gate (flag on but no key — deployment misconfig):
+ *  503, not 500. Same stable code the MCP surface renders. */
+function paymentsUnconfigured(res: Response): boolean {
+  if (stripeConfigured() && getStripe()) return false;
+  res.status(503).json({ error: "Stripe payments are not configured on this deployment.", code: "payments_not_configured" });
+  return true;
+}
+
+/** O4 hold read: the active bank-change payout hold for this seller, if any
+ *  (written by SB-2's account.updated bank-diff path; NULL/none = no hold). */
+async function payoutHoldUntil(sellerId: string): Promise<Date | null> {
+  const { rows } = await pool.query<{ payout_hold_until: Date | null }>(
+    "SELECT payout_hold_until FROM sellers WHERE id = $1",
+    [sellerId],
+  );
+  return rows[0]?.payout_hold_until ?? null;
+}
+
+/** §S2 — POST /api/payouts/account-session
+ *  Mints a Stripe v2 account session for the seller's connected account so
+ *  the balance page can embed Connect components. Two fixed component sets
+ *  (RA2): "activation" (onboarding + notification_banner + account_management
+ *  — bank/contact editing) and "balance" (balances + payouts with creation
+ *  disabled — read-only, no bank editing, no account_management). The
+ *  activation set is mintable ONLY inside the RA1 re-auth window: the seller
+ *  must have completed an actual password verification within
+ *  PAYOUT_REAUTH_WINDOW_MINUTES (a stolen long-lived stateless cookie alone
+ *  never unlocks bank-detail editing). The schedule assertion runs per mint
+ *  (fail closed on drift). */
+api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Response) => {
+  if (manualPayoutsOff(res)) return;
+  const seller = await sellerFromCookieOrBearer(req);
+  if (!seller) {
+    res.status(401).json({ error: "Missing or invalid session (cookie or thgs_ bearer).", code: "session_required" });
+    return;
+  }
+  if (!payoutAccountSessionLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/payouts/account-session" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many account-session mints — try again later.", code: "rate_limited" });
+    return;
+  }
+  const body = (req.body ?? {}) as { set?: unknown };
+  const set = typeof body.set === "string" ? body.set : "activation";
+  if (set !== "activation" && set !== "balance") {
+    res.status(400).json({ error: 'set must be "activation" or "balance".', code: "invalid_set" });
+    return;
+  }
+  // RA1 gate: bank-editing components demand fresh credential auth (O1:
+  // the gate is server-side — the component mint itself, not client JS).
+  if (
+    set === "activation" &&
+    !(await hasFreshCredentialAuth(seller.id, orderFlowConfig().payout.reauthWindowMinutes))
+  ) {
+    res.status(403).json({
+      error: "This action needs a fresh sign-in — verify your password first.",
+      code: "reauth_required",
+    });
+    return;
+  }
+  if (paymentsUnconfigured(res)) return;
+  try {
+    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!);
+    const session = await createAccountSession(accountId, set);
+    res.json({ client_secret: session.clientSecret, stripe_account_id: session.stripeAccountId });
+  } catch (e) {
+    // THI-1681: recoverable seller-side gap (no contact email on the
+    // connected account) — same machine code the MCP surface returns.
+    if (e instanceof PayoutSetupEmailRequiredError) {
+      res.status(409).json({ error: "Your account has no email address — set one and retry.", code: "email_required" });
+      return;
+    }
+    // §S2: schedule assertion failed — refuse the mint, never silently
+    // render payout components on an automatic-schedule account.
+    if (e instanceof PayoutScheduleNotManualError) {
+      res.status(409).json({ error: "Payout schedule could not be set to manual.", code: "payout_schedule_not_manual" });
+      return;
+    }
+    throw e;
+  }
+}));
+
+/** §S5 — POST /api/payouts/whole-balance
+ *  Moves the seller's ENTIRE available balance to their bank: no request
+ *  params, the amount is derived from a fresh stripe.balance.retrieve per
+ *  currency (O1 — client-supplied amounts are structurally impossible).
+ *  Defense stack: flag → fail-closed origin gate (F1) → session-bearer-only
+ *  auth (F1) → per-seller limiter → payout-ready → bank-change hold (O4) →
+ *  schedule re-assert → per-account single-flight → hour-bucket idempotency
+ *  → stale-amount retry-once. */
+api.post("/payouts/whole-balance", asyncHandler(async (req: Request, res: Response) => {
+  if (manualPayoutsOff(res)) return;
+  // F1: the origin gate runs BEFORE auth — a forged-cookie attack rides
+  // valid credentials, so the origin check must come first; a foreign-origin
+  // request is 403 regardless of what auth it carries.
+  if (!payoutOriginOk(req)) {
+    res.status(403).json({ error: "Requests to this endpoint must come from the site itself.", code: "origin_not_allowed" });
+    return;
+  }
+  // F1/§S5: the cookie is deliberately NOT accepted here — browsers attach
+  // cookies to any same-site navigation; the thgs_ bearer can only be
+  // attached by the app itself (cross-site requests cannot set headers).
+  const seller = await sellerFromSessionBearer(req).catch(() => null);
+  if (!seller) {
+    res.status(401).json({ error: "Missing or invalid thgs_ session bearer.", code: "session_bearer_required" });
+    return;
+  }
+  if (!payoutTransferLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/payouts/whole-balance" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many payout attempts — try again later.", code: "rate_limited" });
+    return;
+  }
+  if (paymentsUnconfigured(res)) return;
+  // Payout-ready gate (§S5): onboarded connected account or bust.
+  const setup = await getPayoutSetup(seller.id).catch(() => null);
+  if (!setup?.stripeAccountId || setup.onboardedAt == null) {
+    res.status(409).json({ error: "Your payout account is not ready yet.", code: "payout_account_not_ready" });
+    return;
+  }
+  // O4 hold: a recent bank-detail change blocks payouts for
+  // PAYOUT_BANK_CHANGE_HOLD_HOURS (first-line fraud defense; NULL = none).
+  const holdUntil = await payoutHoldUntil(seller.id);
+  if (holdUntil && holdUntil.getTime() > Date.now()) {
+    res.status(409).json({
+      error: "Payouts are paused after your bank-detail change — try again after the hold ends.",
+      code: "payout_hold_bank_change",
+      hold_until: holdUntil.toISOString(),
+    });
+    return;
+  }
+  const payoutCfg = orderFlowConfig().payout;
+  try {
+    const result = await createWholeBalancePayout(
+      setup.stripeAccountId,
+      // RA6: the minimum rides its OWN unit — EUR amount → EUR cents.
+      { keyFamily: "payout:whole", manualMinEurCents: Math.round(payoutCfg.manualMinEur * 100) },
+      getStripe()!,
+    );
+    res.json({ payouts: result.payouts, residual: result.residual });
+  } catch (e) {
+    // §S5 refusal ladder — machine-readable codes, status 409 (the request
+    // was well-formed; the transfer cannot run right now).
+    if (e instanceof PayoutScheduleNotManualError) {
+      res.status(409).json({ error: "Payout schedule could not be set to manual.", code: "payout_schedule_not_manual" });
+    } else if (e instanceof NothingToTransferError) {
+      res.status(409).json({ error: "Nothing to transfer — no positive available balance.", code: "nothing_to_transfer" });
+    } else if (e instanceof PayoutBelowMinimumError) {
+      res.status(409).json({
+        error: `Available balance is below the EUR ${e.minimumEur} manual payout minimum.`,
+        code: "payout_below_minimum",
+        minimum_eur: e.minimumEur,
+      });
+    } else if (e instanceof PayoutBalanceConflictError) {
+      res.status(409).json({
+        error: "Your balance changed while the payout was being created — check your balance and retry.",
+        code: "payout_balance_conflict",
+      });
+    } else {
+      throw e;
+    }
+  }
+}));
+
+/** §S8 — GET /api/payouts/balance
+ *  The balance page's snapshot: per-currency available/pending, last payouts,
+ *  the §S4 holding-limit estimate + config, the manual minimum, and the
+ *  balance page URL (for MCP parity — SB-8's tool reuses
+ *  getSellerBalanceSnapshot). Read-only: no mint, no Stripe write, so it is
+ *  NOT behind the origin gate (GETs are excluded by F1's own terms). */
+api.get("/payouts/balance", asyncHandler(async (req: Request, res: Response) => {
+  if (manualPayoutsOff(res)) return;
+  const seller = await sellerFromCookieOrBearer(req);
+  if (!seller) {
+    res.status(401).json({ error: "Missing or invalid session (cookie or thgs_ bearer).", code: "session_required" });
+    return;
+  }
+  if (!payoutBalanceReadLimiter.allow(`seller:${seller.id}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/api/payouts/balance" }, { sellerId: seller.id });
+    res.status(429).json({ error: "Too many balance reads — try again later.", code: "rate_limited" });
+    return;
+  }
+  if (paymentsUnconfigured(res)) return;
+  const snapshot = await getSellerBalanceSnapshot(seller.id, deploymentOrigin(), getStripe()!);
+  if (!snapshot) {
+    res.status(409).json({ error: "No payout account connected.", code: "payout_account_not_ready" });
+    return;
+  }
+  res.json(snapshot);
 }));
 
 // THI-760 Phase 1 / THI-763 (plan §5): notification read surface for the
