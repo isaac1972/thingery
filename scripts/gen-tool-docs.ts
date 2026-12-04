@@ -83,6 +83,7 @@ export const TOOL_PAGES: ToolPage[] = [
       "my_orders",
       "cancel_order",
       "get_payout_setup",
+      "get_seller_balance",
       "confirm_payment",
       "share_shipping_address",
       "record_tracking",
@@ -156,6 +157,26 @@ export function collectTools(): Map<string, ToolConfig> {
     { seller: null },
   );
   return tools;
+}
+
+/**
+ * THI-2294 SB-9 (seller-balance spec §S7/§S8): the registry is deployment-flag
+ * selected (SELLER_MANUAL_PAYOUTS), and the docs must be truthful for both
+ * modes at any commit — static pages cannot flag-select at runtime. This
+ * collects the registry as a flag-on deployment would register it (orderFlowConfig
+ * re-reads env per call, so a scoped env override is enough; restore afterwards
+ * so the process env is never left mutated).
+ */
+export function collectToolsManualPayouts(): Map<string, ToolConfig> {
+  const key = "SELLER_MANUAL_PAYOUTS";
+  const prev = process.env[key];
+  process.env[key] = "1";
+  try {
+    return collectTools();
+  } finally {
+    if (prev === undefined) delete process.env[key];
+    else process.env[key] = prev;
+  }
 }
 
 /** Plain text from the registry must not be read as JSX. */
@@ -241,30 +262,56 @@ function renderParameters(inputSchema: ToolConfig["inputSchema"]): string {
   return ["**Parameters**", "", ...renderFields(schema.properties ?? {}, schema.required ?? [])].join("\n");
 }
 
-function renderTool(name: string, tool: ToolConfig): string {
-  const access = PROTECTED_TOOLS.has(name) ? "Needs an account" : "Public";
+function renderTool(name: string, tool: ToolConfig, modeNote?: string, requiresAccount = false): string {
+  // THI-2294 SB-9/§S8 FLAG_CONDITIONAL carve, mirrored from src/tools.ts: the
+  // flag-conditional get_seller_balance requires seller auth but is
+  // deliberately NOT in PROTECTED_TOOLS (that pin requires unconditional
+  // registration). Flag-on-only tools therefore render as "Needs an account".
+  const access = PROTECTED_TOOLS.has(name) || requiresAccount ? "Needs an account" : "Public";
   const effect = tool.annotations.readOnlyHint
     ? "Read-only"
     : tool.annotations.destructiveHint
       ? "Writes, cannot be undone"
       : "Writes";
-  return [
+  const lines = [
     `## \`${name}\``,
     "",
     `**${escapeMdx(tool.title)}** · ${access} · ${effect}`,
     "",
     escapeMdx(tool.description),
-    "",
-    renderParameters(tool.inputSchema),
-  ].join("\n");
+  ];
+  if (modeNote) lines.push("", `> ${escapeMdx(modeNote)}`);
+  lines.push("", renderParameters(tool.inputSchema));
+  return lines.join("\n");
 }
 
-export function renderToolPages(tools = collectTools()): Map<string, string> {
+const MANUAL_PAYOUTS_LABEL = "deployments with manual payouts (`SELLER_MANUAL_PAYOUTS=1`)";
+const MANUAL_PAYOUTS_ONLY_NOTE =
+  `This tool exists only on ${MANUAL_PAYOUTS_LABEL}; on other deployments it is not offered at all.`;
+
+/** Both mode registries: the committed pages must be truthful for each deployment mode. */
+export function renderToolPages(
+  tools = collectTools(),
+  toolsManualPayouts = collectToolsManualPayouts(),
+): Map<string, string> {
   const pages = new Map<string, string>();
   for (const page of TOOL_PAGES) {
     const sections = page.tools.map((name) => {
       const tool = tools.get(name);
-      if (!tool) throw new Error(`docs lists ${name}, which is not a registered tool`);
+      const flaggedTool = toolsManualPayouts.get(name);
+      if (!tool && !flaggedTool) throw new Error(`docs lists ${name}, which is not a registered tool`);
+      // Flag-on only (get_seller_balance): documented with the explicit mode note.
+      if (!tool) return renderTool(name, flaggedTool!, MANUAL_PAYOUTS_ONLY_NOTE, true);
+      // Registered in both modes with a flag-selected description (get_payout_setup):
+      // show this deployment's (flag-off) text, then the flag-on text as a mode note,
+      // so the static page is truthful for self-hosters in either mode.
+      if (flaggedTool && flaggedTool.description !== tool.description) {
+        return renderTool(
+          name,
+          tool,
+          `On ${MANUAL_PAYOUTS_LABEL} this tool behaves differently — its description there reads: ${flaggedTool.description}`,
+        );
+      }
       return renderTool(name, tool);
     });
     pages.set(
