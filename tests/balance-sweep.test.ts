@@ -391,6 +391,47 @@ describe.skipIf(!available)("SB-6 holding-limit sweep", () => {
     expect((await outboxRows(`opalert:holding_override:${s.accountId}:${new Date(NOW + 9 * 86400_000).toISOString().slice(0, 10)}`)).rows.length).toBe(1);
   });
 
+  // F1 (Security review THI-2659): the ordering-phase fraud read is cached;
+  // a flag landing mid-run must still stop every payout path.
+  it("F1 regression: fraud flag raised mid-run (after ordering cache) stops the regular trigger payout", async () => {
+    const s = await mkSeller();
+    const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 80, available: [{ currency: "eur", amount: 9000 }] } });
+    // Ordering phase issues exactly 2 accounts.retrieve calls (dwell anchor +
+    // cached facts); both see a clean account. Ops flags the account as the
+    // third call — the decision-time re-check — lands.
+    let retrieves = 0;
+    const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
+    (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
+      const res = await inner(arg, opts);
+      retrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata = retrieves > 2 ? { payout_fraud_hold: "1" } : {};
+      return res;
+    };
+    const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
+    expect(classificationOf(states, s.accountId)).toBe("withheld_fraud");
+    expect(fake.of("payouts.create").length).toBe(0); // never paid on stale facts
+    expect((await outboxRows(`opalert:deadline_withhold:${s.accountId}:${DAY}`)).rows.length).toBe(1);
+    expect((await holdOf(s.id))!.getTime()).toBeGreaterThanOrEqual(NOW + 7 * 86400_000);
+  });
+
+  it("F1 regression: fraud flag raised mid-run stops even the T−24h override", async () => {
+    const s = await mkSeller({ hold: new Date(hoursFromNowMs(72)) });
+    const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 89.5, bankCount: 1, available: [{ currency: "eur", amount: 9000 }] } });
+    let retrieves = 0;
+    const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
+    (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
+      const res = await inner(arg, opts);
+      retrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata = retrieves > 2 ? { payout_fraud_hold: "1" } : {};
+      return res;
+    };
+    const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
+    expect(classificationOf(states, s.accountId)).toBe("withheld_fraud"); // NOT released_under_override
+    expect(fake.of("payouts.create").length).toBe(0);
+    expect((await outboxRows(`opalert:holding_override:${s.accountId}:%`)).rows.length).toBe(0);
+    expect((await outboxRows(`opalert:deadline_withhold:${s.accountId}:${DAY}`)).rows.length).toBe(1);
+  });
+
   it("nothing to transfer → skip silently (no alert, no payout)", async () => {
     const s = await mkSeller();
     const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 80, available: [] } });

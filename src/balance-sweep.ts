@@ -155,8 +155,28 @@ async function accountFacts(accountId: string, stripe: Stripe): Promise<AccountF
     country: account.country ?? null,
     pastDue: account.requirements?.past_due ?? [],
     bankCount: account.external_accounts?.data?.length ?? 0,
-    fraudFlag: ["1", "true"].includes(String(account.metadata?.payout_fraud_hold ?? "")),
+    fraudFlag: fraudFlagFromMetadata(account.metadata),
   };
+}
+
+/** RA5 fraud indicator (docs/deploy-vps.md §5.7): ops sets
+ *  `metadata.payout_fraud_hold` during the T−72h out-of-band verification. */
+function fraudFlagFromMetadata(metadata: Record<string, string> | undefined | null): boolean {
+  return ["1", "true"].includes(String(metadata?.payout_fraud_hold ?? ""));
+}
+
+/** Decision-time fraud re-check (Security review THI-2659 F1): the
+ *  ordering-phase factsCache can be minutes stale on a capped run (a
+ *  200-account pass spans minutes of Stripe I/O), and ops fraud decisions
+ *  land through the same mid-run channel as bank changes — which already get
+ *  a fresh read at decision time. Every payout path re-reads the flag
+ *  immediately before paying (one retrieve per *paying* account; a failed
+ *  re-check throws into sweep_error, so it fails closed). */
+async function freshFraudFlag(accountId: string, stripe: Stripe): Promise<boolean> {
+  const account = (await stripe.accounts.retrieve(accountId)) as Stripe.Account & {
+    metadata?: Record<string, string>;
+  };
+  return fraudFlagFromMetadata(account.metadata);
 }
 
 /** Security-notice addresses for a seller: the platform account email always;
@@ -460,10 +480,20 @@ export async function runBalanceSweep(opts: BalanceSweepOptions = {}): Promise<S
             `hold_expiry:${candidate.accountId}`,
           );
           if (tier >= 3) {
-            // T−24h deterministic branch (RA5) — flagged accounts never
-            // reach here (withheld above), so this is the documented
-            // override: pay to the credential-auth verified bank on file,
-            // audited with actor, reason and the ladder alert ids.
+            // T−24h deterministic branch (RA5). Decision-time fraud re-check
+            // first (review F1): the ordering cache can be stale — a flag
+            // landing mid-run stops the override like any other payout.
+            if (await freshFraudFlag(candidate.accountId, stripe)) {
+              state.classification = "withheld_fraud";
+              state.deadlineTier = tier;
+              state.detail = "fraud flag raised mid-run (decision-time re-check)";
+              await withholdForFraud(candidate, alertRefs, now);
+              continue;
+            }
+            // Flagged accounts never reach here (withheld above), so this is
+            // the documented override: pay to the credential-auth verified
+            // bank on file, audited with actor, reason and the ladder alert
+            // ids.
             const payouts = await payWholeBalance(candidate.accountId, now, stripe);
             state.classification = "released_under_override";
             const ref = `holding_override:${candidate.accountId}:${day}`;
@@ -530,6 +560,15 @@ export async function runBalanceSweep(opts: BalanceSweepOptions = {}): Promise<S
 
       // Trigger: whole-balance payout regardless of any configured minimum.
       try {
+        // Decision-time fraud re-check (review F1): never pay on the cached
+        // ordering-phase facts alone — the invariant is absolute (RA5).
+        if (await freshFraudFlag(candidate.accountId, stripe)) {
+          state.classification = "withheld_fraud";
+          state.deadlineTier = tier;
+          state.detail = "fraud flag raised mid-run (decision-time re-check)";
+          await withholdForFraud(candidate, alertRefs, now);
+          continue;
+        }
         const payouts = await payWholeBalance(candidate.accountId, now, stripe);
         state.classification = "paid";
         await notifyAutoTransfer(candidate, payouts, now);
