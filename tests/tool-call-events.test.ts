@@ -7,6 +7,7 @@
 
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { credentialKind, logToolCallEvents, TOOL_NAMES } from "../src/mcp-gate.js";
+import { FLAG_CONDITIONAL_TOOLS } from "../src/tools.js";
 import { registerTools } from "../src/tools.js";
 
 afterEach(() => {
@@ -99,7 +100,27 @@ describe("logToolCallEvents", () => {
 });
 
 describe("TOOL_NAMES drift check (registration capture)", () => {
-  it("exactly matches the tools registered by registerTools", () => {
+  it("exactly matches the tools registered by registerTools (flag on — the full surface)", () => {
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    try {
+      const registered = new Set<string>();
+      registerTools(
+        {
+          registerTool(name: string) {
+            registered.add(name);
+          },
+        },
+        // A login-session context registers every tool, the session-only ones included.
+        { seller: { id: "11111111-1111-4111-8111-111111111111", display_name: "Web User" }, credential: "session" },
+      );
+      expect(registered.size).toBe(47); // flag-on: the 46 base/session surface + get_seller_balance (THI-2294 SB-8, flag-conditional)
+      expect([...TOOL_NAMES].sort()).toEqual([...registered].sort());
+    } finally {
+      delete process.env.SELLER_MANUAL_PAYOUTS;
+    }
+  });
+
+  it("flag off: registration is TOOL_NAMES minus the flag-conditional tool (byte-identical surface, O5)", () => {
     const registered = new Set<string>();
     registerTools(
       {
@@ -107,10 +128,11 @@ describe("TOOL_NAMES drift check (registration capture)", () => {
           registered.add(name);
         },
       },
-      // A login-session context registers every tool, the session-only ones included.
       { seller: { id: "11111111-1111-4111-8111-111111111111", display_name: "Web User" }, credential: "session" },
     );
-    expect(registered.size).toBe(46); // +4 intent tools, +my_matches, +respond_to_wanted, +search_wanted/get_wanted, +2 public and +5 account wanted tools, +my_orders, +share_shipping_address, +2 order-messaging tools, +buy_shipping_label, +draft_listing (THI-814), +format_listing (THI-816), +2 session-only connected-apps tools, +get_api_key_info, +list_notifications, +3 saved-address tools, +get_seller_summary (THI-923), +get_seller_reviews (THI-941), +quote_shipping (buyer-paid shipping §9)
-    expect([...TOOL_NAMES].sort()).toEqual([...registered].sort());
+    expect(registered.size).toBe(46); // flag off: get_seller_balance absent (THI-2294 O5)
+    expect([...registered].sort()).toEqual(
+      [...TOOL_NAMES].filter((n) => !FLAG_CONDITIONAL_TOOLS.has(n)).sort(),
+    );
   });
 });
