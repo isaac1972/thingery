@@ -804,3 +804,363 @@ export async function getPayoutSetup(sellerId: string): Promise<PayoutSetup | nu
 export function stripeConfigured(): boolean {
   return orderFlowConfig().stripePaymentsEnabled;
 }
+
+// ---------------------------------------------------------------------------
+// THI-2294 SB-3 — seller-balance payout REST support (spec §S2/§S3/§S5/§S8/§S9).
+// Three pieces live here so routes.ts stays thin and the balance snapshot can
+// be shared with SB-8's get_seller_balance MCP tool:
+//   1. createAccountSession — v2 account-session mint with the RA2 fixed
+//      component-set allowlist (activation / read-only balance sets).
+//   2. createWholeBalancePayout — server-derived whole-balance payouts with
+//      per-account single-flight, hour-bucket idempotency keys and the
+//      stale-amount retry-once rule (O1).
+//   3. getSellerBalanceSnapshot — the balance page / tool payload.
+
+/** The `disable_stripe_user_authentication` feature is REQUIRED and identical
+ *  on every minted component — probe-accepted for `dashboard: none` accounts
+ *  and refused for express ones (THI-2293 spike evidence). */
+const CONNECT_COMPONENT_FEATURES = { disable_stripe_user_authentication: true };
+
+/** RA2 activation set (§S2): requirement collection, Stripe notices, and the
+ *  account-management component (bank/contact review). MINTABLE ONLY through
+ *  the RA1-gated path — bank-detail editing demands fresh credential auth. */
+const ACTIVATION_COMPONENTS = {
+  account_onboarding: { enabled: true, features: { ...CONNECT_COMPONENT_FEATURES } },
+  notification_banner: { enabled: true, features: { ...CONNECT_COMPONENT_FEATURES } },
+  account_management: { enabled: true, features: { ...CONNECT_COMPONENT_FEATURES } },
+};
+
+/** RA2 read-only set (§S5): balances + payouts list with payout CREATION
+ *  disabled — `standard_payouts` must match on both components (spike:
+ *  "true on balances AND payouts (must match)"); false on both = list/read
+ *  only, so the embedded component can never create a payout that bypasses
+ *  the whole-balance endpoint. This set is UNGATED and, by construction,
+ *  never contains `account_management` (RA2 back door: the allowlist below
+ *  simply has no entry for it). */
+const BALANCE_COMPONENTS = {
+  balances: { enabled: true, features: { standard_payouts: false, ...CONNECT_COMPONENT_FEATURES } },
+  payouts: { enabled: true, features: { standard_payouts: false, ...CONNECT_COMPONENT_FEATURES } },
+};
+
+/** The fixed allowlist of mintable component sets (RA2). Callers name a SET,
+ *  never raw components — the endpoint cannot express any other shape. */
+export type AccountSessionSet = "activation" | "balance";
+
+const COMPONENT_SETS: Record<AccountSessionSet, Record<string, unknown>> = {
+  activation: ACTIVATION_COMPONENTS,
+  balance: BALANCE_COMPONENTS,
+};
+
+export interface AccountSessionSecret {
+  clientSecret: string;
+  stripeAccountId: string;
+}
+
+/** Mints a v2 account session for the connected account with the given fixed
+ *  component set (probe-accepted shape, THI-2293: POST /v2/core/account_sessions,
+ *  JSON body — the v2 API is not yet a typed resource in stripe-node 23, so
+ *  this rides the SDK's raw request; the client pins the same API version the
+ *  probe validated, 2026-09-30.endive). Asserts the manual payout schedule
+ *  first (§S2 — get-or-create + assert + mint; fail closed via
+ *  PayoutScheduleNotManualError when the schedule cannot be confirmed).
+ *  NOTE: the RA1 re-auth gate lives at the endpoint layer (routes.ts) — it
+ *  reads sellers.last_credential_auth_at, not Stripe. */
+export async function createAccountSession(
+  accountId: string,
+  set: AccountSessionSet,
+  stripe: Stripe = getStripe() ?? undefined!,
+): Promise<AccountSessionSecret> {
+  await setManualPayoutSchedule(accountId, stripe);
+  const session = (await stripe.rawRequest("post", "/v2/core/account_sessions", {
+    account: accountId,
+    components: COMPONENT_SETS[set],
+  })) as { client_secret?: string };
+  if (!session?.client_secret) {
+    throw new Error(`account session mint returned no client_secret for ${accountId}`);
+  }
+  return { clientSecret: session.client_secret, stripeAccountId: accountId };
+}
+
+/** Stale-amount conflict (§S3/O1): the balance moved between the read and the
+ *  payout create (a concurrent inbound transfer can only shrink the
+ *  transferable amount — Stripe rejects above-aggregate-available creates by
+ *  contract). After the single retry the endpoint surfaces this as
+ *  `payout_balance_conflict`. */
+export class PayoutBalanceConflictError extends Error {
+  constructor(readonly currency: string) {
+    super(`payout amount went stale for ${currency} after the retry`);
+    this.name = "PayoutBalanceConflictError";
+  }
+}
+
+/** Stripe's rejection text for creates above the aggregate available balance
+ *  (docs.stripe.com/connect/manual-payouts) and the probe's observed "insufficient
+ *  funds" refusal. Matched case-insensitively against the error message; only
+ *  these rejections trigger the re-read + retry-once, everything else rethrows. */
+function isInsufficientBalanceRejection(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  const msg = (e as { type?: string; message?: string });
+  if (msg.type !== undefined && msg.type !== "invalid_request_error") return false;
+  return /insufficient|available balance|aggregate available/i.test(msg.message ?? "");
+}
+
+/** UTC hour bucket for the idempotency key families (§S5): a double-click
+ *  inside the hour with an unchanged balance replays the same payout; a
+ *  balance change yields a fresh key. `YYYY-MM-DDTHH` — always UTC. */
+function utcHourBucket(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 13);
+}
+
+/** Per-account+currency single-flight (§S3): two concurrent whole-balance
+ *  requests must never run two balance-read→create cycles against the same
+ *  account — the second waits for the first to settle, then re-reads the
+ *  balance itself. Single-instance posture, same as RateLimiter. */
+const payoutSingleFlight = new Map<string, Promise<unknown>>();
+
+async function withSingleFlight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = payoutSingleFlight.get(key) ?? Promise.resolve();
+  // Chain behind the previous run regardless of its outcome; the stored
+  // promise swallows errors so the chain never rejects.
+  const result = prev.then(fn, fn);
+  const stored = result.catch(() => undefined);
+  payoutSingleFlight.set(key, stored);
+  // Drop the finished chain so the map cannot grow without bound — only if
+  // no newer run has already chained behind this one.
+  void stored.finally(() => {
+    if (payoutSingleFlight.get(key) === stored) payoutSingleFlight.delete(key);
+  });
+  return result;
+}
+
+export interface CreatedPayoutSummary {
+  id: string;
+  amount: number;
+  currency: string;
+  status: string;
+  arrival_date: number | null;
+}
+
+export interface WholeBalanceResult {
+  payouts: CreatedPayoutSummary[];
+  /** Money that landed mid-flight, left for the next action (§S3 — no loop). */
+  residual: Array<{ currency: string; available: number }>;
+}
+
+export interface WholeBalanceOptions {
+  /** Key family: `payout:whole` (seller-initiated, §S5) or `payout:auto`
+   *  (holding-limit sweep, §S4/SB-6). */
+  keyFamily: "payout:whole" | "payout:auto";
+  /** Manual minimum in EUR cents — gates WHETHER a transfer runs (never how
+   *  much; §S5). Applied to EUR balances only (single-currency marketplace;
+   *  other currencies always transfer). 0 = off (launch default). */
+  manualMinEurCents?: number;
+  nowMs?: number;
+}
+
+/** Currency code → lowercase ISO key used in Stripe balance objects. */
+function normCurrency(c: string): string {
+  return c.toLowerCase();
+}
+
+/** Reads the connected account's per-currency available balance. */
+async function readAvailableBalance(
+  accountId: string,
+  stripe: Stripe,
+): Promise<Array<{ currency: string; available: number }>> {
+  const balance = await stripe.balance.retrieve({}, { stripeAccount: accountId });
+  return (balance.available ?? []).map((b) => ({
+    currency: normCurrency(b.currency),
+    available: b.amount,
+  }));
+}
+
+/** Creates whole-balance payouts for the account: one payout per currency
+ *  with available amount > 0, each carrying EXACTLY the read available amount
+ *  as the API-required explicit `amount` (O1 — the amount is server-derived
+ *  and can never be client-shaped). Serialized per account by the
+ *  single-flight gate; re-asserts the manual schedule per call (§S5).
+ *  Refusal mapping happens at the caller: PayoutScheduleNotManualError →
+ *  `payout_schedule_not_manual`, PayoutBalanceConflictError →
+ *  `payout_balance_conflict`. */
+export async function createWholeBalancePayout(
+  accountId: string,
+  options: WholeBalanceOptions,
+  stripe: Stripe = getStripe() ?? undefined!,
+): Promise<WholeBalanceResult> {
+  return withSingleFlight(`payout:${accountId}`, async () => {
+    // §S5: manual schedule re-asserted per request — a schedule drift back to
+    // automatic must stop money movement here, not at Stripe's next sweep.
+    await setManualPayoutSchedule(accountId, stripe);
+
+    const minEurCents = options.manualMinEurCents ?? 0;
+    let available = await readAvailableBalance(accountId, stripe);
+    const created: CreatedPayoutSummary[] = [];
+
+    for (const entry of available) {
+      if (entry.available <= 0) continue;
+      // §S5 (owner decision 2026-12-01 16:41): the minimum gates whether the
+      // transfer runs at all, never how much moves. EUR-denominated config vs
+      // EUR balances only; 0 = off at launch so any positive balance moves.
+      if (entry.currency === "eur" && minEurCents > 0 && entry.available < minEurCents) {
+        throw new PayoutBelowMinimumError(minEurCents / 100);
+      }
+      const amount = entry.available;
+      const key = `${options.keyFamily}:${accountId}:${entry.currency}:${amount}:${utcHourBucket(options.nowMs)}`;
+      try {
+        created.push(await createOnePayout(accountId, entry.currency, amount, key, stripe));
+      } catch (e) {
+        if (!isInsufficientBalanceRejection(e)) throw e;
+        // Stale amount (O1): money landed between read and create. Re-read
+        // and retry ONCE with a fresh amount + key; a second conflict is
+        // surfaced as payout_balance_conflict (never an overdraw — Stripe
+        // rejects above-aggregate-available creates by contract).
+        const fresh = (await readAvailableBalance(accountId, stripe)).find(
+          (b) => b.currency === entry.currency,
+        );
+        if (!fresh || fresh.available <= 0) {
+          // The balance vanished entirely — nothing left to move for this
+          // currency; skip it (the residual read below reports the truth).
+          continue;
+        }
+        const retryKey = `${options.keyFamily}:${accountId}:${entry.currency}:${fresh.available}:${utcHourBucket(options.nowMs)}`;
+        try {
+          created.push(await createOnePayout(accountId, entry.currency, fresh.available, retryKey, stripe));
+        } catch (e2) {
+          if (isInsufficientBalanceRejection(e2)) throw new PayoutBalanceConflictError(entry.currency);
+          throw e2;
+        }
+      }
+    }
+    if (created.length === 0) throw new NothingToTransferError();
+    // §S3: report any residual (money that landed mid-flight) — no loop.
+    const residual = (await readAvailableBalance(accountId, stripe)).filter((b) => b.available > 0);
+    return { payouts: created, residual };
+  });
+}
+
+/** One payout create: explicit amount + family idempotency key. Summaries
+ *  are derived from the create response (never a second read per payout). */
+async function createOnePayout(
+  accountId: string,
+  currency: string,
+  amount: number,
+  idempotencyKey: string,
+  stripe: Stripe,
+): Promise<CreatedPayoutSummary> {
+  const payout = await stripe.payouts.create(
+    { amount, currency, metadata: { source: "thingery_whole_balance" } },
+    { idempotencyKey, stripeAccount: accountId },
+  );
+  return {
+    id: payout.id,
+    amount: payout.amount,
+    currency: normCurrency(payout.currency),
+    status: payout.status,
+    arrival_date: payout.arrival_date ?? null,
+  };
+}
+
+/** §S5 refusal: no currency had a positive available balance. */
+export class NothingToTransferError extends Error {
+  constructor() {
+    super("no positive available balance to transfer");
+    this.name = "NothingToTransferError";
+  }
+}
+
+/** §S5 refusal: a configured manual minimum (> 0) blocks the transfer; the
+ *  minimum is echoed so the UI can explain the threshold. */
+export class PayoutBelowMinimumError extends Error {
+  constructor(readonly minimumEur: number) {
+    super(`available balance is below the configured manual minimum of EUR ${minimumEur}`);
+    this.name = "PayoutBelowMinimumError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared balance snapshot (§S8): GET /api/payouts/balance (SB-3) and the
+// get_seller_balance MCP tool (SB-8) render this exact shape.
+
+export interface BalanceSnapshot {
+  stripe_account_id: string;
+  balances: Array<{ currency: string; available: number; pending: number }>;
+  /** Last few payouts (id, amount, currency, status, arrival date). */
+  payouts: CreatedPayoutSummary[];
+  /** §S4 anchor estimate: days until the automatic holding-limit transfer
+ *  (null while no anchor exists — no paid payout and no account date). */
+  days_until_auto_transfer: number | null;
+  holding_limit_days: number;
+  auto_transfer_days: number;
+  manual_payout_minimum_eur: number;
+  balance_url: string;
+}
+
+/** The seller's whole-balance snapshot. Returns null when the seller has no
+ *  connected account (callers map that to payout_account_not_ready).
+ *  `webBaseUrl` is the deployment origin (PUBLIC_BASE_URL) — the balance
+ *  page link the UI/tools surface. */
+export async function getSellerBalanceSnapshot(
+  sellerId: string,
+  webBaseUrl: string,
+  stripe: Stripe = getStripe() ?? undefined!,
+): Promise<BalanceSnapshot | null> {
+  const { rows } = await pool.query<{ stripe_account_id: string | null }>(
+    "SELECT stripe_account_id FROM sellers WHERE id = $1",
+    [sellerId],
+  );
+  const accountId = rows[0]?.stripe_account_id;
+  if (!accountId) return null;
+
+  const cfg = orderFlowConfig().payout;
+  const [balance, payouts, account] = await Promise.all([
+    stripe.balance.retrieve({}, { stripeAccount: accountId }),
+    stripe.payouts.list({ limit: 5 }, { stripeAccount: accountId }),
+    // Promise.resolve: the SDK returns promises, but a sync fake (test
+    // convention in this repo) must not explode on the .catch.
+    Promise.resolve(stripe.accounts.retrieve(accountId)).catch(() => null),
+  ]);
+
+  // Merge per-currency available/pending (available and pending lists can
+  // cover different currency subsets).
+  const byCurrency = new Map<string, { currency: string; available: number; pending: number }>();
+  for (const b of balance.available ?? []) {
+    byCurrency.set(normCurrency(b.currency), { currency: normCurrency(b.currency), available: b.amount, pending: 0 });
+  }
+  for (const p of balance.pending ?? []) {
+    const key = normCurrency(p.currency);
+    const entry = byCurrency.get(key) ?? { currency: key, available: 0, pending: 0 };
+    entry.pending += p.amount;
+    byCurrency.set(key, entry);
+  }
+
+  // §S4 dwell anchor estimate: the most recent SETTLED (paid) payout emptied
+  // the balance at its creation — money present since then is at risk of the
+  // holding limit. Without one, the account's creation date is the fallback;
+  // SB-6's sweep refines the lazy earliest-transaction anchor — the estimate
+  // here is advisory copy, not the enforcement clock.
+  const paidPayouts = [...payouts.data].filter((p) => p.status === "paid");
+  const latestPaidCreatedS = paidPayouts[0]?.created ?? null;
+  const anchorS =
+    latestPaidCreatedS ?? (account && "created" in account ? (account as { created?: number }).created ?? null : null);
+  const daysUntil =
+    anchorS !== null
+      ? Math.max(0, cfg.autoTransferDays - Math.floor((Date.now() / 1000 - anchorS) / 86400))
+      : null;
+
+  return {
+    stripe_account_id: accountId,
+    balances: [...byCurrency.values()],
+    payouts: payouts.data.map((p) => ({
+      id: p.id,
+      amount: p.amount,
+      currency: normCurrency(p.currency),
+      status: p.status,
+      arrival_date: p.arrival_date ?? null,
+    })),
+    days_until_auto_transfer: daysUntil,
+    holding_limit_days: cfg.holdingLimitDays,
+    auto_transfer_days: cfg.autoTransferDays,
+    manual_payout_minimum_eur: cfg.manualMinEur,
+    balance_url: `${webBaseUrl.replace(/\/$/, "")}/account/balance`,
+  };
+}
