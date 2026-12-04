@@ -396,15 +396,20 @@ describe.skipIf(!available)("SB-6 holding-limit sweep", () => {
   it("F1 regression: fraud flag raised mid-run (after ordering cache) stops the regular trigger payout", async () => {
     const s = await mkSeller();
     const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 80, available: [{ currency: "eur", amount: 9000 }] } });
-    // Ordering phase issues exactly 2 accounts.retrieve calls (dwell anchor +
-    // cached facts); both see a clean account. Ops flags the account as the
-    // third call — the decision-time re-check — lands.
-    let retrieves = 0;
+    // Ordering phase issues ONE own accounts.retrieve call here (the dwell
+    // anchor comes from payouts.list, so only the cached-facts read hits
+    // accounts.retrieve) and sees a clean account. The flag lands on the
+    // second own call — the decision-time re-check.
+    // Hermetic stub (review F1-a): count only THIS seller's retrieves;
+    // shared-DB leftovers retrieve with other ids and must not shift the
+    // counter, or the regression green-lights a reintroduced F1.
+    let ownRetrieves = 0;
     const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
     (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
       const res = await inner(arg, opts);
-      retrieves += 1;
-      (res as { metadata: Record<string, string> }).metadata = retrieves > 2 ? { payout_fraud_hold: "1" } : {};
+      if (arg === s.accountId) ownRetrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata =
+        arg === s.accountId && ownRetrieves >= 2 ? { payout_fraud_hold: "1" } : {};
       return res;
     };
     const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
@@ -417,12 +422,15 @@ describe.skipIf(!available)("SB-6 holding-limit sweep", () => {
   it("F1 regression: fraud flag raised mid-run stops even the T−24h override", async () => {
     const s = await mkSeller({ hold: new Date(hoursFromNowMs(72)) });
     const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 89.5, bankCount: 1, available: [{ currency: "eur", amount: 9000 }] } });
-    let retrieves = 0;
+    // Hermetic stub (review F1-a): count only THIS seller's retrieves;
+    // shared-DB leftovers must not shift the counter.
+    let ownRetrieves = 0;
     const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
     (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
       const res = await inner(arg, opts);
-      retrieves += 1;
-      (res as { metadata: Record<string, string> }).metadata = retrieves > 2 ? { payout_fraud_hold: "1" } : {};
+      if (arg === s.accountId) ownRetrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata =
+        arg === s.accountId && ownRetrieves >= 2 ? { payout_fraud_hold: "1" } : {};
       return res;
     };
     const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
