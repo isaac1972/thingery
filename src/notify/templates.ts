@@ -861,6 +861,70 @@ export function renderSellerPayoutsEnabled(baseUrl?: string): RenderedEmail {
   return { subject, text, html };
 }
 
+// THI-2294 §S4 (SB-6): holding-limit sweep notices. PII-free bodies; amounts
+// never appear in the chase/escalation mails (the balance lives on the
+// dashboard); sent to platform-account addresses only (RA3).
+
+/** `seller.payout_auto_transfer.v1` — the sweep sent the whole balance to the
+ *  bank automatically before the holding limit (§S4 trigger). */
+export function renderSellerPayoutAutoTransfer(): RenderedEmail {
+  const subject = "Your balance was sent to your bank automatically — Thingery";
+  const text =
+    "Your balance was sent to your bank automatically (holding limit).\n\n" +
+    "Thingery sends sellers their available balance automatically before the " +
+    "platform holding limit, so your money reaches your bank without you " +
+    "having to request it. Bank transfers usually complete within a few days.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Balance sent",
+    origin: "",
+    tone: "normal",
+    heading: "Your balance was sent to your bank automatically.",
+    paragraph:
+      "Your available balance was sent to your bank automatically (holding limit). Bank transfers usually complete within a few days.",
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_bank_paid.v1` — the bank transfer completed (webhook
+ *  `payout.paid`). No order facts; the payout amount is on the dashboard. */
+export function renderSellerPayoutBankPaid(): RenderedEmail {
+  const subject = "Your bank transfer completed — Thingery";
+  const text =
+    "Your bank transfer completed — the money is in your bank account.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Transfer complete",
+    origin: "",
+    tone: "normal",
+    heading: "Your bank transfer completed.",
+    paragraph: "The payout reached your bank account.",
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_add_bank.v1` — balance held with no bank account on file
+ *  (sweep chase, O3): money cannot move until a bank is added. */
+export function renderSellerPayoutAddBank(baseUrl?: string): RenderedEmail {
+  const subject = "Action needed: add your bank details — Thingery";
+  const text =
+    "Your balance cannot be sent to you because no bank account is connected " +
+    "to your payout account. Add your bank details to receive your money; " +
+    "Thingery sends available balances automatically before the platform " +
+    "holding limit.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    tone: "problem",
+    heading: "Add your bank details to receive your balance.",
+    paragraph:
+      "Your balance is waiting because no bank account is connected to your payout account. Add your bank details and your balance is sent automatically.",
+    origin: baseUrl ?? "",
+    button: baseUrl ? { label: "Open Thingery", url: baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
 // --- THI-2294 seller-balance SB-2 (spec rev 6 §S1) -------------------------
 
 const REQUIREMENTS_URL_PATH = "/order/payout-setup";
@@ -897,6 +961,28 @@ export function renderSellerPayoutRequirements(p: { baseUrl?: string; deadlineIs
     paragraph,
     origin: p.baseUrl ?? "",
     button: activationUrl ? { label: "Finish your payout setup", url: activationUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_escalation.v1` — N3 second notice inside 72h of the
+ *  holding period: a pending bank change must be confirmed out-of-band or
+ *  the deadline rules take over (§S4 ladder). */
+export function renderSellerPayoutEscalation(): RenderedEmail {
+  const subject = "Action needed: confirm your bank details — Thingery";
+  const text =
+    "A bank change is pending on your payout account and your balance cannot " +
+    "be sent until it is confirmed. Please verify your bank details now, or " +
+    "contact support if you did not request a change. Unverified changes " +
+    "block your payout at the platform holding limit.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    origin: "",
+    tone: "problem",
+    heading: "Confirm your bank details now.",
+    paragraph:
+      "A bank change is pending on your payout account. Your balance cannot be sent until it is confirmed — verify your bank details, or contact support if you did not request a change.",
   });
   return { subject, text, html };
 }
@@ -1162,6 +1248,18 @@ export function renderOrderEmail(
     // THI-780 PR 3: item/account-level events.
     case "seller.payouts_enabled":
       return renderSellerPayoutsEnabled(baseUrl);
+    // THI-2294 §S4 (SB-6): holding-limit sweep notices. Orders-class
+    // (prefs-gated transactional), PII-free; sent to platform-account
+    // addresses only, never the connected-account email (RA3).
+    case "seller.payout_auto_transfer": // the sweep paid the whole balance automatically (holding limit)
+      return renderSellerPayoutAutoTransfer();
+    case "seller.payout_bank_paid": // a payout landed at the bank (webhook payout.paid)
+      return renderSellerPayoutBankPaid();
+    case "seller.payout_add_bank": // balance held with no bank on file (sweep chase, O3)
+      return renderSellerPayoutAddBank(baseUrl);
+    case "seller.payout_escalation": // N3 second notice inside 72h of the holding period
+      return renderSellerPayoutEscalation();
+
     // THI-2294 SB-2: Stripe asked the seller for information — the chase
     // links the Thingery activation page (never auto-submits, spec §S1).
     case "seller.payout_requirements":
@@ -1228,7 +1326,15 @@ export function renderOrderEmail(
     // throw, so those rows dead-lettered at render until this fix.
     case "operator.post_payout_chargeback":
     case "operator.reversal_failed": // §A4: a transfer reversal failed — tracked debt, rule 11 retries
-    case "operator.reversal_escalated": { // §A4: bounded retries exhausted — manual recovery
+    case "operator.reversal_escalated": // §A4: bounded retries exhausted — manual recovery
+    // THI-2294 §S4 (SB-6): holding-limit invariant arm + deadline ladder.
+    case "operator.holding_limit":
+    case "operator.deadline_risk":
+    case "operator.deadline_escalation":
+    case "operator.deadline_withhold": // RA5 fail-secure branch (fraud indicator — never pays)
+    case "operator.holding_override": // RA5 audited override (no indicator — payout released)
+    case "operator.sweep_payout_error":
+    case "operator.balance_sweep_backlog": { // THI-2294 §S4 (SB-6): holding-limit ladder alerts
       const lines = Array.isArray(payload.lines)
         ? (payload.lines as unknown[]).map(String)
         : [];

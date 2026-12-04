@@ -1489,6 +1489,67 @@ inherent — the reset only moves to already-published main history and the
 re-deploy is the standard wrapper steps (schema apply is idempotent; blast
 radius: db + app + Caddy exactly as any deploy).
 
+### 5.7 Seller payout automation: `SELLER_MANUAL_PAYOUTS` + `PAYOUT_*` env (THI-2294 §S4, SB-6)
+
+Everything in this section is inert unless `SELLER_MANUAL_PAYOUTS=true`.
+With the flag off, deployments keep byte-identical behavior: the sweep
+timer self-gates and returns without touching Stripe or the database (O5).
+
+**Environment variables** (read + boot-validated only when the flag is on;
+defaults in parentheses; dimensional violations per RA6):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SELLER_MANUAL_PAYOUTS` | unset | Master flag: manual payouts mode (endpoints, sweep, §S1 chase). Off = legacy Stripe-managed payouts. |
+| `PAYOUT_HOLDING_LIMIT_DAYS` | 90 | Stripe's holding period for the deployment's countries. Boot validation (F5) requires `AUTO < HOLDING − HOLD − BUFFER`. |
+| `PAYOUT_AUTO_TRANSFER_DAYS` | 75 | Sweep trigger: balance dwell anchor age (§S1) ≥ this → whole-balance payout, ignoring `PAYOUT_MANUAL_MIN_EUR`. |
+| `PAYOUT_LIMIT_WARN_DAYS` | 82 | Invariant arm (F6): balance stuck with no payout ≥ this → `holding_limit:{account}` operator alert, re-armed every 24h while the condition holds. |
+| `PAYOUT_BANK_CHANGE_HOLD_HOURS` | 72 | Pause after a seller bank-detail change (F4); the deferred payout runs at hold expiry (N3 immediate pass). |
+| `PAYOUT_REAUTH_WINDOW_MINUTES` | 15 | Step-up re-auth window after credential changes (SB-2). |
+| `PAYOUT_MANUAL_MIN_EUR` | 0 | Minimum for SELLER-INITIATED transfers only — **never** gates the automatic holding-limit transfer (owner decision 2026-12-01). RA6-validated in its own unit. |
+| `PAYOUT_SETTLE_BUFFER_DAYS` | 2 | Boot-validation buffer: room for money to settle between auto-transfer day and the hard limit. |
+| `PAYOUT_ESCALATION_DAYS` | 7 | N3 ladder arm: `HOLDING − anchor age ≤ this` → `deadline_risk` alert (daily re-arm); T−72h → ops escalation + second seller email; T−24h → RA5 rule. |
+
+**F5 fail-closed:** if any boot predicate fails (bad dimensionality, `AUTO`
+not strictly below `HOLDING − HOLD − BUFFER`, country/period mismatch with
+`SELLER_COUNTRY_ALLOWLIST`), the config logs the violations at boot and
+`payout.sweepEnabled=false` keeps the whole sweep off. Never loosen a limit
+to make the sweep run — fix the values.
+
+**Sweep mechanics (SB-6):** daily in-process pass, oldest dwell anchor
+first, 200 accounts per run; the remainder waits for the next run (a
+persistent backlog alerts daily — `balance_sweep_backlog`). The sweep
+sends the seller's whole available balance to their bank automatically;
+failed payouts alert via the existing `payout.failed` handler and retry
+on the next daily run. `payout.paid` notifies the seller that the bank
+transfer completed (at-most-once per payout). Both webhook events arrive
+on the Connect-scoped endpoint already configured in §5.3.
+
+**RA5 operational contract (T−72h → T−24h):** when the ladder escalates
+(`deadline_escalation`, <72h to the holding limit during an active bank
+change), verify the pending bank change out-of-band with the seller. If
+the verification fails, is contradicted, or the seller/support reports an
+unauthorized change, set a fraud indicator on the connected account
+BEFORE the deadline: `metadata.payout_fraud_hold = "1"` on the
+connected account (Stripe dashboard or API). At T−24h the sweep then
+**withholds** — the payout is held 7 more days past the Stripe period
+(extended on every withholding run) with a `deadline_withhold` audit
+alert; engage Stripe support about the bank change. Money stays on the
+seller's balance and is recoverable. Clearing the flag (and letting the
+hold lapse) resumes automatic payouts — recovery is automatic, never a
+silent drop. With **no** fraud indicator at T−24h the sweep applies the
+documented override: the payout is released despite the hold, paid to
+the credential-auth verified bank on file, audited in `holding_override`
+(actor, reason, ladder alert ids). Ops never judges inside the 24h
+window — the flag set during the 72h verification is the only input.
+
+**Runbook check:** `docker logs thingery-app 2>&1 | grep balance-sweep`
+shows one `run complete` line per day with per-account classifications
+(`paid`, `bank_change_hold`, `warned`, `no_bank`,
+`requirements_past_due`, `nothing_to_transfer`, ladder tiers). Missing
+daily lines for a flag-on deployment means the timer died with the
+process — redeploy (the boot run self-heals).
+
 ## 6. LLM guard: provider balance/failure detection
 
 If the LLM provider account balance hits zero, chat fails SILENTLY without a
