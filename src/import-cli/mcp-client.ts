@@ -7,8 +7,8 @@
 // both are parsed. Tool results carry JSON on content[0].text.
 //
 // The API key is handled here and only here: it is read from the environment
-// (or --key), sent as a bearer header, and NEVER logged, echoed into reports,
-// or written to the state file.
+// (or --key/--key-file), sent as a bearer header, and NEVER logged, echoed
+// into reports, or written to the state file.
 
 export interface McpClientOptions {
   serverUrl: string;
@@ -46,6 +46,36 @@ interface JsonRpcResponse {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// --- Plaintext key transport warning (THI-2837 / F2, CWE-319) ---
+// A bearer key sent over plain HTTP can be read by anything on the path.
+// Self-hosted LAN deployments are legitimate, so this warns on stderr and
+// never blocks: https:// and http:// to a loopback host are considered safe.
+
+/** Loopback hosts allowed over plain HTTP (local development endpoints). */
+const LOOPBACK_HTTP_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+/** True when `serverUrl` is plain HTTP to a non-loopback host (key would travel unencrypted). */
+export function isInsecureKeyTransport(serverUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(serverUrl);
+  } catch {
+    return false; // malformed URLs are fetch's problem, not a transport warning
+  }
+  if (url.protocol === "https:") return false;
+  if (url.protocol !== "http:") return false;
+  return !LOOPBACK_HTTP_HOSTS.has(url.hostname.toLowerCase());
+}
+
+/** The one-line warning for plaintext key transport, or null when none applies. */
+export function plaintextKeyWarning(serverUrl: string, apiKey: string | undefined): string | null {
+  if (!apiKey || !isInsecureKeyTransport(serverUrl)) return null;
+  return (
+    `warning: API key will be sent unencrypted over HTTP to ${serverUrl} — ` +
+    "prefer https:// (or a localhost URL for local testing) unless this is a trusted self-hosted/LAN deployment."
+  );
+}
+
 export class McpClient {
   private nextId = 1;
   private readonly serverUrl: string;
@@ -58,6 +88,10 @@ export class McpClient {
     this.apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.delayMs = options.delayMs ?? 250;
+    // F2 (THI-2837): the constructor is the single choke point both dry-run and
+    // sync go through — warn on stderr, never block.
+    const warning = plaintextKeyWarning(this.serverUrl, this.apiKey);
+    if (warning) console.error(warning);
   }
 
   /** One JSON-RPC POST. Retries retryable transport failures (429/5xx) up to
