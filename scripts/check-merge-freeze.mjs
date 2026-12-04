@@ -189,8 +189,25 @@ export function gateFromReviews(reviews, headSha) {
   return { active: true, submittedAt: latest.submitted_at, reviewId: latest.id };
 }
 
+/** Neutralize a free-text state-file field (THI-2654 F1 defense-in-depth,
+ * THI-2655 F2): collapse CR/LF (annotation line-forgery), neutralize `%`
+ * (workflow-command `%0A` decoding) to a form that renders as `%` in
+ * markdown and is inert in `::warning::` payloads, defuse a leading `::`,
+ * and backslash-escape the punctuation that could forge markdown structure
+ * in rendered bodies. Pure. */
+export function sanitizeReason(s) {
+  return s
+    .replace(/[\r\n]+/g, " ")
+    .replace(/%/g, "&#37;")
+    .replace(/^::+/, ": : ")
+    .replace(/[\\`*_\[\]<>|]/g, (c) => `\\${c}`);
+}
+
 /** Parse the freeze-window state file body (raw JSON text). Pure.
- * active windows require a parsable `until`; gatedPr is optional.
+ * active windows require a parsable `until`; gatedPr is optional;
+ * `reason` null (the shipped seed shape, f2e52166) is treated as absent.
+ * `reason` carrying a fingerprint marker is rejected fail-closed (THI-2654 F1:
+ * it would be harvested by collectMarkers and suppress a future announce).
  * Returns { ok, error?, window? } with window fields when ok. */
 export function parseWindowFile(text) {
   let raw;
@@ -208,9 +225,12 @@ export function parseWindowFile(text) {
     win.untilMs = t;
     win.until = new Date(t).toISOString();
   }
-  if (raw.reason !== undefined) {
+  if (raw.reason !== undefined && raw.reason !== null) {
     if (typeof raw.reason !== "string") return { ok: false, error: "`reason` must be a string" };
-    win.reason = raw.reason;
+    if (raw.reason.includes("merge-freeze-fp=")) {
+      return { ok: false, error: "`reason` must not contain announce fingerprint markers (merge-freeze-fp=)" };
+    }
+    win.reason = sanitizeReason(raw.reason);
   }
   if (raw.gatedPr !== undefined && raw.gatedPr !== null) {
     if (!Number.isInteger(raw.gatedPr) || raw.gatedPr <= 0) return { ok: false, error: "`gatedPr` must be a positive integer" };
@@ -476,6 +496,10 @@ async function verifyPr(n) {
 
   console.log(renderVerify({ n, pr, win, ws, gate, others, verdict }));
   if (verdict.windowExpired) warnOnce(`freeze-window state file is EXPIRED (until ${win.until}) — close it on branch ${STATE_BRANCH}`);
+  if (pr?.mergeable_state == null || pr.mergeable_state === "unknown") {
+    // THI-2654 F2: an undetermined rule-2 state must not read as a clean ALLOW.
+    warnOnce("rule-2 (BEHIND) state not computed by GitHub yet — re-run until mergeStateStatus is computed before trusting this verdict");
+  }
   if (verdict.holdReasons.length && !enforce) {
     for (const r of verdict.holdReasons) warnOnce(r.message);
     console.log(`merge-freeze: advisory HOLD (announce-only mode; enforcement activates post-Security-signoff, THI-2651)`);
@@ -504,6 +528,12 @@ async function announce(args) {
   summary(body);
 
   if (ws.expired) warnOnce(`freeze-window state file is EXPIRED (until ${win.until}) — close it on branch ${STATE_BRANCH}`);
+  // THI-2654 F2: undetermined rule-2 states are a signal-quality gap, not a
+  // hold — but they must be loud so sweeps re-run rather than read a clean table.
+  const undetermined = swept.filter((s) => s.mergeableState == null || s.mergeableState === "unknown");
+  if (undetermined.length) {
+    warnOnce(`rule-2 (BEHIND) state not computed by GitHub for ${undetermined.length} PR(s): ${undetermined.map((p) => `#${p.prNumber}`).join(", ")} — re-run the announce/sweep until computed`);
+  }
 
   if (args.dryRun) {
     console.log("merge-freeze: dry run — tracking issue untouched");

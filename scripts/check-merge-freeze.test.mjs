@@ -6,6 +6,7 @@ import {
   latestDecisionalReview,
   parseWindowFile,
   pinHeadShas,
+  sanitizeReason,
   stateFingerprint,
   windowState,
 } from "./check-merge-freeze.mjs";
@@ -106,6 +107,54 @@ describe("parseWindowFile + windowState (authorized freeze window)", () => {
     const ws = windowState(p.window, Date.parse("2026-12-04T03:00:00Z"));
     expect(ws.open).toBe(false);
     expect(ws.expired).toBe(true);
+  });
+
+  test("REGRESSION (THI-2655 F1): the shipped seed shape (reason: null) parses", () => {
+    // Literal seed shape of ops/merge-freeze.json @ f2e52166 — the old parser
+    // rejected `reason: null` and made every live run exit 2 (fail-closed).
+    const seed = {
+      active: false,
+      until: null,
+      reason: null,
+      gatedPr: null,
+      openedBy: null,
+      openedAt: null,
+      note: "Authorized merge-freeze window state (THI-2651; docs/merge-freeze.md).",
+    };
+    const p = parseWindowFile(JSON.stringify(seed));
+    expect(p.ok).toBe(true);
+    expect(p.window.reason).toBe(null);
+    expect(windowState(p.window, Date.now()).open).toBe(false);
+  });
+
+  test("REGRESSION (THI-2654 F1): a reason carrying a fingerprint marker is rejected fail-closed", () => {
+    // `merge-freeze-fp=<64hex>` in reason would be harvested by collectMarkers
+    // from the bot-authored announce comment and suppress a future announce.
+    const p = parseWindowFile(JSON.stringify({ active: true, until: "2026-12-04T02:25:00Z", reason: `land merge-freeze-fp=${"a".repeat(64)}` }));
+    expect(p.ok).toBe(false);
+    expect(p.error).toMatch(/fingerprint markers/);
+  });
+
+  test("REGRESSION (THI-2655 F2): reason is sanitized — no CR/LF, %, leading ::, or raw markdown structure", () => {
+    const p = parseWindowFile(JSON.stringify({ active: true, until: "2026-12-04T02:25:00Z", reason: "50% off\n%0A::error::spoofed[[link]] `x` <b>|" }));
+    expect(p.ok).toBe(true);
+    const r = p.window.reason;
+    expect(r).not.toMatch(/[\r\n]/);
+    expect(r).not.toContain("%");
+    expect(r).not.toMatch(/^::/);
+    expect(r).not.toContain("[[");
+    expect(r).toBe("50&#37; off &#37;0A::error::spoofed\\[\\[link\\]\\] \\`x\\` \\<b\\>\\|");
+  });
+
+  test("sanitizeReason: pure neutralization, plain reasons pass through unchanged", () => {
+    expect(sanitizeReason("landing PR #508 under the merge gate")).toBe("landing PR #508 under the merge gate");
+    expect(sanitizeReason("a\r\nb")).toBe("a b");
+    expect(sanitizeReason("::warning::forged")).toBe(": : warning::forged");
+    expect(sanitizeReason("%")).toBe("&#37;");
+  });
+
+  test("a non-null non-string reason is still a type error (strictness kept for real errors)", () => {
+    expect(parseWindowFile(JSON.stringify({ active: false, reason: 5 })).ok).toBe(false);
   });
 });
 

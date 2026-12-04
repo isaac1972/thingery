@@ -81,6 +81,16 @@ would need branch-protection changes, out of scope for THI-2651.
   invocation is always current — trust those, not the issue timestamp.
 - **TOCTOU**: state can change between a verdict and the merge; that is why
   the SOP runs the check at merge time, next to the coverage check.
+- **Undetermined rule-2 state** (THI-2654 F2): a `mergeStateStatus` of
+  `unknown`/null means GitHub has not computed it yet — the check warns
+  ("rule-2 state not computed") instead of reading as a clean ALLOW. Re-run
+  the verify/announce until the state is computed before trusting a verdict.
+- **Stuck gates release themselves** (THI-2654 Q1): a gate only exists while
+  its PR is open — merged/closed PRs drop out of the sweep on their own; a
+  gate pinned to a stale head is inert by design. A genuinely stuck gate
+  (verdict pinned but PR languishing) releases when the bot re-reviews at the
+  refreshed head or the PR is closed/reopened — both re-announce via the
+  tracking issue.
 - **False greens**: the gate requires a body pin at the live head (stale
   pins don't arm it), and BEHIND only reads GitHub's own `mergeable_state`.
 
