@@ -542,6 +542,39 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     expect(reversed.rows[0].payload).toMatchObject({ transfer_id: "tr_race" });
   });
 
+  // THI-1660 (security review THI-1650): the reversal decision must read the
+  // transition's RETURNING row. The pre-transition SELECT is stale by
+  // construction — a payout writer that commits transfer_id between it and
+  // applyTransition's re-SELECT is invisible to the stale row. The
+  // charges.retrieve call sits inside exactly that window.
+  it("THI-1660: transfer landing mid-handler (stale pre-transition read) is reversed on the RETURNING row", async () => {
+    const order = await seedOrder();
+    await db.query("UPDATE orders SET status = 'payout_pending', payment_intent_id = 'pi_mid' WHERE id = $1", [order.id]);
+    const base = fakeStripe();
+    setStripeForTests({
+      ...base,
+      charges: {
+        retrieve: async () => {
+          // The racing payout writer's transfer_id write commits while the
+          // handler is between its pre-transition read and the CAS re-SELECT.
+          await db.query("UPDATE orders SET transfer_id = 'tr_midrace' WHERE id = $1", [order.id]);
+          return { id: "ch_mid", refunds: { data: [{ id: `re_${n0}` }] } };
+        },
+      },
+    } as unknown as Stripe);
+    const closed = event("charge.dispute.closed", { id: "dp_mid", object: "dispute", payment_intent: "pi_mid", status: "lost", charge: "ch_mid" });
+    const r = await post(app, JSON.stringify(closed));
+    expect(r.status).toBe(200);
+    expect((await db.query("SELECT status FROM orders WHERE id = $1", [order.id])).rows[0].status).toBe("refunded");
+    const reversed = await db.query(
+      "SELECT event_type, payload FROM order_events WHERE dedupe_key = $1",
+      [`dispute_lost_reversal:${order.id}`],
+    );
+    expect(reversed.rows.length).toBe(1);
+    expect(reversed.rows[0].event_type).toBe("transfer_reversed");
+    expect(reversed.rows[0].payload).toMatchObject({ transfer_id: "tr_midrace" });
+  });
+
   it("A2: charge_refunded closure (dispute settled by refund) → refunded terminal; refund id optional", async () => {
     const order = await seedOrder();
     await db.query("UPDATE orders SET status = 'disputed', payment_intent_id = 'pi_cr' WHERE id = $1", [order.id]);

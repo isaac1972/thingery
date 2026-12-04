@@ -980,7 +980,7 @@ async function handleDisputeLost(db: PoolClient, event: Stripe.Event, dispute: S
   const order = rows[0];
   if (!order) return; // not our charge — stored, logged, nothing to do
   const refundId = await lostDisputeRefundId(dispute);
-  await applyTransition({
+  const next = await applyTransition({
     orderId: order.id,
     trigger: "dispute_lost",
     actor: { type: "stripe", id: event.id },
@@ -988,10 +988,18 @@ async function handleDisputeLost(db: PoolClient, event: Stripe.Event, dispute: S
     ...(refundId ? { sets: { refund_id: refundId } } : {}),
     client: db,
   });
-  if (order.transfer_id) await reverseInFlightTransfer(db, event, dispute, order);
+  // THI-1660 (security review THI-1650): the reversal decision reads the
+  // transition's RETURNING row, not the pre-transition SELECT above — that
+  // snapshot is stale by construction (the CAS re-SELECTed). A payout writer
+  // (#19 admin release / sweep rule 4 / #17 release_funds) that committed
+  // transfer_id between the two reads has it only on `next`. The mirror arm
+  // — transfer_id landing AFTER this transition commits — is closed by the
+  // status-guarded transfer_id writes (releaseWithReconcile / attemptPayout /
+  // releaseFunds), which refuse to mark a row that left payout_pending.
+  if (next.transfer_id) await reverseInFlightTransfer(db, event, dispute, next);
   console.error(
     `[webhooks:stripe] operator alert: order ${order.id} — dispute ${dispute.id} ${dispute.status}; ` +
-      `refunded terminal, release refused${order.transfer_id ? ` (transfer ${order.transfer_id} reversal recorded)` : ""}`,
+      `refunded terminal, release refused${next.transfer_id ? ` (transfer ${next.transfer_id} reversal recorded)` : ""}`, 
   );
   await planOperatorAlert({
     kind: "dispute_lost",
@@ -1003,7 +1011,7 @@ async function handleDisputeLost(db: PoolClient, event: Stripe.Event, dispute: S
         `Order: ${order.id}`,
         `Dispute: ${dispute.id} (${dispute.status})`,
         `Refund: ${refundId ?? "by Stripe (auto)"}`,
-        ...(order.transfer_id ? [`Transfer ${order.transfer_id}: reversal attempted — see order events if it failed`] : []),
+        ...(next.transfer_id ? [`Transfer ${next.transfer_id}: reversal attempted — see order events if it failed`] : []),
         "Action: none, unless a transfer_reversal_failed event follows",
       ],
     },

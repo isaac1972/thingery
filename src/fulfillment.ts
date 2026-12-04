@@ -28,6 +28,7 @@ import {
 import { OrderFlowError } from "./order-flow.js";
 import { shippingAddressForSeller } from "./order-flow.js";
 import { createTransferForOrder, getStripe } from "./stripe.js";
+import { reverseTransferForOrder } from "./reversal.js";
 import { createEasyPostTracker } from "./easypost.js";
 // THI-1246: the provider transport is reached only via the ShippingProvider
 // interface (src/shipping/registry.ts → src/shipping/provider.ts); easypost.ts
@@ -924,11 +925,37 @@ export async function releaseFunds(orderId: string, buyerId: string): Promise<Re
     // really moved — amount and settlement currency — in the same write as
     // transfer_id. Zero-base payouts (THI-1013) carry id null: no transfer
     // exists, so both actuals stay NULL.
-    const { rows } = await pool.query<OrderRow>(
-      "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 RETURNING *",
+    // THI-1660 (security review THI-1650): guarded write — see
+    // releaseWithReconcile (routes.ts). If the order left payout_pending
+    // while the transfer was in flight (lost-dispute verdict #22l), refuse
+    // the transfer_id, reverse immediately through the reversal core;
+    // a #20 transfer_paid race winner is legitimate — record the id.
+    const guarded = await pool.query<OrderRow>(
+      "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'payout_pending' RETURNING *",
       [orderId, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
     );
-    return { order: rows[0] };
+    if (guarded.rowCount === 1) return { order: guarded.rows[0] };
+    const after = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [orderId]);
+    const winner = after.rows[0];
+    if (winner?.status === "paid_out" && typeof transfer.id === "string") {
+      await pool.query(
+        "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'paid_out' AND transfer_id IS NULL",
+        [orderId, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
+      );
+      const landed = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [orderId]);
+      return { order: landed.rows[0] ?? winner };
+    }
+    if (winner && winner.status !== "payout_pending" && typeof transfer.id === "string") {
+      console.error(
+        `[fulfillment] order ${orderId}: transfer ${transfer.id} arrived after the order left payout_pending (${winner.status}) — reversing (THI-1660)`,
+      );
+      await reverseTransferForOrder({ ...winner, transfer_id: transfer.id }, { stripe });
+      return {
+        order: winner,
+        note: "Funds were released, but the order was refunded by a lost chargeback while the payout was in flight — the payout transfer is being reversed.",
+      };
+    }
+    return { order: winner ?? next };
   } catch (err) {
     await pool.query(
       `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)

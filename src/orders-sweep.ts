@@ -294,10 +294,32 @@ async function attemptPayout(order: OrderRow): Promise<boolean> {
   // A1 settlement actuals (spec THI-2467 §7): what the transfer really moved,
   // persisted with transfer_id. The zero-base arm above settles and returns
   // before this line (THI-1013), so zero-base rows keep both actuals NULL.
-  await pool.query(
-    "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1",
+  // THI-1660 (security review THI-1650): guarded write — see
+  // releaseWithReconcile (routes.ts). A lost-dispute verdict (#22l) that
+  // terminalized the order between this rule's transition and the transfer
+  // creation must never receive the transfer_id: on CAS loss the transfer is
+  // reversed through the reversal core (idempotency `reversal:{order_id}`;
+  // rule 11 retries on failure). A #20 transfer_paid race winner is
+  // legitimate: record the id + actuals on the paid_out row, never reverse.
+  const guarded = await pool.query(
+    "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'payout_pending'",
     [order.id, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
   );
+  if (guarded.rowCount === 0 && typeof transfer.id === "string") {
+    const { rows } = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [order.id]);
+    const winner = rows[0];
+    if (winner?.status === "paid_out") {
+      await pool.query(
+        "UPDATE orders SET transfer_id = $2, payout_amount_cents = $3, payout_currency = $4 WHERE id = $1 AND status = 'paid_out' AND transfer_id IS NULL",
+        [order.id, transfer.id, "zeroBase" in transfer ? null : transfer.amount, "zeroBase" in transfer ? null : transfer.currency],
+      );
+    } else if (winner && winner.status !== "payout_pending") {
+      console.error(
+        `[sweep:4] order ${order.id}: transfer ${transfer.id} arrived after the order left payout_pending (${winner.status}) — reversing (THI-1660)`,
+      );
+      await reverseTransferForOrder({ ...winner, transfer_id: transfer.id }, { stripe });
+    }
+  }
   return true;
 }
 
