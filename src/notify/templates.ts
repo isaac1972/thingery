@@ -115,9 +115,28 @@ const FONTS = {
   mono: `'Martian Mono',Menlo,Consolas,monospace`,
 } as const;
 
-/** Hosted Thread-mark PNG (public/assets/email-logo.png), 128×128, ink,
+/** Hosted Thread-mark PNG (public/assets/email-logo.png), 128×128, ink on a yellow
+ *  tile so it reads on light and dark backgrounds,
  *  displayed at the 30px lockup size (retina-sharp, one image per email). */
 const LOGO_PATH = "/assets/email-logo.png";
+
+/** Dark mode (approved boards, 2026-12-04). Classes override the light inline
+ *  styles where the client honours the query; yellow keeps ink text in both
+ *  modes. Clients that recolour mail on their own ignore this. */
+const DARK_RULES: Record<string, string> = {
+  page: "background-color:#14151A !important",
+  ink: "color:#F6F6F3 !important",
+  muted: "color:#C3C5CB !important",
+  panel: "background-color:#22242B !important",
+  line: "border-top-color:#373A44 !important",
+  rule: "border-top-color:#F6F6F3 !important",
+  info: "background-color:#7E8BFF !important;color:#14151A !important",
+  problem: "background-color:#FFA366 !important;color:#14151A !important",
+};
+
+const DARK_CSS = `@media (prefers-color-scheme:dark){${Object.entries(DARK_RULES)
+  .map(([name, rule]) => `.th-${name}{${rule}}`)
+  .join("")}}`;
 
 function safeOrigin(url: string): string {
   try {
@@ -171,8 +190,9 @@ function bodyText(size: number, color: string): string {
   return `margin:0;font-family:${FONTS.body};font-size:${size}px;line-height:1.5;color:${color}`;
 }
 
-function fullWidthTable(cells: string, style = ""): string {
-  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"${style ? ` style="${style}"` : ""}>${cells}</table>`;
+function fullWidthTable(cells: string, style = "", className = ""): string {
+  const attributes = `${className ? ` class="${className}"` : ""}${style ? ` style="${style}"` : ""}`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"${attributes}>${cells}</table>`;
 }
 
 function headerBlock(origin: string): string {
@@ -182,7 +202,7 @@ function headerBlock(origin: string): string {
   return (
     `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
     `<td style="padding:0 8px 0 0;vertical-align:middle">${logo}</td>` +
-    `<td style="vertical-align:middle;font-family:${FONTS.display};font-size:24px;font-weight:800;letter-spacing:-0.04em;color:${COLORS.ink}">thingery</td>` +
+    `<td class="th-ink" style="vertical-align:middle;font-family:${FONTS.display};font-size:24px;font-weight:800;letter-spacing:-0.04em;color:${COLORS.ink}">thingery</td>` +
     `</tr></table>`
   );
 }
@@ -191,7 +211,7 @@ function tagBlock(tag: string, tone: TagTone): string {
   const { bg, fg } = TAG_TONES[tone];
   return (
     `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
-    `<td bgcolor="${bg}" style="background-color:${bg};padding:9px 14px;font-family:${FONTS.mono};font-size:12px;font-weight:700;color:${fg}">${escapeHtml(tag)}</td>` +
+    `<td class="th-${tone}" bgcolor="${bg}" style="background-color:${bg};padding:9px 14px;font-family:${FONTS.mono};font-size:12px;font-weight:700;color:${fg}">${escapeHtml(tag)}</td>` +
     `</tr></table>`
   );
 }
@@ -199,25 +219,25 @@ function tagBlock(tag: string, tone: TagTone): string {
 function factsPanel(title?: string, amount?: string, facts: PanelRow[] = []): string {
   const rows = [
     ...(title !== undefined
-      ? [`<tr><td colspan="2" style="padding:16px 16px 0;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(title)}</td></tr>`]
+      ? [`<tr><td colspan="2" class="th-ink" style="padding:16px 16px 0;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(title)}</td></tr>`]
       : []),
     ...(amount !== undefined
-      ? [`<tr><td colspan="2" style="padding:6px 16px 12px;font-family:${FONTS.mono};font-size:15px;font-weight:700;color:${COLORS.ink}">${escapeHtml(amount)}</td></tr>`]
+      ? [`<tr><td colspan="2" class="th-ink" style="padding:6px 16px 12px;font-family:${FONTS.mono};font-size:15px;font-weight:700;color:${COLORS.ink}">${escapeHtml(amount)}</td></tr>`]
       : []),
     // The inner table keeps the divider inset from the panel edges.
     ...facts.map(
       (r) =>
         `<tr><td colspan="2" style="padding:0 16px">` +
         fullWidthTable(
-          `<tr><td width="110" style="width:110px;padding:10px 16px 10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;${bodyText(15, COLORS.muted)}">${escapeHtml(r.label)}</td>` +
-            `<td style="padding:10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;word-break:break-word;${bodyText(15, COLORS.ink)}">${escapeHtml(r.value)}</td></tr>`,
+          `<tr><td width="110" class="th-muted th-line" style="width:110px;padding:10px 16px 10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;${bodyText(15, COLORS.muted)}">${escapeHtml(r.label)}</td>` +
+            `<td class="th-ink th-line" style="padding:10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;word-break:break-word;${bodyText(15, COLORS.ink)}">${escapeHtml(r.value)}</td></tr>`,
         ) +
         `</td></tr>`,
     ),
   ];
   if (rows.length === 0) return "";
   if (facts.length > 0) rows.push(`<tr><td colspan="2" style="height:6px;font-size:0;line-height:0">&nbsp;</td></tr>`);
-  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`);
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`, "th-panel");
 }
 
 function digestPanel(items: Array<{ title: string; url?: string }>): string {
@@ -226,11 +246,11 @@ function digestPanel(items: Array<{ title: string; url?: string }>): string {
     const border = i === 0 ? "" : `border-top:1px solid ${COLORS.divider};`;
     const title = escapeHtml(r.title);
     const content = r.url
-      ? `<a href="${escapeHtml(r.url)}" style="color:${COLORS.ink};text-decoration:underline">${title}</a>`
+      ? `<a href="${escapeHtml(r.url)}" class="th-ink" style="color:${COLORS.ink};text-decoration:underline">${title}</a>`
       : title;
-    return `<tr><td style="padding:0 16px">${fullWidthTable(`<tr><td style="${border}padding:16px 0;font-weight:600;${bodyText(16, COLORS.ink)}">${content}</td></tr>`)}</td></tr>`;
+    return `<tr><td style="padding:0 16px">${fullWidthTable(`<tr><td class="th-ink th-line" style="${border}padding:16px 0;font-weight:600;${bodyText(16, COLORS.ink)}">${content}</td></tr>`)}</td></tr>`;
   });
-  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`);
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`, "th-panel");
 }
 
 /** The one primary button (bulletproof table button). */
@@ -244,9 +264,9 @@ function buttonBlock(button: { label: string; url: string }): string {
 
 /** Verify email: lead line, mono link box, expiry/safety note. */
 function linkFallbackBlocks(f: NonNullable<EmailLayout["linkFallback"]>): string[] {
-  const note = (text: string) => `<p style="${bodyText(14, COLORS.muted)}">${escapeHtml(text)}</p>`;
+  const note = (text: string) => `<p class="th-muted" style="${bodyText(14, COLORS.muted)}">${escapeHtml(text)}</p>`;
   const box = fullWidthTable(
-    `<tr><td style="background-color:${COLORS.panel};padding:12px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(f.url)}</td></tr>`,
+    `<tr><td class="th-panel th-ink" style="background-color:${COLORS.panel};padding:12px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(f.url)}</td></tr>`,
   );
   return [note(f.lead), box, ...(f.note ? [note(f.note)] : [])];
 }
@@ -255,7 +275,7 @@ function secondaryLinks(links: Array<{ label: string; url: string }>): string {
   const cells = links
     .map(
       (s) =>
-        `<td style="padding:12px 14px"><a href="${escapeHtml(s.url)}" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(s.label)}</a></td>`,
+        `<td style="padding:12px 14px"><a href="${escapeHtml(s.url)}" class="th-ink" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(s.label)}</a></td>`,
     )
     .join("");
   return `<table role="presentation" align="center" cellpadding="0" cellspacing="0" border="0" style="margin:0 auto"><tr>${cells}</tr></table>`;
@@ -267,14 +287,14 @@ function footerBlock(links: Array<{ label: string; url: string }> = []): string 
   const line = bodyText(13, COLORS.muted);
   const spaced = line.replace("margin:0", "margin:0 0 10px");
   const lines = [
-    `<p style="${spaced}">Questions? Reply to this email and it reaches support.</p>`,
+    `<p class="th-muted" style="${spaced}">Questions? Reply to this email and it reaches support.</p>`,
     ...links.map(
       (f) =>
-        `<p style="${spaced}"><a href="${escapeHtml(f.url)}" style="font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
+        `<p style="${spaced}"><a href="${escapeHtml(f.url)}" class="th-ink" style="font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
     ),
-    `<p style="${line}">${CANONICAL_SENTENCE}</p>`,
+    `<p class="th-muted" style="${line}">${CANONICAL_SENTENCE}</p>`,
   ];
-  return fullWidthTable(`<tr><td style="border-top:2px solid ${COLORS.ink};padding-top:16px">${lines.join("")}</td></tr>`);
+  return fullWidthTable(`<tr><td class="th-rule" style="border-top:2px solid ${COLORS.ink};padding-top:16px">${lines.join("")}</td></tr>`);
 }
 
 /** Renders the approved layout. Table-based, inline styles, phone tweaks via
@@ -286,11 +306,11 @@ function layoutHtml(l: EmailLayout): string {
   const blocks = [
     headerBlock(l.origin),
     tagBlock(l.tag, l.tone),
-    `<h1 class="th-h1" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;letter-spacing:-0.03em;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1>`,
-    l.paragraph ? `<p style="${bodyText(17, COLORS.ink)}">${escapeHtml(l.paragraph)}</p>` : "",
+    `<h1 class="th-h1 th-ink" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;letter-spacing:-0.03em;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1>`,
+    l.paragraph ? `<p class="th-ink" style="${bodyText(17, COLORS.ink)}">${escapeHtml(l.paragraph)}</p>` : "",
     factsPanel(l.panelTitle, l.panelAmount, l.panelRows),
     digestPanel(items),
-    ...more.map((count) => `<p style="${bodyText(15, COLORS.muted)}">… and ${count} more</p>`),
+    ...more.map((count) => `<p class="th-muted" style="${bodyText(15, COLORS.muted)}">… and ${count} more</p>`),
     l.button ? buttonBlock(l.button) : "",
     ...(l.linkFallback ? linkFallbackBlocks(l.linkFallback) : []),
     l.secondary?.length ? secondaryLinks(l.secondary) : "",
@@ -308,13 +328,17 @@ function layoutHtml(l: EmailLayout): string {
     `<html xmlns="http://www.w3.org/1999/xhtml" lang="en">\n<head>\n` +
     `<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />\n` +
     `<meta name="viewport" content="width=device-width, initial-scale=1" />\n` +
+    `<meta name="color-scheme" content="light dark" />\n` +
+    `<meta name="supported-color-schemes" content="light dark" />\n` +
     `<title>${escapeHtml(l.heading)}</title>\n` +
     `<style type="text/css">\n` +
+    `:root{color-scheme:light dark;supported-color-schemes:light dark}\n` +
     `body{margin:0;padding:0;background-color:${COLORS.page}}\n` +
     `@media only screen and (max-width:600px){.th-pad{padding-left:20px !important;padding-right:20px !important}.th-h1{font-size:34px !important}}\n` +
+    `${DARK_CSS}\n` +
     `</style>\n</head>\n` +
-    `<body style="margin:0;padding:0;background-color:${COLORS.page}">\n` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center">\n` +
+    `<body class="th-page" style="margin:0;padding:0;background-color:${COLORS.page}">\n` +
+    `<table class="th-page" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center">\n` +
     `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px">\n${rows.join("\n")}\n</table>\n` +
     `</td></tr></table>\n</body>\n</html>\n`
   );
