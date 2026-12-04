@@ -1,7 +1,17 @@
-import { describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
+
+// THI-2661: findTrackingIssue() reads module-level REPO/TOKEN constants from
+// env at import time — pin deterministic values before the module under test
+// evaluates (vi.hoisted runs ahead of static imports; CI would otherwise leak
+// its own GITHUB_REPOSITORY into the fixture URLs).
+vi.hoisted(() => {
+  process.env.GITHUB_REPOSITORY = "thingery/thingery";
+  process.env.GITHUB_TOKEN = "test-token";
+});
 
 import {
   classifyPr,
+  findTrackingIssue,
   gateFromReviews,
   latestDecisionalReview,
   parseWindowFile,
@@ -221,5 +231,78 @@ describe("stateFingerprint (transitions only — BEHIND churn must not spam)", (
   test("a BEHIND-only change does not change the fingerprint", () => {
     const a = { win: null, gates: [], enforce: false };
     expect(stateFingerprint(a)).toBe(stateFingerprint(a));
+  });
+});
+
+// ------------------------------------- THI-2661 (Security F4): tracking-issue discovery pagination parity
+
+describe("findTrackingIssue (THI-2661: discovery paginates like the sweep)", () => {
+  const realFetch = globalThis.fetch;
+  const trackingIssue = (n) => ({ number: n, title: "Merge-freeze state", user: { login: "github-actions[bot]", type: "Bot" } });
+  const filler = (n) => ({ number: n, title: `unrelated issue ${n}`, user: { login: "isaac1972", type: "User" } });
+  const prShaped = (n) => ({ number: n, title: "a pull request", pull_request: { url: "https://example.invalid/x" }, user: { login: "isaac1972", type: "User" } });
+
+  /** Install a fetch mock serving `pages` (one array per ?page=n, 1-based)
+   * and return the recorded calls for assertions. */
+  function servePages(pages) {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), method: init?.method ?? "GET" });
+      const page = Number(String(url).match(/[?&]page=(\d+)/)?.[1] ?? "1");
+      return { ok: true, status: 200, json: async () => pages[page - 1] ?? [] };
+    };
+    return calls;
+  }
+
+  afterAll(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("REGRESSION (Security F4): the tracking issue at index >100 (page 2) is found — no duplicate is created", async () => {
+    // Pre-fix shape: a single `?state=open&per_page=100` read — a candidate
+    // past page 1 was invisible and the announce sweep would POST a duplicate
+    // tracking issue (split announce signal).
+    const page1 = Array.from({ length: 100 }, (_, k) => (k % 10 === 0 ? prShaped(1000 + k) : filler(1000 + k)));
+    const page2 = [filler(2001), trackingIssue(2002), filler(2003)];
+    const calls = servePages([page1, page2]);
+    const issue = await findTrackingIssue();
+    expect(issue?.number).toBe(2002);
+    expect(calls.some((c) => /[?&]per_page=100&page=2/.test(c.url))).toBe(true); // actually walked to page 2
+    expect(calls.every((c) => c.method === "GET")).toBe(true); // discovery is read-only: no POST /issues duplicate
+  });
+
+  test("no candidate across pages → null (the caller, not discovery, owns creation)", async () => {
+    const calls = servePages([Array.from({ length: 100 }, (_, k) => filler(3000 + k)), [filler(4001)]]);
+    expect(await findTrackingIssue()).toBe(null);
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  test("PR-shaped, non-bot, and case-mismatched look-alikes never match, on any page", async () => {
+    servePages([[
+      prShaped(5001),
+      { ...trackingIssue(5002), user: { login: "isaac1972", type: "User" } },
+      { ...trackingIssue(5003), title: "merge-freeze state" },
+    ]]);
+    expect(await findTrackingIssue()).toBe(null);
+  });
+
+  test("newest candidate wins if a duplicate tracking issue ever exists", async () => {
+    servePages([[trackingIssue(6001), trackingIssue(6002), trackingIssue(6003)]]);
+    expect((await findTrackingIssue())?.number).toBe(6003);
+  });
+
+  test("MAX_PAGES bound holds and truncation stays loud (parity with the sweep)", async () => {
+    const full = Array.from({ length: 100 }, (_, k) => filler(7000 + k));
+    const pages = Array.from({ length: 20 }, (_, p) => (p === 19 ? [...full, trackingIssue(7201)] : full)); // candidate at index 2001, inside the bound
+    const calls = servePages(pages);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const issue = await findTrackingIssue();
+      expect(issue?.number).toBe(7201);
+      expect(calls.filter((c) => /[?&]page=/.test(c.url))).toHaveLength(20); // MAX_PAGES=20, not unbounded
+      expect(err.mock.calls.some((args) => args.join(" ").includes("truncated at MAX_PAGES=20"))).toBe(true);
+    } finally {
+      err.mockRestore();
+    }
   });
 });

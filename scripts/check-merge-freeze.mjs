@@ -445,14 +445,19 @@ async function sweep() {
 
 // ---------------------------------------------------------------- tracking issue
 
-async function findTrackingIssue() {
-  const res = await api(`/repos/${REPO}/issues?state=open&per_page=100`);
-  if (!res.ok) throw new Error(`GET issues -> HTTP ${res.status}`);
-  const items = res.json;
-  if (!Array.isArray(items)) throw new Error("GET issues -> malformed body");
-  return (
-    items.find((i) => !i.pull_request && i.title === TRACKING_TITLE && (i.user?.type === "Bot" || i.user?.login === "github-actions[bot]")) ?? null
+/** Tracking-issue discovery (THI-2661, Security F4): paginated via `paged`
+ * like the sweep (MAX_PAGES bound, loud truncation warning) — a single-page
+ * read would miss the tracking issue once it ages past 100 open issues and
+ * the announce sweep would create a duplicate (split announce signal). Same
+ * latent pattern gate-integrity (check-merge-gate.mjs) was hardened against.
+ * Newest candidate wins if a duplicate ever exists. Read-only: the caller
+ * creates only when this returns null. Exported for tests. */
+export async function findTrackingIssue() {
+  const issues = await paged(`/repos/${REPO}/issues?state=open`, (j) => j);
+  const candidates = issues.filter(
+    (i) => !i.pull_request && i.title === TRACKING_TITLE && (i.user?.type === "Bot" || i.user?.login === "github-actions[bot]"),
   );
+  return candidates.sort((a, b) => b.number - a.number)[0] ?? null;
 }
 
 async function collectMarkers(issue) {
