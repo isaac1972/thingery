@@ -51,6 +51,7 @@ jobs:
         with:
           node-version: 20 # same major as ci.yml → same bundled npm audit behavior
       - name: Gate-parity audit (npm ci + npm audit --omit=dev --audit-level=high)
+        id: audit
         run: |
           npm ci
           npm audit --omit=dev --audit-level=high
@@ -75,7 +76,10 @@ jobs:
           path: sbom-main.cdx.json
           retention-days: 30
       - name: File alert issue on gate failure
-        if: failure()
+        # Scoped to the gate step's outcome, not job-level failure(): the
+        # always()-conditioned report/SBOM/artifact steps must not trigger a
+        # false "gate FAILED" alert (THI-2820 finding 1).
+        if: steps.audit.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Inputs reach the script as env vars, never as ${{ }} interpolation
