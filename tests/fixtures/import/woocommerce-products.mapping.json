@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "source": {
+    "header_row": 1,
+    "decimal_comma": "auto",
+    "skip_zero_quantity": true
+  },
+  "defaults": {
+    "currency": "EUR",
+    "condition": "good",
+    "shipping_tier": "bulky",
+    "status": "active",
+    "category": "home"
+  },
+  "columns": {
+    "title": {
+      "from": "Name"
+    },
+    "description": {
+      "from": "Description"
+    },
+    "category": {
+      "from": "Categories"
+    },
+    "price_cents": {
+      "from": "Regular price",
+      "via": "money"
+    },
+    "external_sku": {
+      "from": "SKU"
+    },
+    "images": {
+      "from": "Images",
+      "via": "images"
+    },
+    "quantity": {
+      "from": "Stock",
+      "via": "quantity"
+    },
+    "weight_grams": {
+      "from": "Weight (kg)",
+      "via": "weight_kg"
+    },
+    "attributes": {
+      "featured": {
+        "from": "Is featured?",
+        "type": "boolean"
+      },
+      "tags": {
+        "from": "Tags",
+        "type": "string"
+      }
+    }
+  }
+}

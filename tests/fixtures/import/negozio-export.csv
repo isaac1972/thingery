@@ -1,0 +1,9 @@
+Il mio negozio SRL;;;
+Magazzino Roma - Esportazione del 04/12/2026;;;
+;;
+Cod. Art.;Titolo;Descrizione;Prezzo (IVA incl.);Quantità;Condizione;Marca;Peso (kg);Foto;Categoria
+RF-001;ThinkPad T480 i5 8GB;SSD nuovo, batteria in buono stato;"€ 350,00";3;Come nuovo;Lenovo;1,45;https://img.example.com/t480-1.jpg;computers
+RF-002;iPhone 12 64GB nero;Display originale, vetro integro;"1.099,90";1;Usato buone condizioni;Apple;0,35;;phones
+RF-003;Sedia ergonomica Sitland;Regolabile in altezza, braccioli inclusi;"89,90 €";0;Buono;Sitland;12,4;;home
+RF-004;HP LaserJet ricondizionato;Con toner nuovo;"120";2;Discreto;HP;8,2;"https://img.example.com/hp-1.jpg;https://img.example.com/hp-2.jpg";electronics
+RF-005;Cuffie Jabra 65 stereo;Bluetooth, custodia inclusa;"45,50";6;Come nuovo;Jabra;0,22;https://img.example.com/jabra.jpg;electronics
