@@ -10,6 +10,23 @@ may change without a major version bump.
 
 ## [Unreleased]
 
+### Security
+
+- **The RA5 ops fraud withhold is now enforced on every whole-balance payout
+  path (THI-2662, THI-2659 F2).** `metadata.payout_fraud_hold` on a seller's
+  connected account (the ops withhold runbook, docs/deploy-vps.md §5.7) was
+  read only by the holding-limit sweep — the self-serve endpoint
+  `POST /api/payouts/whole-balance` never saw it, so an ops-flagged seller
+  could still drain their entire available balance to their bank during the
+  flag→sweep window (up to ~24 h, unbounded with no bank-change hold) or any
+  period the sweep was down. The check now lives at the choke point inside
+  `createWholeBalancePayout` on a fresh, uncached account read, before any
+  balance read or payout create — both call sites are covered by
+  construction and a failed read fails closed. Flagged sellers receive a
+  deliberately neutral 409 `payout_hold_active` (no hold expiry, no cause),
+  and each refused attempt logs a `payout_fraud_hold_block` security event
+  for incident response. No schema, config or MCP surface change.
+
 ### Fixed
 
 - **Carrier address verification actually calls the carrier (Shippo v2
