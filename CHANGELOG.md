@@ -10,6 +10,47 @@ may change without a major version bump.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
+### Upgrading from 0.2.0
+
+- Run `npm run db:migrate`: this release adds tables and columns for
+  notifications, saved addresses, order messages, reviews, reports and
+  shipping.
+- Compare your `.env` with `.env.example`. New settings cover notifications,
+  item drafts, shipping providers and label spend limits, Stripe webhook
+  secrets and card-only mode.
+- With Stripe Connect, add the Connected accounts webhook endpoint
+  (`STRIPE_CONNECT_WEBHOOK_SECRET`) and, for Accounts v2 sellers, the event
+  destination (`STRIPE_EVENT_DESTINATION_SECRET`).
+- The platform now covers the Stripe processing fee, so sellers receive the
+  full payout.
+- The legacy website is gone from this repository and the package. `public/`
+  holds only the files a self-hosted server needs.
+
+### Added
+
+- **New MCP tools:** `draft_listing`, `format_listing`, `get_seller_summary`,
+  `get_seller_reviews`, `save_address`, `list_addresses`, `delete_address`,
+  `quote_shipping`, `buy_shipping_label`, `send_order_message`,
+  `list_order_messages`, `list_notifications`, `get_api_key_info`,
+  `list_connected_apps` and `revoke_connected_app`.
+- **Shipping:** a Shippo provider next to EasyPost, shipping quoted and paid
+  at checkout, label purchase with spend limits, and advisory address
+  verification (Shippo only).
+- **Notifications:** an in-app inbox, transactional email, opt-in digests,
+  email verification and operator alerts.
+- **Trust and moderation:** order reviews, item reports, suspended listings and
+  an admin area for reports and disputes.
+- **Catalog and search:** a department and category taxonomy with aliases and
+  facets, several conditions per `search_items` call, and a `stored` item
+  status.
+- **Sign-in:** OAuth client ID metadata documents, and listing and revoking
+  connected apps.
+- **Limits:** new accounts start with a lower listing allowance for their
+  first 7 days.
+- **Card-only mode** (`CARD_ONLY_MODE`, off by default).
+
 ### Fixed
 
 - **Carrier address verification actually calls the carrier (Shippo v2
