@@ -24,7 +24,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { TOOL_NAMES } from "../src/mcp-gate.js";
-import { PROTECTED_TOOLS, SESSION_ONLY_TOOLS, registerTools } from "../src/tools.js";
+import { FLAG_CONDITIONAL_TOOLS, PROTECTED_TOOLS, SESSION_ONLY_TOOLS, registerTools } from "../src/tools.js";
 
 const llmsTxt = readFileSync(new URL("../public/llms.txt", import.meta.url), "utf8");
 const agentsJson = JSON.parse(
@@ -62,14 +62,23 @@ function registeredTools(): Set<string> {
   return registered;
 }
 
-/** Anonymous lane: registered, not 401-challenged, not session-only. */
+/** Anonymous lane: registered, not 401-challenged, not session-only. Flag-
+ *  conditional tools (THI-2294 SB-8) are carved out like session-only ones:
+ *  they do not exist on flag-off deployments, and their registry surfaces
+ *  (llms.txt bullets / agents.json groups) land with SB-9/SB-10's
+ *  flag-selected variants — not drive-by edits here. */
 const ANONYMOUS_TOOLS = new Set(
-  [...TOOL_NAMES].filter((n) => !PROTECTED_TOOLS.has(n) && !SESSION_ONLY_TOOLS.has(n)),
+  [...TOOL_NAMES].filter(
+    (n) => !PROTECTED_TOOLS.has(n) && !SESSION_ONLY_TOOLS.has(n) && !FLAG_CONDITIONAL_TOOLS.has(n),
+  ),
 );
 /** The 401-challenge (seller/account) lane, pinned in src/tools.ts. */
 const SELLER_TOOLS = PROTECTED_TOOLS;
-/** Everything an external agent can discover (session-only excluded). */
-const DISCOVERABLE_TOOLS = new Set([...TOOL_NAMES].filter((n) => !SESSION_ONLY_TOOLS.has(n)));
+/** Everything an external agent can discover (session-only and flag-
+ *  conditional excluded — same rationale as the anonymous lane above). */
+const DISCOVERABLE_TOOLS = new Set(
+  [...TOOL_NAMES].filter((n) => !SESSION_ONLY_TOOLS.has(n) && !FLAG_CONDITIONAL_TOOLS.has(n)),
+);
 
 /** llms.txt tool bullets: `- `name` (auth label): …` in every section. */
 function llmsToolBullets(): Array<{ name: string; label: string }> {
@@ -84,13 +93,23 @@ function mcpCapability() {
 
 describe("registry lanes (src/mcp-gate.ts + src/tools.ts pins)", () => {
   it("live registration matches the TOOL_NAMES pin", () => {
-    expect(sorted(registeredTools())).toBe(sorted(TOOL_NAMES));
+    // Flag off in this suite: the flag-conditional tool is absent (O5
+    // byte-identical). The flag-on equality is pinned in
+    // tests/tool-call-events.test.ts.
+    expect(sorted(registeredTools())).toBe(
+      sorted([...TOOL_NAMES].filter((n) => !FLAG_CONDITIONAL_TOOLS.has(n))),
+    );
   });
 
   it("anonymous/seller/session lanes partition TOOL_NAMES", () => {
-    const union = new Set([...ANONYMOUS_TOOLS, ...SELLER_TOOLS, ...SESSION_ONLY_TOOLS]);
+    const union = new Set([
+      ...ANONYMOUS_TOOLS,
+      ...SELLER_TOOLS,
+      ...SESSION_ONLY_TOOLS,
+      ...FLAG_CONDITIONAL_TOOLS, // THI-2294 SB-8: handler self-challenges (see the lane comment)
+    ]);
     expect(sorted(union)).toBe(sorted(TOOL_NAMES)); // complete, no unknowns
-    expect(ANONYMOUS_TOOLS.size + SELLER_TOOLS.size + SESSION_ONLY_TOOLS.size).toBe(union.size); // disjoint
+    expect(ANONYMOUS_TOOLS.size + SELLER_TOOLS.size + SESSION_ONLY_TOOLS.size + FLAG_CONDITIONAL_TOOLS.size).toBe(union.size); // disjoint
     expect(ANONYMOUS_TOOLS.size).toBeGreaterThan(0);
   });
 });

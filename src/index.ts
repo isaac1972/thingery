@@ -10,6 +10,7 @@ import { asyncHandler, mountOauthRoutes } from "./oauth.js";
 import { startOauthSweepTimer } from "./oauth-sweep.js";
 import { startIntentSweepTimer } from "./intent-sweep.js";
 import { startWantedSweepTimer } from "./wanted-sweep.js";
+import { startBalanceSweepTimer } from "./balance-sweep.js";
 import { RateLimiter } from "./rate-limit.js";
 import { pool } from "./db.js";
 import { mountApiRoutes } from "./routes.js";
@@ -232,6 +233,11 @@ function runHttp(): void {
     // account-less outbox rows; hourly scan, dedupe key enforces at-most-once
     // per recipient per period.
     startNotifyDigestTimer(notifyConfig());
+    // Holding-limit auto-transfer sweep (THI-2294 §S4/SB-6): boot run +
+    // daily, unref'd. Self-gating: inert unless SELLER_MANUAL_PAYOUTS is on,
+    // F5 boot validation passed, and Stripe is configured (O5 — flag-off
+    // deployments keep byte-identical behavior).
+    startBalanceSweepTimer();
     console.log(`Thingery MCP server listening on http://localhost:${PORT}`);
     console.log(`  MCP endpoint:     http://localhost:${PORT}/mcp`);
     console.log(`  Health check:     http://localhost:${PORT}/healthz`);

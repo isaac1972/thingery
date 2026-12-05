@@ -21,8 +21,10 @@ import { EasyPostShippingProvider } from "../src/shipping/easypost-adapter.js";
 import {
   pickRate,
   ProviderError,
+  TerminalProviderError,
   VerificationError,
   WebhookParseError,
+  normalizeProviderError,
   type ProviderShipmentInput,
 } from "../src/shipping/provider.js";
 import { EasyPostError } from "../src/easypost.js";
@@ -123,6 +125,124 @@ describe("getShippingProvider — the registry hands out the configured instance
     expect(provider.isConfigured()).toBe(false); // F1: empty = unset
     setEnv("EASYPOST_API_KEY", "   ");
     expect(provider.isConfigured()).toBe(false);
+  });
+
+  it("THI-2941: hands out the error-bounded wrapper (raw adapter/network throws normalize at the seam)", async () => {
+    setEnv("EASYPOST_API_KEY", "EZTK_TEST_KEY");
+    const provider = getShippingProvider(orderFlowConfig());
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      // Poison: URL + Authorization header — must never surface past the seam.
+      throw new TypeError("fetch failed: POST https://api.easypost.com/v2/trackers Authorization: Basic EZTK_SECRET_POISON");
+    }) as typeof fetch;
+    try {
+      let caught: unknown;
+      await provider.registerTracker("UPS", "1Z9999").catch((e: unknown) => {
+        caught = e;
+      });
+      expect((caught as Error).message).toBe("easypost register_tracker failed");
+      expect((caught as Error).message).not.toContain("easypost.com");
+      expect((caught as Error).message).not.toContain("EZTK_SECRET_POISON");
+      // NOT a ProviderError: §5.3 re-quote must not engage on unknown-outcome throws.
+      expect(caught).not.toBeInstanceOf(ProviderError);
+      expect(caught).not.toBeInstanceOf(EasyPostError);
+      // The original survives as `cause` for server-side logs only.
+      expect((caught as Error & { cause?: unknown }).cause).toBeInstanceOf(TypeError);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. THI-2941 — the transport error boundary (withBoundedProviderErrors /
+// normalizeProviderError): no raw error text ever crosses the ShippingProvider
+// seam. Canonical shapes ONLY:
+//   ProviderError            → pass-through (op + HTTP status + enum-ish code)
+//   TerminalProviderError    → pass-through (outcome unknown, message constant;
+//                              never ProviderError — double-purchase guard)
+//   AbortError/TimeoutError  → pass-through (local deadline control flow)
+//   everything else          → `${id} ${op} failed` plain Error (cause kept)
+// ---------------------------------------------------------------------------
+
+describe("normalizeProviderError / withBoundedProviderErrors — the THI-2941 boundary", () => {
+  it("ProviderError passes through untouched (canonical class preserved for §5.3)", async () => {
+    setEnv("EASYPOST_API_KEY", "EZTK_TEST_KEY");
+    const provider = getShippingProvider(orderFlowConfig());
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false, status: 400, json: async () => ({}) })) as unknown as typeof fetch;
+    try {
+      let caught: unknown;
+      await provider.registerTracker("UPS", "1Z9999").catch((e: unknown) => {
+        caught = e;
+      });
+      expect(caught).toBeInstanceOf(EasyPostError);
+      expect(caught).toBeInstanceOf(ProviderError);
+      expect((caught as Error).message).toBe("easypost tracker registration failed: HTTP 400");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("TerminalProviderError passes through (label bought, payload unusable — terminal, not re-quotable)", async () => {
+    setEnv("EASYPOST_API_KEY", "EZTK_TEST_KEY");
+    const provider = getShippingProvider(orderFlowConfig());
+    const realFetch = globalThis.fetch;
+    // 2xx with an unusable success payload → TerminalProviderError, byte-identical message.
+    globalThis.fetch = (async () => ({ ok: true, json: async () => ({}) })) as unknown as typeof fetch;
+    try {
+      let caught: unknown;
+      await provider.buyLabel("shp_1", "rate_1").catch((e: unknown) => {
+        caught = e;
+      });
+      expect(caught).toBeInstanceOf(TerminalProviderError);
+      expect(caught).not.toBeInstanceOf(ProviderError);
+      expect((caught as Error).message).toBe("easypost label purchase failed: incomplete success payload");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("AbortError passes through (deadline control flow keeps its name for callers)", async () => {
+    setEnv("EASYPOST_API_KEY", "EZTK_TEST_KEY");
+    const provider = getShippingProvider(orderFlowConfig());
+    const realFetch = globalThis.fetch;
+    const abort = new DOMException("This operation was aborted", "AbortError");
+    globalThis.fetch = (async () => {
+      throw abort;
+    }) as typeof fetch;
+    try {
+      let caught: unknown;
+      await provider.registerTracker("UPS", "1Z9999").catch((e: unknown) => {
+        caught = e;
+      });
+      expect(caught).toBe(abort);
+      expect((caught as Error).name).toBe("AbortError");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("normalizeProviderError bounds even thrown non-Errors (string, undefined) — message only ever canonical", () => {
+    const s = normalizeProviderError("shippo", "register_tracker", "raw string throw");
+    expect(s.message).toBe("shippo register_tracker failed");
+    expect(s.cause).toBe("raw string throw");
+    const u = normalizeProviderError("easypost", "buy_label", undefined);
+    expect(u.message).toBe("easypost buy_label failed");
+    expect(u.cause).toBeUndefined();
+  });
+
+  it("webhook-path methods stay unwrapped (typed VerificationError contract intact through the registry)", () => {
+    setEnv("EASYPOST_API_KEY", "EZTK_TEST_KEY");
+    setEnv("EASYPOST_WEBHOOK_SECRET", "ez_sec");
+    const provider = getShippingProvider(orderFlowConfig());
+    let caught: unknown;
+    try {
+      provider.verifyWebhook(Buffer.from("{}"), {});
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(VerificationError);
   });
 });
 

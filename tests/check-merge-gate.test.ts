@@ -26,6 +26,7 @@ import {
   pinnedHeadShas,
   selectNewFindings,
   validApprovals,
+  verdictCitationExempt,
   verdictCitationViolation,
 } from "../scripts/check-merge-gate.mjs";
 
@@ -482,6 +483,61 @@ describe("verdictCitationViolation — finding kinds", () => {
   it("a malformed citation does not defeat a well-formed one elsewhere in the body", () => {
     const body = "Verdict: THI-123 @ 2026-13-99T99:99:99Z\nVerdict: THI-1634 @ 2026-11-27T11:00:00Z";
     expect(verdictCitationViolation(botApproval({ body }))).toBeNull();
+  });
+});
+
+// THI-2608 adjudication (THI-2810): the #522 cutover approval (review id
+// 6196036052) cites its verdict in prose, reviews are immutable, and the
+// adjudication accepted the flag as informational — so the detector carries a
+// pinned (pr, reviewId) exemption instead of a regex loosening. The matrix
+// below proves the pin is surgical: the collection expression is
+// `(verdictCitationExempt(pr.number, r) ? null : verdictCitationViolation(r))`,
+// so every non-pinned approval must still produce its finding.
+describe("verdictCitationExempt — pinned #522 grandfather exemption (THI-2810)", () => {
+  const pinnedReview = () =>
+    botApproval({
+      id: 6196036052,
+      user: { login: "thingery-review-machine" },
+      submitted_at: "2026-12-04T20:08:33Z",
+      body: "APPROVED at pinned head `40f42d6`. Citation (D7 ordering): verdict of record in THI-2608, comment createdAt `2026-12-04T16:13:31.885Z`.",
+    });
+
+  /** Mirror of the detector's collection expression (check-merge-gate.mjs). */
+  const collect = (prNumber: number, reviews: Array<Record<string, unknown>>) =>
+    reviews.map((r) => (verdictCitationExempt(prNumber, r) ? null : verdictCitationViolation(r))).filter(Boolean);
+
+  it("control: a synthetic approval with no citation still produces a missing finding", () => {
+    const unpinned = botApproval({ id: 12345, user: { login: "thingery-review-machine" }, body: "LGTM" });
+    expect(verdictCitationExempt(522, unpinned)).toBe(false);
+    expect(collect(522, [unpinned])).toEqual([{ kind: "missing", submitted: "2026-11-27T12:00:00Z" }]);
+  });
+
+  it("the pinned (522, 6196036052) shape is excluded from the collection", () => {
+    expect(verdictCitationExempt(522, pinnedReview())).toBe(true);
+    expect(collect(522, [pinnedReview()])).toEqual([]);
+  });
+
+  it("the pin does NOT exempt a different review id on the same PR", () => {
+    const otherReview = { ...pinnedReview(), id: 6192434285 };
+    expect(verdictCitationExempt(522, otherReview)).toBe(false);
+    // Prose-cited body (no canonical line) still fires as missing.
+    expect(collect(522, [otherReview])).toEqual([{ kind: "missing", submitted: "2026-12-04T20:08:33Z" }]);
+  });
+
+  it("the pin does NOT exempt the same review id on a different PR", () => {
+    expect(verdictCitationExempt(448, pinnedReview())).toBe(false);
+    expect(collect(448, [pinnedReview()])).toEqual([{ kind: "missing", submitted: "2026-12-04T20:08:33Z" }]);
+  });
+
+  it("a canonical, correctly ordered citation on the pinned PR still validates (no behavior change)", () => {
+    const canonical = botApproval({
+      id: 6192434285,
+      user: { login: "thingery-review-machine" },
+      submitted_at: "2026-12-04T16:13:45Z",
+      body: "Approved. Head 528826e pinned. Verdict: THI-2608 @ 2026-12-04T16:13:31Z",
+    });
+    expect(verdictCitationExempt(522, canonical)).toBe(false);
+    expect(collect(522, [canonical])).toEqual([]);
   });
 });
 
