@@ -75,7 +75,9 @@ export const TOOL_PAGES: ToolPage[] = [
     description: "Place an order, pay, ship, confirm delivery, and handle disputes.",
     intro:
       "Every order tool needs an account, and only the two parties of an order can see it. " +
-      "See [Orders](/guides/orders) for the states and deadlines.",
+      "See [Orders](/guides/orders) for the states and deadlines. " +
+      "create_order is rate-limited per account (10 per hour) to protect the carrier quote path — " +
+      "over the limit it refuses with code `rate_limited` and no order is created; the budget self-heals within the hour.",
     tools: [
       "create_order",
       "quote_shipping",
