@@ -126,6 +126,7 @@ import {
   emailVerificationRateLimitedPage,
   page,
   escapeHtml,
+  paramStr,
 } from "./web-pages.js";
 import {
   createAccountSession,
@@ -1443,7 +1444,7 @@ api.post("/items/:id/images", imageUploadIpGate, imageUpload, asyncHandler(async
     res.status(400).json({ error: "Empty upload — send the image bytes as the request body." });
     return;
   }
-  const result = await addItemImage(seller.id, req.params.id, data, mediaType);
+  const result = await addItemImage(seller.id, paramStr(req.params.id), data, mediaType);
   if ("error" in result) {
     res.status(400).json({ error: result.error });
     return;
@@ -1493,7 +1494,7 @@ api.delete("/items/:id/images/:filename", asyncHandler(async (req: Request, res:
   // F4-secondary: an external-URL member is removable too — it is matched
   // exactly against images[] and never touches the filesystem. Anything else
   // is a stored filename and must pass the traversal gate first.
-  const raw = req.params.filename;
+  const raw = paramStr(req.params.filename);
   let member: string;
   if (/^https?:\/\//i.test(raw)) {
     member = raw;
@@ -1629,7 +1630,7 @@ api.post("/items/:id/report", asyncHandler(async (req: Request, res: Response) =
   }
   try {
     const report = await createItemReport({
-      itemId: req.params.id,
+      itemId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1716,7 +1717,7 @@ api.post("/orders/:id/review", asyncHandler(async (req: Request, res: Response) 
   }
   try {
     const { view } = await postReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1746,7 +1747,7 @@ api.patch("/orders/:id/review", asyncHandler(async (req: Request, res: Response)
   try {
     // Form semantics (spec): replaces both fields; text omitted ⇒ NULL.
     const { view } = await editReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1769,7 +1770,7 @@ api.get("/orders/:id/review", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const review = await getOrderReview({ orderId: req.params.id, callerId: seller.id });
+    const review = await getOrderReview({ orderId: paramStr(req.params.id), callerId: seller.id });
     res.json({
       review: review && {
         rating: review.rating,
@@ -1816,7 +1817,7 @@ api.get("/sellers/:id/reviews", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const body = await listSellerReviews({
-      sellerId: req.params.id,
+      sellerId: paramStr(req.params.id),
       limit: parsed.data.limit,
       before: parsed.data.before,
     });
@@ -1855,7 +1856,7 @@ api.post("/reviews/:id/report", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const report = await createReviewReport({
-      reviewId: req.params.id,
+      reviewId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1978,7 +1979,7 @@ api.put("/wanted/:id", asyncHandler(async (req: Request, res: Response) => {
   }
   const fields = { ...parsed.data };
   try {
-    const row = await updateWanted(req.params.id, seller.id, { fields });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { fields });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -1995,7 +1996,7 @@ api.post("/wanted/:id/expire", asyncHandler(async (req: Request, res: Response) 
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { expire: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { expire: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2012,7 +2013,7 @@ api.post("/wanted/:id/renew", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { renew: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { renew: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
