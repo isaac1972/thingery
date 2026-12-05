@@ -2534,8 +2534,9 @@ export function registerTools(
       },
       description:
         "Buyer confirms receiving the purchased item: the order moves to delivered and the dispute window " +
-        "opens (48h default). For local pickup this is the delivery step; for shipped items it is " +
-        "an early confirm (carriers usually report delivery automatically).",
+        "opens (48h default). For local pickup this is the delivery step; for shipped items it is legal " +
+        "once the seller has recorded tracking (order is label_issued, before the carrier reports transit) " +
+        "and while in_transit — an early confirm (carriers usually report delivery automatically).",
       inputSchema: { order_id: z.string().uuid() },
     },
     async (args) => {
