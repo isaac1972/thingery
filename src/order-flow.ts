@@ -15,6 +15,8 @@ import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
+import { RateLimiter } from "./rate-limit.js";
+import { logSecurityEvent } from "./security-events.js";
 import { AddressSuggestedError, verifyOrderAddress, type ShippingVerificationRecord } from "./address-verification.js";
 import {
   getSellerDefaultOrigin,
@@ -153,7 +155,38 @@ export function cardOnlyOrderability(
   return { orderable: true, reason: null, paymentAvailable: true };
 }
 
-export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderView; paymentUrl: string | null }> {
+// Quote-path rate limit (spec docs/specs/order-create-rate-limit.md): every
+// create_order call costs a live carrier shipment creation (the buyer-paid
+// quote probe) plus a Stripe Checkout session, and the quote outcome is a
+// validity oracle for carrier-side address/point validation — so the entry
+// point gets a per-account brake, same token-bucket as the sibling limiters
+// (ordermsg 20/h, quote_shipping 20/h; this path is strictly more expensive).
+// In-memory and per process (single-instance v1 posture, src/rate-limit.ts);
+// the cap is a constant, not env — the review names no knob.
+export const ORDER_CREATE_PER_BUYER_PER_HOUR = 10;
+export const orderCreateLimiter = new RateLimiter(ORDER_CREATE_PER_BUYER_PER_HOUR, 60 * 60_000);
+
+export async function createOrder(
+  input: CreateOrderInput,
+  // Test seam: same injectable-default pattern as sendOrderMessage; callers
+  // in production pass nothing and share the module-global bucket.
+  limiter: RateLimiter = orderCreateLimiter,
+): Promise<{ order: OrderView; paymentUrl: string | null }> {
+  // First thing, before any I/O: a rejected call spends no DB read, no
+  // reservation, no provider shipment, no checkout session. Fail-closed
+  // over-count (the fulfillment quota precedent): a call that later fails
+  // validation (not_found / self_order / item_unavailable) has still spent
+  // its slot — never under-counting. Key is the resolved account id, so the
+  // MCP buyer token and the chat tool-loop share one bucket per identity;
+  // unauthenticated callers are refused at the tool/auth layer and never
+  // reach this function.
+  if (!limiter.allow(`createorder:acct:${input.buyerId}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: input.buyerId });
+    throw new OrderFlowError(
+      "rate_limited",
+      `Order creation limit reached (${ORDER_CREATE_PER_BUYER_PER_HOUR} per hour per account). Try again later.`,
+    );
+  }
   const cfg = orderFlowConfig();
   const db = await pool.connect();
   try {
