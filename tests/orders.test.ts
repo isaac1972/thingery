@@ -133,6 +133,28 @@ describe("payment-mode splits (rev 3 §11.2)", () => {
       }
     }
   });
+
+  // #9c/#9d (THI-2908 F2, Security THI-2921 C3): sweep rule 2b — system-only
+  // stale_label unwind from label_issued, same split as #9/#9b: stripe →
+  // refunding, off_platform → cancelled, item freed both arms. Never
+  // fabricates delivery: no edge from stale_label reaches delivered or any
+  // payout state.
+  it("stale_label #9c/#9d: system-only unwind from label_issued, both modes, item freed, no payout arm", () => {
+    const t9c = TRANSITIONS.find((t) => t.id === "9c");
+    const t9d = TRANSITIONS.find((t) => t.id === "9d");
+    expect(t9c).toEqual({ id: "9c", from: ["label_issued"], to: "refunding", trigger: "stale_label", actors: ["system"], mode: "stripe", itemStatus: "active" });
+    expect(t9d).toEqual({ id: "9d", from: ["label_issued"], to: "cancelled", trigger: "stale_label", actors: ["system"], mode: "off_platform", itemStatus: "active" });
+    for (const s of ORDER_STATUSES) {
+      if (s !== "label_issued") {
+        expect(transitionsFrom(s, "stripe").map((x) => x.trigger), `${s}/stripe`).not.toContain("stale_label");
+        expect(transitionsFrom(s, "off_platform").map((x) => x.trigger), `${s}/off_platform`).not.toContain("stale_label");
+      }
+    }
+    for (const mode of ["stripe", "off_platform"] as const) {
+      const staleRows = transitionsFrom("label_issued", mode).filter((t) => t.trigger === "stale_label");
+      expect(staleRows.map((t) => t.actors)).toEqual([["system"]]); // system-only: no party actor can unwind
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
