@@ -33,6 +33,7 @@ import { planOperatorAlert } from "./notify/operator.js";
 import { notifyConfig } from "./config.js";
 import { refundLabelLineForOrder } from "./fulfillment.js";
 import { reverseTransferForOrder } from "./reversal.js";
+import { getShippingProvider } from "./shipping/registry.js";
 
 const SYSTEM = { type: "system" as const };
 
@@ -919,13 +920,99 @@ async function rule11(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
   }
 }
 
+/** THI-2914 (fix F3, Security C4): automated tracker-registration attempts
+ *  are capped at 3 per (order, tracking_code) — inline record_tracking +
+ *  sweep retries combined; a #23 correction to a new code opens a fresh
+ *  budget. Never unbounded, never more than one provider call per sweep
+ *  pass (the backoff IS the sweep cadence). */
+export const MAX_TRACKER_REGISTRATION_ATTEMPTS = 3;
+
+// --- Rule 12 (THI-2914, Security C4): bounded tracker-registration retry.
+// A failed carrier tracker registration (record_tracking's best-effort path)
+// leaves the order with tracking recorded but no tracker — no carrier events
+// ever arrive, so label_issued / in_transit stall forever (observed live:
+// Shippo /tracks HTTP 400 during the THI-2909 drive). The sweep retries
+// registration sweep-driven: exactly ONE attempt per pass, candidates
+// filtered to fewer than MAX_TRACKER_REGISTRATION_ATTEMPTS prior
+// tracker_registration_failed events whose payload matches the CURRENT
+// tracking_code (inline failures count — their payload carries
+// tracking_code + source since THI-2914). Every failure keeps the
+// tracker_registration_failed event; success stores tracker_id under a CAS
+// against a racing #23 correction and logs tracker_registered once per
+// (order, tracking_code). Payloads stay parameterized JSONB — no
+// user-controlled text in events or notes (Security C4).
+async function rule12(report: SweepReport, cfg: OrderFlowConfig) {
+  open(report, "12-tracker-retry");
+  if (!cfg.shippingEnabled) return; // tracking automation off — degraded mode, as before
+  const provider = getShippingProvider(cfg);
+  if (!provider.isConfigured()) return; // no provider key — nothing to register, no event spam
+  const { rows } = await pool.query<OrderRow>(
+    `SELECT o.* FROM orders o
+      WHERE o.fulfillment = 'shipping'
+        AND o.status IN ('label_issued','in_transit')
+        AND o.carrier IS NOT NULL AND o.tracking_code IS NOT NULL
+        AND o.tracker_id IS NULL
+        AND (SELECT count(*) FROM order_events e
+              WHERE e.order_id = o.id
+                AND e.event_type = 'tracker_registration_failed'
+                AND e.payload->>'tracking_code' = o.tracking_code) < $1
+      ORDER BY o.updated_at LIMIT 100`,
+    [MAX_TRACKER_REGISTRATION_ATTEMPTS],
+  );
+  for (const order of rows) {
+    const carrier = order.carrier as string;
+    const code = order.tracking_code as string;
+    try {
+      const tracker = await provider.registerTracker(carrier, code, `thingery:${order.id}`);
+      if (!tracker) {
+        // Degraded mid-flight (key unset since the pre-check): skip silently,
+        // as record_tracking does — null is stored-without-automation, not a
+        // failure, so it must not count against the retry budget.
+        tally(report, "12-tracker-retry", "skipped");
+        continue;
+      }
+      // CAS: store the tracker only if the order still carries the exact
+      // carrier/code we registered (a racing #23 correction must not be
+      // overwritten with a stale tracker).
+      const upd = await pool.query(
+        `UPDATE orders SET tracker_id = $2 WHERE id = $1 AND carrier = $3 AND tracking_code = $4 AND tracker_id IS NULL`,
+        [order.id, tracker.id, carrier, code],
+      );
+      if (upd.rowCount === 0) {
+        tally(report, "12-tracker-retry", "skipped");
+        continue;
+      }
+      await pool.query(
+        `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload, dedupe_key)
+         VALUES ($1, 'tracker_registered', 'system', NULL, 'sweep retry registered the carrier tracker', $2::jsonb, $3)
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [order.id, JSON.stringify({ carrier, tracking_code: code }), `sweep:12:${order.id}:${code}`],
+      );
+      tally(report, "12-tracker-retry", "acted");
+    } catch (err) {
+      const prior = await pool.query<{ c: number }>(
+        `SELECT count(*)::int AS c FROM order_events
+          WHERE order_id = $1 AND event_type = 'tracker_registration_failed'
+            AND payload->>'tracking_code' = $2`,
+        [order.id, code],
+      );
+      await pool.query(
+        `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
+         VALUES ($1, 'tracker_registration_failed', 'system', NULL, $2, $3::jsonb)`,
+        [order.id, (err as Error).message.slice(0, 500), JSON.stringify({ carrier, tracking_code: code, attempt: prior.rows[0].c + 1, source: "sweep" })],
+      );
+      tally(report, "12-tracker-retry", "errored");
+    }
+  }
+}
+
 /** One pass of every rule. A rule failure never blocks the others. */
 export async function runSweeps(cfg: OrderFlowConfig = orderFlowConfig(), now: Date = new Date()): Promise<SweepReport> {
   const report: SweepReport = {};
   const rules: Array<[string, (r: SweepReport, c: OrderFlowConfig, n: Date) => Promise<void>]> = [
     ["1", rule1], ["2", rule2], ["2b", rule2b], ["3", rule3], ["4", rule4],
     ["5", rule5], ["6", rule6], ["7", rule7], ["8", rule8], ["9", rule9], ["10", rule10],
-    ["11", rule11],
+    ["11", rule11], ["12", rule12],
   ];
   for (const [name, fn] of rules) {
     try {
