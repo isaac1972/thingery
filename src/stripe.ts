@@ -43,6 +43,16 @@ import { RateLimiter } from "./rate-limit.js";
  *  renders, and log a `rate_limit` security event ("/mcp", THI-112 H4.2). */
 export const payoutSetupLimiter = new RateLimiter(10, 60 * 60_000);
 
+/** THI-2294 SB-8 (seller-balance spec §S8): the get_seller_balance MCP tool's
+ *  read budget — 30/hour per seller, real Stripe reads behind it (balance +
+ *  payouts + account per call). Same fail-closed posture as the setup
+ *  limiter: kill-switch check first (unconfigured deployments never consume
+ *  the bucket), over-limit reads fail closed with `rate_limited` and log a
+ *  `rate_limit` security event. Distinct bucket from the REST balance read
+ *  (routes.ts) — each surface carries its own budget, the established
+ *  per-surface pattern. */
+export const sellerBalanceLimiter = new RateLimiter(30, 60 * 60_000);
+
 /** A6 (THI-1624): explicit API-version pin — the SDK's typed version, written
  *  as a literal `satisfies Stripe.LatestApiVersion`. A literal (NOT the SDK's
  *  silent default or the API_VERSION static) is the point: bumping the stripe
