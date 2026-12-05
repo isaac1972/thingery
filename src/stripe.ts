@@ -663,9 +663,19 @@ export async function setManualPayoutSchedule(
   }
 }
 
+/** Thrown before an account is created for a seller with no saved address:
+ *  the account's country decides which identity and bank details Stripe asks
+ *  for, so it is never guessed. Surfaced as `country_required`. */
+export class PayoutSetupCountryRequiredError extends Error {
+  constructor() {
+    super("payout setup requires the seller's country (no saved address)");
+    this.name = "PayoutSetupCountryRequiredError";
+  }
+}
+
 /** The seller's payout country for account creation: their most relevant
- *  address country (default first, then most recently used), else the
- *  platform country (EE). Prefill only — Stripe's hosted onboarding collects
+ *  address country (default first, then most recently used), or null.
+ *  Prefill only — Stripe's hosted onboarding collects
  *  the authoritative identity; identity.country remains editable via
  *  accounts.update until onboarding completes (sandbox-verified).
  *  Caller supplies the seller's id; NULL when the seller has no address. */
@@ -710,7 +720,8 @@ async function syncPayoutCountry(accountId: string, sellerId: string, stripe: St
  * arbitration keeps exactly one stored — the loser account stays unused in
  * Stripe (harmless; cleaned up by the seller's own Stripe dashboard).
  * Throws PayoutSetupEmailRequiredError when the seller has no email (v2
- * requires contact_email).
+ * requires contact_email), PayoutSetupCountryRequiredError when no saved
+ * address names a country.
  */
 export async function getOrCreateStripeAccount(
   sellerId: string,
@@ -735,7 +746,7 @@ export async function getOrCreateStripeAccount(
 
   // THI-1678 (parent decision 2026-11-26): v2 account creation carries the
   // seller's country (v1 sent none and Stripe defaulted it to the platform's
-  // Estonia). include keeps identity + recipient state in the create response
+  // Estonia), and it is never defaulted. include keeps identity + recipient state in the create response
   // so the arbitration loser is fully described in logs.
   // THI-2294 SB-1 (seller-balance spec §S1/§S10): under the deployment flag
   // new accounts are `dashboard: "none"` — no Stripe login, ever; Thingery
@@ -745,7 +756,8 @@ export async function getOrCreateStripeAccount(
   // stripe_balance.stripe_transfers — the probe-accepted shape). Flag off ⇒
   // byte-identical params (O5: the code default never flips).
   const manualPayouts = orderFlowConfig().sellerManualPayouts;
-  const country = (await payoutCountryFor(sellerId)) ?? "EE";
+  const country = await payoutCountryFor(sellerId);
+  if (!country) throw new PayoutSetupCountryRequiredError();
   const account = await stripe.v2.core.accounts.create({
     dashboard: manualPayouts ? "none" : "express",
     identity: { country },

@@ -157,6 +157,7 @@ import {
   PayoutBelowMinimumError,
   PayoutScheduleNotManualError,
   PayoutSetupEmailRequiredError,
+  PayoutSetupCountryRequiredError,
   stripeConfigured,
 } from "./stripe.js";
 import { reverseTransferForOrder } from "./reversal.js";
@@ -531,6 +532,10 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     // connected account) — same machine code the MCP surface returns.
     if (e instanceof PayoutSetupEmailRequiredError) {
       res.status(409).json({ error: "Your account has no email address — set one and retry.", code: "email_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryRequiredError) {
+      res.status(409).json({ error: "Save an address with your country first, then retry.", code: "country_required" });
       return;
     }
     // §S2: schedule assertion failed — refuse the mint, never silently

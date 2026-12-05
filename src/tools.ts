@@ -30,7 +30,7 @@ import {
   type AccountAddressRow,
 } from "./addresses.js";
 import { CountryCodeError, isIsoCountryCode, normalizeCountryCode } from "./countries.js";
-import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
+import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, PayoutSetupCountryRequiredError, stripeConfigured } from "./stripe.js";
 import { orderFlowConfig } from "./config.js";
 import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, labelBasisForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
 import { ORDER_STATUSES, type OrderStatus } from "./orders.js";
@@ -1706,12 +1706,12 @@ export function registerTools(
       "on the balance page (or automatically at the holding limit) — agents cannot move money and " +
       "there is no transfer tool. Activation is optional — items stay buyable as off-platform orders " +
       "without it — but platform payment (Stripe Checkout with buyer protection) requires it. " +
-      "Rate-limited (10 per hour per seller). Requires seller auth."
+      "Rate-limited (10 per hour per seller). Requires seller auth. A first-time setup needs a saved address, whose country decides what Stripe asks for (country_required otherwise)."
     : "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
       "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
       "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
       "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
-      "are single-use and rate-limited (10 per hour per seller). Requires seller auth.";
+      "are single-use and rate-limited (10 per hour per seller). Requires seller auth. A first-time setup needs a saved address, whose country decides what Stripe asks for (country_required otherwise).";
 
   server.registerTool(
     "get_payout_setup",
@@ -1821,6 +1821,13 @@ export function registerTools(
             "Your account has no email address — payout setup needs one (Stripe requires a contact email on payout accounts). " +
               "Set your email (signup/settings) and call get_payout_setup again.",
             "email_required",
+          );
+        }
+        if (e instanceof PayoutSetupCountryRequiredError) {
+          return err(
+            "Payout setup needs your country, taken from a saved address, and this account has none. " +
+              "Ask the user for their address, save it with save_address, then call get_payout_setup again.",
+            "country_required",
           );
         }
         return err(`get_payout_setup failed: ${describeError(e)}`);
