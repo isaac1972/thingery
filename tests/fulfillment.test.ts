@@ -48,14 +48,17 @@ function fakeStripe(transferImpl?: () => Promise<unknown>): { client: Stripe; ca
         // THI-2130 payout read: expanded PI → succeeded charge → balance
         // the fee (THI-2130). Test orders are 10000 + 500 = 10500 gross (eur);
         // fee 182 → the seller receives the full 10500; the platform absorbs
+        // D3: createOrder-minted rows also store the buyer-protection fee
+        // (250 = 2% × 10500 + 40), so the charge presents 10750 — the payout
+        // base stays 10500 (R1: the fee never touches seller net).
         latest_charge: {
           id: "ch_net",
           status: "succeeded",
           // A1 presentment exactness (THI-2479): the charge must carry the
-          // order's currency for its full total (10500 = 10000 + 500).
-          amount: 10500,
+          // order's currency for its full total (10750 = 10000 + 500 + 250 fee).
+          amount: 10750,
           currency: "eur",
-          balance_transaction: { amount: 10500, currency: "eur", fee: 182 },
+          balance_transaction: { amount: 10750, currency: "eur", fee: 182 },
         },
       }),
     },

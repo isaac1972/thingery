@@ -10,6 +10,21 @@ may change without a major version bump.
 
 ## [Unreleased]
 
+### Added
+
+- **Buyer protection fee on card orders.** Stripe
+  orders now charge buyers one extra "Buyer protection" line inside the same
+  Checkout charge: 2% × (item + shipping) + €0.40, rounded to the cent. It
+  funds the platform-borne Stripe costs (dispute fees, unreturned refund
+  processing fees) so the marketplace can keep covering the seller's
+  processing fees and full buyer refunds. Order payloads (`create_order`,
+  `get_order`, `my_orders`, chat) gain an additive
+  `buyer_protection_fee_cents` field, and `total_price_cents` now includes it
+  (it remains exactly "what the buyer pays"). The seller's payout is
+  unchanged — item + shipping, never touched by the fee. Off-platform orders
+  carry no fee. The constants live in one module (`src/fees.ts`); self-hosted
+  deployments without Stripe configured are unaffected.
+
 ### Fixed
 
 - **Orders with recorded tracking no longer stall when carrier tracker
