@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    # github-actions ecosystem: cooldown supports default-days ONLY (Actions
+    # tags carry no semver semantics). Any other cooldown key is rejected by
+    # the Dependabot config validator and silently disables ALL Dependabot
+    # processing on the repo — keep this block default-days only.
+    cooldown:
+      default-days: 7
