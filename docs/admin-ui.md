@@ -3,7 +3,8 @@
 > Thingery is the open item database and MCP server for AI agents to list, find, and trade second-hand goods.
 
 This is the operator guide to the admin UI: the browser surface at `/admin/*` for
-handling dispute and abuse queues without SQL. Today it has two queues —
+handling dispute and abuse queues without SQL. Both queues share one inbox,
+`/admin/inbox`:
 `/admin/disputes` (order disputes, documented in the dispute sections of
 [security.md](security.md)) and `/admin/reports` (item reports, this document).
 The audience is a self-hoster holding the admin key. The SQL fallback for
@@ -61,13 +62,16 @@ A wrong key returns 401 and consumes one slot of the strict action limiter
 (see [rate limits](#rate-limits)). Every admin page has a **Sign out** button;
 it is a CSRF-stamped form that clears the cookie.
 
-## The queue: `/admin/reports`
+## The inbox
 
-The reports queue lists **open, item-targeted reports**, newest first. (Reports
+`/admin/inbox` lists disputed orders and open reports together, newest first,
+with the open case beside the list (on a narrow screen, one at a time).
+`/admin/disputes` and `/admin/reports` are the same list filtered. The report
+queue lists **open, item-targeted reports**, newest first. (Reports
 against order reviews never appear here — they keep their own triage path.)
 Anonymous visitors are redirected to the login page; expired sessions likewise.
 
-Each report card shows, top to bottom:
+An open report (`/admin/reports/<id>`) shows, top to bottom:
 
 - the report id (first 8 characters), the reporter's chosen **reason** as a
   badge (`explicit_images`, `scam_fraud`, or `other`), the creation time in
@@ -79,7 +83,7 @@ Each report card shows, top to bottom:
   reader*; treat it as untrusted input that happens to be displayed to you
   (it is HTML-escaped by the server).
 
-With no open reports the page says exactly that: `No open reports right now.`
+With no open reports the filtered list says exactly that: `No open reports right now.`
 
 The page shows at most the **100 most recent** open reports. When more exist,
 a note at the bottom says so (`More than 100 open reports — showing the 100
@@ -91,20 +95,22 @@ the queue open on a second monitor never eats the action budget below.
 
 ## The three actions
 
-Every card carries three CSRF-stamped forms:
+Every open report carries one CSRF-stamped form with a single reason field and
+three actions. Delete sits behind a **Delete listing…** disclosure and needs a
+second click on **Delete permanently**.
 
-| Form | Effect on the listing | Effect on the report | Owner email |
+| Action | Effect on the listing | Effect on the report | Owner email |
 |---|---|---|---|
 | **Suspend listing (reversible)** | `active`/`stored` → `suspended`: hidden from every public surface (search, `/browse`, item page), row preserved | open → `resolved`, resolution recorded as `suspended` | planned — with the reason you typed, subject to the owner's notification prefs |
 | **Delete listing (permanent)** | `active`/`stored`/`suspended` → `deleted` (terminal) | open → `resolved`, resolution recorded as `deleted` | planned — with the reason you typed, subject to the owner's notification prefs |
 | **Dismiss report** | none — the listing is untouched | open → `dismissed` (terminal) | no |
 
-Two fields, both capped at 500 characters:
+The reason field is capped at 500 characters:
 
 - **Suspend** and **delete** require a reason (1–500 chars) — it is sent to the
   listing owner verbatim in the notification email, so write it as a message to
   them, not as an internal note.
-- **Dismiss** takes an optional note (≤500 chars) — stored as the audit trail,
+- **Dismiss** takes it as an optional note (≤500 chars) — stored as the audit trail,
   never emailed.
 
 The owner email is ordered *after* the database transaction commits and is sent
@@ -180,7 +186,7 @@ Executed end-to-end against a clean local environment (fresh database,
   `/admin/reports` both 404 and the boot warning above is logged; fully set,
   both mount;
 - login: anonymous `/admin/reports` → 303 to `/admin/login`; wrong key → 401;
-  correct key → 303 to `/admin/disputes` with the `HttpOnly`/`Secure`/
+  correct key → 303 to `/admin/disputes` (now `/admin/inbox`) with the `HttpOnly`/`Secure`/
   `SameSite=Strict` cookie expiring 8h out;
 - queue: an account created via signup filed three item reports through the
   public `POST /api/items/:id/report`; all three cards rendered newest-first
@@ -201,6 +207,9 @@ Executed end-to-end against a clean local environment (fresh database,
 - limits: repeated wrong logins returned 401 then 429 within the same hour
   while queue page reads kept returning 200 (separate buckets observed live);
 - reinstate over JSON returned the suspended item to `active`.
+
+The run above predates the single inbox layout; its layout-specific notes
+(cards) describe the earlier page.
 
 Re-test after any change to `src/routes.ts` admin sections or the reports
 state machine (`docs drift` rule: this document must describe the code that is
