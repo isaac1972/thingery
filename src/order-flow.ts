@@ -15,6 +15,7 @@ import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
+import { buyerProtectionBaseCents as buyerProtectionBase, buyerProtectionFeeCents as buyerProtectionFee } from "./fees.js";
 import { RateLimiter } from "./rate-limit.js";
 import { logSecurityEvent } from "./security-events.js";
 import { AddressSuggestedError, verifyOrderAddress, type ShippingVerificationRecord } from "./address-verification.js";
@@ -414,19 +415,33 @@ export async function createOrder(
     if (mode === "stripe") {
       const stripe = getStripe();
       if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
+      // D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2;
+      // spec docs/specs/buyer-protection-fee.md): computed ONCE here via the
+      // single-source constants module, persisted on the row in the same
+      // statement that records the checkout session, and rendered by the
+      // session as ONE extra line inside THIS charge. Quote mode: the base is
+      // item + label line (the buyer's item+shipping spend — shipping_price_
+      // cents is stored 0 there). Off_platform never reaches this branch and
+      // keeps the column default 0. R1: the payout base below is untouched —
+      // the fee never reaches seller net.
+      const buyerProtectionFeeCents = buyerProtectionFee(buyerProtectionBase(order));
       const session = await createCheckoutSession(
         {
           orderId: order.id,
           item: { title: row.title, currency: row.currency, price_cents: row.price_cents },
           shippingPriceCents: order.shipping_price_cents,
           labelQuoteAmountCents: labelQuoteAmountCents,
+          buyerProtectionFeeCents,
           expiresAt: deadline,
           baseUrl: (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, ""),
         },
         stripe,
       );
-      await db.query("UPDATE orders SET checkout_session_id = $2 WHERE id = $1", [order.id, session.id]);
-      order = { ...order, checkout_session_id: session.id };
+      await db.query(
+        "UPDATE orders SET checkout_session_id = $2, buyer_protection_fee_cents = $3 WHERE id = $1",
+        [order.id, session.id, buyerProtectionFeeCents],
+      );
+      order = { ...order, checkout_session_id: session.id, buyer_protection_fee_cents: buyerProtectionFeeCents };
       paymentUrl = session.url;
     }
 
@@ -495,6 +510,7 @@ export type OrderListEntry = Pick<
   | "id" | "item_id" | "buyer_id" | "status" | "payment_mode" | "price_cents" | "shipping_price_cents" | "currency"
   | "fulfillment" | "carrier" | "tracking_code" | "label_url" | "label_quote" | "payment_deadline" | "dispute_deadline"
   | "status_changed_at" | "created_at" | "updated_at" | "shipping_verification"
+  | "buyer_protection_fee_cents"
 > & { item_title: string };
 
 /**
@@ -519,7 +535,7 @@ export async function listOrdersForAccount(params: {
   const { rows } = await pool.query<OrderListEntry>(
     `SELECT o.id, o.item_id, o.buyer_id, o.status, o.payment_mode, o.price_cents, o.shipping_price_cents, o.currency,
             o.fulfillment, o.carrier, o.tracking_code, o.label_url, o.label_quote, o.payment_deadline, o.dispute_deadline,
-            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, i.title AS item_title
+            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, o.buyer_protection_fee_cents, i.title AS item_title
      FROM orders o JOIN items i ON i.id = o.item_id
      WHERE ${ROLE_PREDICATES[role]}
        AND ($2::text IS NULL OR o.status = $2)

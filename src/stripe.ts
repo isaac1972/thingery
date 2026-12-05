@@ -28,6 +28,7 @@ import type { ItemRow } from "./db.js";
 import { orderFlowConfig } from "./config.js";
 import { planOperatorAlert } from "./notify/operator.js";
 import { RateLimiter } from "./rate-limit.js";
+import { BUYER_PROTECTION_LINE_NAME } from "./fees.js";
 
 /** Per-seller mint throttle for get_payout_setup (THI-875, residual finding
  *  from the THI-871 security review): every call mints a single-use Stripe
@@ -82,17 +83,27 @@ export function setStripeForTests(fake: Stripe | null): void {
   client = fake;
 }
 
-/** The buyer's charge total (spec buyer-paid-shipping §3) — what Stripe must
- *  have taken for this order: item + flat shipping (0 in quote mode, where the
- *  label line replaces it) + the label-quote line when one exists. One helper
- *  everywhere a charge total is asserted or taken (webhook F5 acceptance,
- *  refunds) so the three can never drift. Integer cents end-to-end. */
+/** The buyer's charge total (spec buyer-paid-shipping §3; D3 fee
+ *  docs/specs/buyer-protection-fee.md) — what Stripe must have taken for this
+ *  order: item + flat shipping (0 in quote mode, where the label line replaces
+ *  it) + the label-quote line when one exists + the stored buyer-protection fee
+ *  line (0 on off_platform and pre-fee orders). One helper everywhere a charge
+ *  total is asserted or taken (webhook F5 acceptance, payout presentment and
+ *  settlement checks, refunds) so all of them can never drift. Integer cents
+ *  end-to-end; the fee is the STORED row value (src/fees.ts computes it once,
+ *  at creation), never a recompute. */
 export function chargeTotalCents(order: {
   price_cents: number;
   shipping_price_cents: number;
   label_quote?: { amount_cents: number } | null;
+  buyer_protection_fee_cents?: number | null;
 }): number {
-  return order.price_cents + order.shipping_price_cents + (order.label_quote?.amount_cents ?? 0);
+  return (
+    order.price_cents +
+    order.shipping_price_cents +
+    (order.label_quote?.amount_cents ?? 0) +
+    (order.buyer_protection_fee_cents ?? 0)
+  );
 }
 
 /** The seller's payout base (§3/§4): item + flat shipping. The label line is
@@ -111,6 +122,12 @@ export interface CheckoutSessionInput {
   item: Pick<ItemRow, "title" | "currency" | "price_cents">;
   shippingPriceCents: number; // orders snapshot; 0 → no shipping line (flat)
   labelQuoteAmountCents?: number; // quote-mode label line (§3); 0/undefined → none
+  /** D3 buyer-protection fee line (docs/specs/buyer-protection-fee.md): the
+   *  caller computes it ONCE via src/fees.ts and persists the same value on
+   *  the order row — this session renders exactly the stored amount as ONE
+   *  extra line inside THIS charge (never a second charge). 0 → no fee line
+   *  (off_platform never reaches here; 0 keeps pre-fee replay byte-identical). */
+  buyerProtectionFeeCents: number;
   expiresAt: Date; // payment deadline
   baseUrl: string;
 }
@@ -154,12 +171,33 @@ export async function createCheckoutSession(
       },
     });
   }
+  // D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2; spec
+  // docs/specs/buyer-protection-fee.md): ONE extra line inside this same
+  // charge — a second charge would add another Stripe fixed fee and read
+  // hostile at checkout. The line name renders from the single constants
+ // source (src/fees.ts); the amount is the value the caller persisted on
+  // the order row, so webhook validation (chargeTotalCents) and refunds
+  // derive from the same figure with no recomputation.
+  if (input.buyerProtectionFeeCents > 0) {
+    lineItems.push({
+      quantity: 1,
+      price_data: {
+        currency: input.item.currency.toLowerCase(),
+        unit_amount: input.buyerProtectionFeeCents,
+        product_data: { name: BUYER_PROTECTION_LINE_NAME },
+      },
+    });
+  }
   // Metadata (§3): the split is reconstructible from Stripe's side during
   // reconciliation — label_quote_amount_cents rides on both the Session and
   // the PaymentIntent (decimal string, Stripe metadata values are strings).
+  // Same pattern for the fee line (D3 reconciliation + drift auditing).
   const metadata: Record<string, string> = { order_id: input.orderId };
   if (input.labelQuoteAmountCents && input.labelQuoteAmountCents > 0) {
     metadata.label_quote_amount_cents = String(input.labelQuoteAmountCents);
+  }
+  if (input.buyerProtectionFeeCents > 0) {
+    metadata.buyer_protection_fee_cents = String(input.buyerProtectionFeeCents);
   }
   return stripe.checkout.sessions.create(
     {
@@ -212,6 +250,9 @@ export interface PayoutOrder {
   shipping_price_cents: number;
   currency: string;
   label_quote?: { amount_cents: number } | null;
+  /** D3 stored fee — present on full row callers; chargeTotalCents adds it to
+   *  the expected charge amount. The PAYOUT base (gross) never includes it. */
+  buyer_protection_fee_cents?: number | null;
 }
 
 /** Refund-settle shape: the label line and its two settlement states are
@@ -223,6 +264,9 @@ export interface RefundOrder {
   shipping_price_cents: number;
   label_quote?: { amount_cents: number; line_refund_id?: string } | null;
   label_purchase?: Record<string, unknown> | null;
+  /** D3 stored fee — the buyer gets it back on refunds (full-charge refund);
+   *  0/absent on off_platform and pre-fee orders. */
+  buyer_protection_fee_cents?: number | null;
 }
 
 /**
@@ -298,7 +342,8 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
   const presentment = order.currency.toLowerCase();
   // A1 presentment exactness (spec THI-2467 §7 step 5): the charge must be
   // this order's currency for this order's full total (item + shipping + the
-  // quote-mode label line). A dashboard manipulation or partial capture would
+  // quote-mode label line + the stored D3 buyer-protection fee line). A
+  // dashboard manipulation or partial capture would
   // silently skew the derived FX amount, so it fails closed before any
   // settlement math. (This generalizes the THI-375 R1 invariant from the
   // balance transaction to the charge itself — the balance transaction check
