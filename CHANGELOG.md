@@ -10,6 +10,20 @@ may change without a major version bump.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Orders with recorded tracking no longer stall when carrier tracker
+  registration fails.** A failed `record_tracking` tracker registration
+  (e.g. a Shippo HTTP 400) left the order with tracking stored but no
+  carrier tracker — no carrier events ever arrived, so the order sat in
+  `label_issued`/`in_transit` forever. A new bounded sweep retry registers
+  the tracker automatically: at most 3 attempts per tracking code (inline
+  + sweep combined), one per sweep pass (10-min cadence), every failure
+  still event-logged (`tracker_registration_failed`), success logged as
+  `tracker_registered`; a tracking correction (#23) opens a fresh budget.
+  `record_tracking` notes now join the failure and outcome sentences with
+  a proper separator instead of concatenating them directly.
+
 ## [0.3.0] - 2026-12-04
 
 ### Upgrading from 0.2.0
