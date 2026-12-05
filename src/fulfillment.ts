@@ -1,6 +1,6 @@
 // Fulfillment + dispute tools (spec THI-3 rev 2 §4.2/§5.2 + rev 3 §11.2; PR-5).
 //
-// record_tracking (#5/#23), confirm_payment (#24), confirm_receipt (#6/#13),
+// record_tracking (#5/#23), confirm_payment (#24), confirm_receipt (#6/#6c/#13),
 // open_dispute (#15), release_funds (#17/#17b), buy_shipping_label (#5b —
 // label-purchase spec). All state changes go through
 // the PR-2 transition core (src/orders.ts). Money only moves on
@@ -838,8 +838,9 @@ export async function confirmPayment(orderId: string, sellerId: string, note?: s
 
 /**
  * Buyer confirms receipt (#6 pickup: sold → delivered; #13 early confirm:
- * in_transit → delivered). Opens the dispute window (§4.4:
- * DISPUTE_WINDOW_HOURS, default 48h) in the same transition.
+ * in_transit → delivered; #6c label_issued → delivered — tracking recorded,
+ * carrier has not reported transit/delivery yet). Opens the dispute window
+ * (§4.4: DISPUTE_WINDOW_HOURS, default 48h) in the same transition.
  */
 export async function confirmReceipt(orderId: string, buyerId: string): Promise<OrderRow> {
   const order = await partyOrder(orderId, buyerId, "buyer");
