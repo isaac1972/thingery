@@ -61,7 +61,7 @@ export const sellerBalanceLimiter = new RateLimiter(30, 60 * 60_000);
  *  act — bump the pin, re-check the §5.3 webhook event list against the new
  *  spec version, re-run the test-mode rehearsal). Exported for the CI guard
  *  test asserting pin == installed SDK version. */
-export const STRIPE_API_VERSION = "2026-09-30.endive" satisfies Stripe.LatestApiVersion;
+export const STRIPE_API_VERSION = "2026-11-18.endive" satisfies Stripe.LatestApiVersion;
 
 let client: Stripe | null | undefined;
 
