@@ -15,6 +15,7 @@ import { envValue } from "./config.js";
 import crypto from "node:crypto";
 import {
   ProviderError,
+  TerminalProviderError,
   pickRate,
   type BoughtLabel,
   type ProviderAddress,
@@ -66,10 +67,13 @@ export async function createEasyPostTracker(
     body: JSON.stringify({ tracker: { tracking_code: trackingCode, carrier } }),
   });
   if (!res.ok) {
-    throw new Error(`easypost tracker registration failed: HTTP ${res.status}`);
+    // THI-2941: typed provider fault (message byte-identical to the plain-Error era) —
+    // ProviderError passes the transport boundary untouched.
+    throw new EasyPostError("tracker registration", res.status);
   }
   const tracker = (await res.json()) as { id?: string };
-  if (!tracker?.id) throw new Error("easypost tracker registration failed: no tracker id");
+  // THI-2941: typed fault (2xx with unusable payload — no single HTTP status applies, 0).
+  if (!tracker?.id) throw new ProviderError("easypost tracker registration failed: no tracker id", 0);
   return { id: tracker.id };
 }
 
@@ -321,7 +325,8 @@ export async function createEasyPostShipment(
     signal,
   );
   const id = typeof body.id === "string" ? body.id : undefined;
-  if (!id) throw new Error("easypost shipment creation failed: no shipment id");
+  // THI-2941: typed fault (2xx with unusable payload — status 0); quote path, no money at stake.
+  if (!id) throw new ProviderError("easypost shipment creation failed: no shipment id", 0);
   const rates = Array.isArray(body.rates)
     ? body.rates.map(parseRate).filter((r): r is EasyPostRate => r !== null)
     : [];
@@ -358,13 +363,17 @@ export async function buyEasyPostLabel(
   const trackerId = tracker && typeof tracker.id === "string" ? tracker.id : undefined;
   const trackingCode = typeof body.tracking_code === "string" ? body.tracking_code : undefined;
 
+  // THI-2941: outcome UNKNOWN (money possibly spent, payload unusable) —
+  // TerminalProviderError, NOT ProviderError: §5.3 re-quote must never engage
+  // on an unknown-outcome purchase (double-purchase guard).
   if (!rate || !labelUrl || !trackerId || !trackingCode) {
-    throw new Error("easypost label purchase failed: incomplete success payload");
+    throw new TerminalProviderError("easypost label purchase failed: incomplete success payload");
   }
   // https-only, same discipline as the stored label_url (F16): a non-https
   // label URL from the provider is refused rather than passed through.
+  // Label WAS bought — outcome-known-but-unusable, still terminal (above).
   if (!/^https:\/\//i.test(labelUrl)) {
-    throw new Error("easypost label purchase failed: label_url is not https");
+    throw new TerminalProviderError("easypost label purchase failed: label_url is not https");
   }
   return {
     shipmentId,

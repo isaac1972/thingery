@@ -61,6 +61,7 @@ import crypto from "node:crypto";
 import { envValue } from "./config.js";
 import {
   ProviderError,
+  TerminalProviderError,
   type BoughtLabel,
   type ProviderAddress,
   type ProviderShipmentInput,
@@ -367,7 +368,8 @@ export async function createShippoShipment(
     signal,
   );
   const id = typeof body.object_id === "string" ? body.object_id : undefined;
-  if (!id) throw new Error("shippo shipment creation failed: no shipment id");
+  // THI-2941: typed fault (2xx with unusable payload — status 0); quote path, no money at stake.
+  if (!id) throw new ProviderError("shippo shipment creation failed: no shipment id", 0);
   const rates = Array.isArray(body.rates)
     ? body.rates.map(parseRate).filter((r): r is ShippoRate => r !== null)
     : [];
@@ -407,7 +409,10 @@ export async function buyShippoLabel(
   const rate = parseRate(
     await shippoRequest("GET", `/rates/${encodeURIComponent(rateId)}`, undefined, opts, "rate lookup"),
   );
-  if (!rate) throw new Error("shippo label purchase failed: unreadable rate, nothing bought");
+  if (!rate)
+    // THI-2941: typed fault — the rate read happens BEFORE any purchase, so
+    // nothing was spent and §5.3 re-quote is safe (message unchanged).
+    throw new ProviderError("shippo label purchase failed: unreadable rate, nothing bought", 0);
 
   const body = await shippoPostJson(
     "/transactions",
@@ -432,16 +437,24 @@ export async function buyShippoLabel(
     throw new ProviderError("shippo label purchase failed: transaction status ERROR", 200, "transaction_error");
   }
   if (status !== "SUCCESS" || !labelUrl || !trackingCode) {
-    throw new Error(
+    // THI-2941: outcome UNKNOWN (money possibly spent) — TerminalProviderError,
+    // never a ProviderError (double-purchase guard, see the taxonomy above).
+    // `status` is provider-controlled body text: allowlist it to a short
+    // plain token (real Shippo statuses are uppercase words — VALIDATED,
+    // TRANSIT) so no arbitrary response text rides into a persisted/surfaced
+    // message.
+    const safeStatus = status && /^[A-Za-z0-9_. -]{1,32}$/.test(status) ? status : "unknown";
+    throw new TerminalProviderError(
       status === "SUCCESS"
         ? "shippo label purchase failed: incomplete success payload"
-        : `shippo label purchase failed: ${status ? `transaction status ${status}` : "incomplete success payload"}`,
+        : `shippo label purchase failed: ${status ? `transaction status ${safeStatus}` : "incomplete success payload"}`,
     );
   }
   // https-only, same discipline as the stored label_url (F16): a non-https
   // label URL from the provider is refused rather than passed through.
+  // Label WAS bought — outcome-known-but-unusable, still terminal (above).
   if (!/^https:\/\//i.test(labelUrl)) {
-    throw new Error("shippo label purchase failed: label_url is not https");
+    throw new TerminalProviderError("shippo label purchase failed: label_url is not https");
   }
   return {
     shipmentId,
@@ -485,9 +498,10 @@ export async function createShippoTracker(
   // The response is a TrackingStatus (carrier/tracking_number echo + status).
   // Only the object shape is asserted; nothing from it is stored (the id is
   // synthesized and the order already carries the code).
-  if (typeof body !== "object" || body === null) {
-    throw new Error("shippo tracker registration failed: malformed response");
-  }
+  if (typeof body !== "object" || body === null)
+    // THI-2941: typed fault (2xx with unusable payload — status 0); best-effort
+    // path, callers event-log err.message only.
+    throw new ProviderError("shippo tracker registration failed: malformed response", 0);
   return { id: shippoTrackerId(carrier, trackingCode) };
 }
 
