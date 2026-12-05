@@ -24,6 +24,25 @@ may change without a major version bump.
   `record_tracking` notes now join the failure and outcome sentences with
   a proper separator instead of concatenating them directly.
 
+- **Provider-adapter error text is now normalized before it can be stored
+  or surfaced.** Every shipping-provider call crosses a central error
+  boundary (`withBoundedProviderErrors`, applied in the provider registry):
+  typed provider faults (`ProviderError` — op name + HTTP status +
+  enum-ish provider code; `TerminalProviderError` — outcome-unknown
+  terminal faults) pass through unchanged, local deadline aborts keep
+  their contract, and any other throw is replaced by a bounded
+  `` `<provider id> <op> failed` `` message (original kept as `cause` for
+  server-side logs only). Raw adapter/network error text (request URLs,
+  Authorization fragments, response-body snippets) can therefore never
+  land in `order_events.reason` (e.g. `tracker_registration_failed`) or
+  seller-facing error messages, including from future provider adapters.
+  §5.3 label re-quote semantics are preserved exactly: re-quote still
+  engages only on typed, known-outcome provider refusals — outcome-unknown
+  faults stay terminal (double-purchase guard). Provider-controlled
+  transaction status text embedded in Shippo label-purchase errors is
+  allowlisted to a short token. No observable message string changes for
+  today's typed provider faults.
+
 ## [0.3.0] - 2026-12-04
 
 ### Upgrading from 0.2.0
