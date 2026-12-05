@@ -87,10 +87,14 @@ function installRouter(priorState: Record<string, unknown> | null) {
       }
       if (u.includes("/git/ref/heads/ops/watchdog-state")) return jsonResponse(true, { object: { sha: HEAD } });
       if (u.includes("/git/ref/heads/main")) return jsonResponse(true, { object: { sha: HEAD } });
-      if (u.includes("/workflows/deploy.yml/runs?branch=main&status=success")) {
+      if (u.includes("/workflows/deploy.yml/runs?branch=main&per_page=15")) {
+        // THI-2861: unfiltered listing; the client-side filter must skip the
+        // in-flight run (43) and the failed run (41) and pick run 42.
         return jsonResponse(true, {
           workflow_runs: [
+            { id: 43, head_sha: HEAD, event: "push", status: "in_progress", conclusion: null, run_started_at: "2026-12-01T00:00:00Z", html_url: "https://example/run/43" },
             { id: 42, head_sha: DEPLOYED_REAL, event: "push", status: "completed", conclusion: "success", run_started_at: "2026-11-30T00:00:00Z", html_url: "https://example/run/42" },
+            { id: 41, head_sha: DEPLOYED_REAL, event: "push", status: "completed", conclusion: "failure", run_started_at: "2026-11-29T00:00:00Z", html_url: "https://example/run/41" },
           ],
         });
       }
