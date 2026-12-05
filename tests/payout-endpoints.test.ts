@@ -297,6 +297,18 @@ describe.skipIf(!available)("SB-3 payout REST endpoints", () => {
     expect(stored.rows[0].stripe_account_id).toBeNull();
   });
 
+  it("account-session: a supported chosen country passes, an unknown one → 400; countries are listed", async () => {
+    const s = await mkSeller({ onboarded: false, credentialAuth: new Date() });
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const bad = await post("/api/payouts/account-session", { cookie: s.cookie }, { set: "activation", country: "ZZ" });
+    expect(bad.status).toBe(400);
+    expect((await bad.json()).code).toBe("country_not_supported");
+    const listed = await get("/api/payouts/countries");
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).countries).toContain("IT");
+  });
+
   it("account-session: schedule drift → 409 payout_schedule_not_manual", async () => {
     const s = await mkSeller({ onboarded: true });
     await db.query("UPDATE sellers SET last_credential_auth_at = now() WHERE id = $1", [s.id]);

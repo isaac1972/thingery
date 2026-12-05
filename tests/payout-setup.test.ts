@@ -11,6 +11,7 @@ import type Stripe from "stripe";
 import { afterEach, beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import {
   getOrCreateStripeAccount,
+  PayoutSetupCountryNotSupportedError,
   ensureTransferable,
   chargeTotalCents,
   payoutBaseCents,
@@ -277,12 +278,37 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     expect(r.isError).toBe(true);
     const body = JSON.parse(r.content![0].text!);
     expect(body.code).toBe("country_required");
-    expect(body.error).toMatch(/save_address/);
+    expect(body.error).toMatch(/with country/);
     expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
     const stored = await client.query<{ stripe_account_id: string | null }>(
       "SELECT stripe_account_id FROM sellers WHERE id = $1", [noCountryId],
     );
     expect(stored.rows[0].stripe_account_id).toBeNull();
+  });
+
+  it("chosen country creates the account when no address is saved; unsupported pick creates nothing", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_pick', 'pick', 'pick@t.dev')");
+    const pickId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_pick'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    await expect(getOrCreateStripeAccount(pickId, fake.client, "ZZ")).rejects.toThrow(PayoutSetupCountryNotSupportedError);
+    expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
+    await getOrCreateStripeAccount(pickId, fake.client, " it ");
+    const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
+    expect((create.arg as { identity: { country: string } }).identity.country).toBe("IT");
+  });
+
+  it("a saved address wins over the chosen country", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_both', 'both', 'both@t.dev')");
+    const bothId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_both'")).rows[0].id;
+    await saveAddress(bothId, "DE");
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    await getOrCreateStripeAccount(bothId, fake.client, "IT");
+    const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
+    expect((create.arg as { identity: { country: string } }).identity.country).toBe("DE");
   });
 
   it("THI-1681: seller's address country prefills the v2 account (default address first)", async () => {
