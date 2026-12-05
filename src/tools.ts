@@ -412,6 +412,9 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
   payment_deadline: Date | null; dispute_deadline: Date | null;
   status_changed_at: Date; created_at: Date; updated_at: Date; payment_url?: string | null;
   label_quote?: { amount_cents: number; currency: string; carrier: string; service: string } | null;
+  /** D3 stored fee (docs/specs/buyer-protection-fee.md); undefined on chat/
+   *  get_order view rows that predate it → rendered as 0. */
+  buyer_protection_fee_cents?: number | null;
 }) {
   // Explicit allowlist: a new orders column stays private until it is added
   // here on purpose. item_title and payment_url exist only on OrderView rows;
@@ -426,6 +429,11 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
     payment_mode: order.payment_mode,
     price_cents: order.price_cents,
     shipping_price_cents: order.shipping_price_cents,
+    // D3 buyer-protection fee (docs/specs/buyer-protection-fee.md): the stored
+    // per-order fee line (0 = none: off_platform, pickup-with-no-fee edge, and
+    // pre-fee orders). The amounts behind it live only in src/fees.ts — never
+    // restated here.
+    buyer_protection_fee_cents: order.buyer_protection_fee_cents ?? 0,
     currency: order.currency,
     fulfillment: order.fulfillment,
     carrier: order.carrier,
@@ -451,9 +459,14 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
           amount_cents: order.shipping_price_cents,
           currency: order.currency,
         },
-    // What the buyer is charged (§9): flat price+shipping; quote mode
-    // price+label (shipping_price_cents is stored 0 there).
-    total_price_cents: order.price_cents + order.shipping_price_cents + (order.label_quote?.amount_cents ?? 0),
+    // What the buyer is charged (§9 + D3): flat price+shipping, quote mode
+    // price+label (shipping_price_cents is stored 0 there), plus the stored
+    // buyer-protection fee line — the amount Stripe actually took.
+    total_price_cents:
+      order.price_cents +
+      order.shipping_price_cents +
+      (order.label_quote?.amount_cents ?? 0) +
+      (order.buyer_protection_fee_cents ?? 0),
   };
 }
 /** THI-360 PR 2 (spec rev 2): buyer-intent payload for tool output — id,
@@ -1947,7 +1960,9 @@ export function registerTools(
         "(the check outcome). The result's total_price_cents is what the buyer pays — flat shipping is the listing's " +
         "shipping_price_cents; on shipping-quote mode (see the result's `shipping` block, " +
         "mode 'label_quote') it is the carrier label amount quoted for this order, shown " +
-        "as its own Shipping line in Stripe Checkout. On off_platform " +
+        "as its own Shipping line in Stripe Checkout. Stripe orders also carry " +
+        "buyer_protection_fee_cents — one extra 'Buyer protection' line in the same " +
+        "Checkout charge (0 on off_platform); tell the buyer the total before they pay. On off_platform " +
         "orders the seller cannot see the address until you agree with share_shipping_address " +
         "after they confirm payment. Requires authentication (buyer account).",
       inputSchema: {

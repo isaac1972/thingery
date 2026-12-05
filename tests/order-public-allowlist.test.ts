@@ -37,6 +37,9 @@ const orderRow = {
   payment_mode: "stripe",
   price_cents: 12500,
   shipping_price_cents: 500,
+  // D3 stored fee (docs/specs/buyer-protection-fee.md): quote-mode mint base
+  // 12500 + 733 → round_to_cent(2% × 13233) + €0.40 = 265 + 40 = 305.
+  buyer_protection_fee_cents: 305,
   currency: "EUR",
   fulfillment: "shipping",
   shipping_address: { name: "Buyer", line1: "Via Test 1", city: "Milan", postal_code: "20121", country: "IT" },
@@ -76,6 +79,7 @@ const PRIVATE_FIELDS = [
 
 const ROW_FIELDS = [
   "id", "item_id", "status", "payment_mode", "price_cents", "shipping_price_cents",
+  "buyer_protection_fee_cents",
   "total_price_cents", "shipping", "currency", "fulfillment", "carrier", "tracking_code", "label_url",
   "payment_deadline", "dispute_deadline", "status_changed_at", "created_at", "updated_at",
 ];
@@ -145,7 +149,8 @@ describe("order tools expose an explicit allowlist of fields", () => {
       payment_mode: "stripe",
       price_cents: 12500,
       shipping_price_cents: 500,
-      total_price_cents: 13733, // price + flat + label (fixture carries both to prove the math)
+      buyer_protection_fee_cents: 305,
+      total_price_cents: 14038, // price 12500 + flat 500 + label 733 + stored fee 305 (fixture carries all to prove the math)
       currency: "EUR",
       fulfillment: "shipping",
       carrier: "DHL",
