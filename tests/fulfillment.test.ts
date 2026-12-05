@@ -1469,4 +1469,46 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     const evt = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type IN ('tracker_registration_failed','tracker_registered')", [order.id]);
     expect(evt.rowCount).toBe(0);
   });
+
+  // --- THI-2941 (Security, PR #548 follow-up): provider-adapter error text
+  // must never reach order_events.reason verbatim. A raw network-layer throw
+  // (fetch TypeError) can embed the request URL and Authorization fragments —
+  // the transport boundary (withBoundedProviderErrors, src/shipping/registry.ts)
+  // normalizes ANY adapter throw to the canonical `${id} ${op} failed` shape
+  // before both persistence sites (record_tracking inline + sweep rule 12)
+  // store `(err as Error).message`. Regression: fails against pre-THI-2941
+  // code, where the raw TypeError message was persisted as-is.
+  it("THI-2941: raw adapter/network error text never reaches order_events.reason (inline + sweep rule 12)", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new TypeError("fetch failed: POST https://api.easypost.com/v2/trackers Authorization: Basic EZTK_SECRET_POISON");
+    }) as typeof fetch;
+    try {
+      const stored = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "SAN1" });
+      expect(stored.order.tracker_id).toBeNull(); // degraded as before — only the reason text changed
+      const q = () =>
+        db.query<{ reason: string; payload: Record<string, unknown> }>(
+          "SELECT reason, payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' ORDER BY created_at",
+          [order.id],
+        );
+      let evts = await q();
+      expect(evts.rowCount).toBe(1);
+      expect(evts.rows[0].reason).toBe("easypost register_tracker failed");
+      expect(evts.rows[0].reason).not.toContain("easypost.com");
+      expect(evts.rows[0].reason).not.toContain("EZTK_SECRET_POISON");
+      expect(evts.rows[0].payload).toMatchObject({ carrier: "UPS", tracking_code: "SAN1", source: "record_tracking" });
+
+      await runSweeps(); // rule 12 retries through the same boundary
+      evts = await q();
+      expect(evts.rowCount).toBe(2);
+      expect(evts.rows[1].reason).toBe("easypost register_tracker failed");
+      expect(evts.rows[1].reason).not.toContain("EZTK_SECRET_POISON");
+      expect(evts.rows[1].payload).toMatchObject({ tracking_code: "SAN1", attempt: 2, source: "sweep" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });
