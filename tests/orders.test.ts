@@ -116,6 +116,23 @@ describe("payment-mode splits (rev 3 §11.2)", () => {
       expect(transitionsFrom("sold", mode).find((t) => t.trigger === "label_purchased")?.actors).toEqual(["seller"]);
     }
   });
+
+  // #6c (THI-2908 F1, Security THI-2921 C2): buyer confirm_receipt from
+  // label_issued — legality matrix. confirm_receipt stays legal from sold
+  // (#6 pickup) and in_transit (#13); label_issued is the new third origin.
+  it("confirm_receipt #6c: buyer-only, label_issued → delivered, both payment modes, nowhere else", () => {
+    const t6c = TRANSITIONS.find((t) => t.id === "6c");
+    expect(t6c).toEqual({ id: "6c", from: ["label_issued"], to: "delivered", trigger: "confirm_receipt", actors: ["buyer"] });
+    for (const mode of ["stripe", "off_platform"] as const) {
+      expect(transitionsFrom("label_issued", mode).find((t) => t.trigger === "confirm_receipt")?.to).toBe("delivered");
+      expect(transitionsFrom("label_issued", mode).find((t) => t.trigger === "confirm_receipt")?.actors).toEqual(["buyer"]);
+      for (const s of ORDER_STATUSES) {
+        if (s !== "sold" && s !== "label_issued" && s !== "in_transit") {
+          expect(transitionsFrom(s, mode).map((x) => x.trigger), `${s}/${mode}`).not.toContain("confirm_receipt");
+        }
+      }
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
