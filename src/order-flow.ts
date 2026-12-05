@@ -539,6 +539,29 @@ export function shippingAddressForSeller(
   return order.shipping_address;
 }
 
+/** What a buyer-paid label will be bought with: the parcel and the seller's own address, both as
+ *  stored on the quote. Seller only, while the label can still be bought. The quote's sender email
+ *  and the buyer's destination are never part of it. */
+export function labelBasisForSeller(
+  order: Pick<OrderRow, "seller_id" | "status" | "label_quote">,
+  viewerId: string,
+) {
+  if (order.seller_id !== viewerId || order.status !== "sold" || !order.label_quote) return null;
+  const { origin, weight_grams, dimensions_mm } = order.label_quote;
+  return {
+    from_address: {
+      name: origin.name,
+      line1: origin.line1,
+      ...(origin.line2 ? { line2: origin.line2 } : {}),
+      city: origin.city,
+      postal_code: origin.postal_code,
+      country: origin.country,
+    },
+    weight_grams,
+    dimensions_mm,
+  };
+}
+
 // Stripe verifies payment before an order reaches sold. Off-platform, sold only
 // records the seller's own claim (#24), so it cannot be what releases the address.
 function needsBuyerAddressConsent(order: Pick<OrderRow, "payment_mode">): boolean {
