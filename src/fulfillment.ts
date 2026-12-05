@@ -54,6 +54,15 @@ async function partyOrder(orderId: string, actorId: string, mustBe: "buyer" | "s
   return order;
 }
 
+/** Joins server-constructed note sentences with a single-space separator
+ *  (THI-2914: failure + outcome sentences used to concatenate directly,
+ *  producing "…call.Tracking recorded."). Parts are server constants only —
+ *  no user-controlled text ever flows into notes (Security C4). */
+function joinNotes(...parts: Array<string | undefined>): string | undefined {
+  const joined = parts.filter((p): p is string => Boolean(p)).join(" ").trim();
+  return joined || undefined;
+}
+
 function rethrow(err: unknown): never {
   if (err instanceof IllegalTransitionError) {
     throw new OrderFlowError("invalid_transition", err.message);
@@ -130,10 +139,13 @@ export async function recordTracking(
       trackerRegistered = true;
     }
   } catch (err) {
+    // THI-2914: the payload carries carrier + tracking_code + source so the
+    // sweep retry rule (rule 12) can count attempts per tracking code.
+    // Parameterized JSONB stays the only carrier/tracking channel.
     await pool.query(
       `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
        VALUES ($1, 'tracker_registration_failed', 'system', NULL, $2, $3::jsonb)`,
-      [orderId, (err as Error).message, JSON.stringify({ carrier: input.carrier })],
+      [orderId, (err as Error).message, JSON.stringify({ carrier: input.carrier, tracking_code: input.trackingCode, source: "record_tracking" })],
     );
     note = "Tracking stored, but carrier tracker registration failed — retry with a corrected record_tracking call.";
   }
@@ -191,14 +203,14 @@ export async function recordTracking(
         return {
           order: next,
           trackerRegistered,
-          note: `${note ?? ""}Tracking recorded. The buyer's unused shipping line (€${(order.label_quote.amount_cents / 100).toFixed(2)}) was refunded.`.trim(),
+          note: joinNotes(note, `Tracking recorded. The buyer's unused shipping line (€${(order.label_quote.amount_cents / 100).toFixed(2)}) was refunded.`),
         };
       } catch (err) {
         console.error(`[record_tracking] label line refund failed for order ${order.id} (sweep will retry):`, err);
         return {
           order: next,
           trackerRegistered,
-          note: `${note ?? ""}Tracking recorded. The buyer's unused shipping-line refund is pending and will be retried automatically.`.trim(),
+          note: joinNotes(note, "Tracking recorded. The buyer's unused shipping-line refund is pending and will be retried automatically."),
         };
       }
     }

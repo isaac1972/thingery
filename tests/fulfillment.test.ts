@@ -12,7 +12,7 @@ import { setStripeForTests } from "../src/stripe.js";
 import { applyTransition } from "../src/orders.js";
 import { createOrder, shareShippingAddress } from "../src/order-flow.js";
 import { OrderFlowError, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds, buyShippingLabel, MAX_LABELS_PER_SELLER_PER_DAY } from "../src/fulfillment.js";
-import { runSweeps } from "../src/orders-sweep.js";
+import { runSweeps, MAX_TRACKER_REGISTRATION_ATTEMPTS } from "../src/orders-sweep.js";
 import { registerTools } from "../src/tools.js";
 import { pool } from "../src/db.js";
 import { processStripeEvent } from "../src/webhooks-stripe.js";
@@ -1358,5 +1358,115 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     // Second pass: nothing left to do (dedupe by durable state).
     const again = await runSweeps();
     expect(again["10-label-line-refund"].acted).toBe(0);
+  });
+
+  // --- THI-2914 (fix F3, Security C4): bounded tracker-registration retry
+  // (sweep rule 12) + note separator. The live failure: Shippo /tracks HTTP
+  // 400 left tracking recorded with no tracker — no carrier events, so the
+  // order stalls in label_issued forever.
+
+  it("THI-2914 sweep rule 12: retries a failed tracker registration — tracker stored + tracker_registered event", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false, status: 500 })) as typeof fetch; // inline attempt 1 fails
+    const first = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "RT1" });
+    expect(first.order.tracker_id).toBeNull();
+    globalThis.fetch = (async () => ({ ok: true, json: async () => ({ id: "trk_retry" }) })) as typeof fetch;
+    try {
+      const report = await runSweeps();
+      expect(report["12-tracker-retry"].acted).toBe(1);
+      const row = await db.query<{ tracker_id: string | null; status: string }>("SELECT tracker_id, status FROM orders WHERE id = $1", [order.id]);
+      expect(row.rows[0].tracker_id).toBe("trk_retry");
+      expect(row.rows[0].status).toBe("label_issued"); // no state change
+      const evt = await db.query("SELECT payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registered'", [order.id]);
+      expect(evt.rowCount).toBe(1);
+      expect(evt.rows[0].payload).toEqual({ carrier: "UPS", tracking_code: "RT1" });
+      // Second pass: durable state (tracker_id set) — never re-selected.
+      expect((await runSweeps())["12-tracker-retry"].acted).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it(`THI-2914: tracker-registration attempts are capped at ${MAX_TRACKER_REGISTRATION_ATTEMPTS} per tracking code (inline + sweep combined)`, async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls += 1; return { ok: false, status: 400 }; }) as typeof fetch;
+    try {
+      await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "BND1" }); // attempt 1 (inline)
+      await runSweeps(); // attempt 2
+      await runSweeps(); // attempt 3 — budget reached
+      const afterBudget = calls;
+      expect(afterBudget).toBe(3);
+      await runSweeps(); // bound: no further provider calls, ever
+      await runSweeps();
+      expect(calls).toBe(afterBudget);
+      const evt = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed'", [order.id]);
+      expect(evt.rows[0].c).toBe(MAX_TRACKER_REGISTRATION_ATTEMPTS);
+      const last = await db.query("SELECT payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' ORDER BY created_at DESC LIMIT 1", [order.id]);
+      expect(last.rows[0].payload).toMatchObject({ tracking_code: "BND1", attempt: 3, source: "sweep" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914: a #23 correction to a new tracking code opens a fresh retry budget", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls += 1; return { ok: false, status: 400 }; }) as typeof fetch;
+    try {
+      await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "OLD1" }); // OLD1 attempt 1
+      await runSweeps(); // OLD1 attempt 2
+      await runSweeps(); // OLD1 attempt 3 — OLD1 exhausted
+      const exhausted = calls;
+      await runSweeps();
+      expect(calls).toBe(exhausted);
+      const corrected = await recordTracking(order.id, sellerId, { carrier: "GLS", trackingCode: "NEW2" }); // NEW2 attempt 1 (inline, #23 correction)
+      expect(corrected.order.tracking_code).toBe("NEW2");
+      expect(corrected.order.tracker_id).toBeNull();
+      await runSweeps(); // NEW2 attempt 2 — fresh budget, provider is called again
+      expect(calls).toBe(exhausted + 2); // correction + one sweep retry
+      const old1 = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' AND payload->>'tracking_code' = 'OLD1'", [order.id]);
+      const new2 = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' AND payload->>'tracking_code' = 'NEW2'", [order.id]);
+      expect(old1.rows[0].c).toBe(3);
+      expect(new2.rows[0].c).toBe(2);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914: the record_tracking note joins failure + outcome sentences with a separator (server-constructed strings only)", async () => {
+    const order = await seedQuoteModeSoldOrder();
+    const { client } = stripeWithRefunds();
+    setStripeForTests(client);
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false, status: 400 })) as typeof fetch;
+    try {
+      const result = await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "SEP1" });
+      expect(result.note).toContain("retry with a corrected record_tracking call. Tracking recorded.");
+      expect(result.note).not.toContain("call.Tracking");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914 sweep rule 12: degraded (no provider key) — rule opens its bucket, no attempts, no events", async () => {
+    const order = await seedOrder(); // no EASYPOST_API_KEY: record_tracking stores without automation
+    await confirmPayment(order.id, sellerId);
+    const stored = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "DG1" });
+    expect(stored.order.tracker_id).toBeNull();
+    const report = await runSweeps();
+    expect(report["12-tracker-retry"]).toEqual({ acted: 0, skipped: 0, errored: 0 });
+    const evt = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type IN ('tracker_registration_failed','tracker_registered')", [order.id]);
+    expect(evt.rowCount).toBe(0);
   });
 });
