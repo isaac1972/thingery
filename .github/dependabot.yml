@@ -10,6 +10,24 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+  # Illustrative integration manifests are covered EXPLICITLY, not via
+  # `directories: "**"`: a glob silently sweeps every future manifest in the
+  # tree (scratch/docs manifests included), while an explicit entry keeps the
+  # covered set deterministic and reviewable. This manifest is intentionally
+  # lockfile-less — Dependabot bumps the declared ranges directly, and GHSA
+  # alerts still fire via the dependency graph. `insecure-external-code-execution`
+  # stays at its default (denied): an update requiring arbitrary install-script
+  # execution fails the PR instead of running code.
+  - package-ecosystem: npm
+    directory: "/examples/integrations/langchain"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

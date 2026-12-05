@@ -32,7 +32,7 @@ import {
 import { CountryCodeError, isIsoCountryCode, normalizeCountryCode } from "./countries.js";
 import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
 import { orderFlowConfig } from "./config.js";
-import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
+import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, labelBasisForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
 import { ORDER_STATUSES, type OrderStatus } from "./orders.js";
 import { getSellerSummary, SellerNotFoundError, SELLER_LISTINGS_MAX_LIMIT, SELLER_LISTINGS_MAX_OFFSET } from "./sellers.js";
 import { listSellerReviews, ReviewError } from "./reviews.js";
@@ -2061,7 +2061,9 @@ export function registerTools(
         "tracking, deadlines. Requires authentication; only order parties can see it. " +
         "The seller of a shipped order also gets shipping_address while the order is sold or " +
         "label_issued, and on off_platform orders only after the buyer agreed through " +
-        "share_shipping_address; it is omitted for buyers and in every other state. Off_platform " +
+        "share_shipping_address; it is omitted for buyers and in every other state. While a sold order " +
+        "has a buyer-paid label to buy, the seller also gets label_basis: the from_address, weight_grams " +
+        "and dimensions_mm that buy_shipping_label will use, fixed when the buyer ordered. Off_platform " +
         "shipped orders carry shipping_address_consent, telling each party whether that agreement " +
         "is awaited or granted. Orders also carry shipping_verification (order-time carrier address " +
         "check): status and checked_at for both parties; a kept suggestion is visible to the buyer " +
@@ -2077,9 +2079,11 @@ export function registerTools(
       const shippingAddress = shippingAddressForSeller(order, seller.id);
       const consent = shippingAddressConsent(order, seller.id);
       const verification = shippingVerificationFor(order, seller.id, "order");
+      const labelBasis = labelBasisForSeller(order, seller.id);
       return ok({
         order: {
           ...orderToPublic(order),
+          ...(labelBasis ? { label_basis: labelBasis } : {}),
           ...(shippingAddress ? { shipping_address: shippingAddress } : {}),
           ...(consent ? { shipping_address_consent: consent } : {}),
           ...(verification ? { shipping_verification: verification } : {}),
@@ -2530,8 +2534,9 @@ export function registerTools(
       },
       description:
         "Buyer confirms receiving the purchased item: the order moves to delivered and the dispute window " +
-        "opens (48h default). For local pickup this is the delivery step; for shipped items it is " +
-        "an early confirm (carriers usually report delivery automatically).",
+        "opens (48h default). For local pickup this is the delivery step; for shipped items it is legal " +
+        "once the seller has recorded tracking (order is label_issued, before the carrier reports transit) " +
+        "and while in_transit — an early confirm (carriers usually report delivery automatically).",
       inputSchema: { order_id: z.string().uuid() },
     },
     async (args) => {

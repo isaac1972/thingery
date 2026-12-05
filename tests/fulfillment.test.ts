@@ -9,7 +9,7 @@ import type Stripe from "stripe";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setStripeForTests } from "../src/stripe.js";
-import { applyTransition } from "../src/orders.js";
+import { applyTransition, IllegalTransitionError } from "../src/orders.js";
 import { createOrder, shareShippingAddress } from "../src/order-flow.js";
 import { OrderFlowError, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds, buyShippingLabel, MAX_LABELS_PER_SELLER_PER_DAY } from "../src/fulfillment.js";
 import { runSweeps } from "../src/orders-sweep.js";
@@ -284,6 +284,86 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
 
     const outsider = await confirmReceipt(order.id, sellerId).catch((e: unknown) => e as OrderFlowError); // seller is not the buyer
     expect((outsider as OrderFlowError).code).toBe("not_found");
+  });
+
+  // -----------------------------------------------------------------------
+  // #6c (THI-2908 F1, Security THI-2921 condition C2 merge-gate tests):
+  // buyer confirm_receipt from label_issued → delivered. Mirror of #13 —
+  // same 48h window, both payment modes, payout math unchanged, no bespoke
+  // path (confirmReceipt's existing sold+shipping refusal still gates).
+  // -----------------------------------------------------------------------
+
+  it("#6c: confirm_receipt from label_issued → delivered, 48h window (stripe)", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6A" });
+    const delivered = await confirmReceipt(order.id, buyerId);
+    expect(delivered.status).toBe("delivered");
+    expect(delivered.dispute_deadline).not.toBeNull();
+    const hours = (new Date(delivered.dispute_deadline!).getTime() - Date.now()) / 3600_000;
+    expect(hours).toBeGreaterThan(47);
+    expect(hours).toBeLessThan(49);
+  });
+
+  it("#6c: confirm_receipt from label_issued → delivered, 48h window (off_platform)", async () => {
+    const order = await seedOrder({ mode: "off_platform" });
+    await confirmPayment(order.id, sellerId, "cash");
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6B" });
+    const delivered = await confirmReceipt(order.id, buyerId);
+    expect(delivered.status).toBe("delivered");
+    expect(delivered.dispute_deadline).not.toBeNull();
+    const hours = (new Date(delivered.dispute_deadline!).getTime() - Date.now()) / 3600_000;
+    expect(hours).toBeGreaterThan(47);
+    expect(hours).toBeLessThan(49);
+  });
+
+  it("#6c guards: sold+shipping still refused (fulfillment_mismatch); carrier event after the confirm is an illegal loser", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    const early = await confirmReceipt(order.id, buyerId).catch((e: unknown) => e as OrderFlowError);
+    expect((early as OrderFlowError).code).toBe("fulfillment_mismatch"); // preserved verbatim
+
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6C" });
+    await confirmReceipt(order.id, buyerId); // #6c → delivered
+    // A carrier_update that lost the race to the buyer's #6c confirm is an
+    // illegal loser: delivered has no carrier_update exit, the CAS refuses.
+    const loser = await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt_late" } }).catch((e: unknown) => e);
+    expect(loser).toBeInstanceOf(IllegalTransitionError);
+    const status = await db.query<{ status: string }>("SELECT status FROM orders WHERE id = $1", [order.id]);
+    expect(status.rows[0].status).toBe("delivered");
+  });
+
+  it("#6c payout math: quote-mode delivered → price-only transfer; flat-mode → price+shipping", async () => {
+    // Quote mode (§3): shipping_price_cents stored 0 at create, the label line
+    // lives in label_quote. The fake charge carries the buyer's real total
+    // (10000 item + 500 label line = 10500); the seller's transfer must be
+    // price-only (10000) — the label line is the buyer's money, never the
+    // seller's (payoutBaseCents excludes it by construction).
+    const quote = await seedOrder({ mode: "stripe", onboarded: true });
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    await applyTransition({ orderId: quote.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await db.query("UPDATE orders SET shipping_price_cents = 0, label_quote = $2::jsonb WHERE id = $1", [
+      quote.id,
+      JSON.stringify({ shipment_id: "shp_6c", rate_id: "rate_6c", carrier: "DHLExpress", service: "ExpressWorldwide", amount_cents: 500, currency: "EUR" }),
+    ]);
+    await recordTracking(quote.id, sellerId, { carrier: "DHL", trackingCode: "T6D" });
+    await confirmReceipt(quote.id, buyerId); // #6c → delivered
+    const r1 = await releaseFunds(quote.id, buyerId);
+    expect(r1.order.status).toBe("payout_pending");
+    expect(calls).toEqual([`transfers.create:payout:${quote.id}:10000`]);
+
+    // Flat mode: shipping_price_cents stays 500 → payout = price + shipping.
+    setStripeForTests(null);
+    const flat = await seedOrder({ mode: "stripe", onboarded: true });
+    const flatFake = fakeStripe();
+    setStripeForTests(flatFake.client);
+    await applyTransition({ orderId: flat.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await recordTracking(flat.id, sellerId, { carrier: "DHL", trackingCode: "T6E" });
+    await confirmReceipt(flat.id, buyerId); // #6c → delivered
+    const r2 = await releaseFunds(flat.id, buyerId);
+    expect(r2.order.status).toBe("payout_pending");
+    expect(flatFake.calls).toEqual([`transfers.create:payout:${flat.id}:10500`]);
   });
 
   it("open_dispute: within window → disputed; after window → dispute_window_closed", async () => {
