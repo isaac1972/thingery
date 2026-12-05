@@ -15,7 +15,7 @@ const HEAD = "a12abc9e34bc7ca7f5e19947718f7473886ba05a";
 const OLDER = "1111111111111111111111111111111111111111";
 
 const botApproval = (body, overrides = {}) => ({
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   state: "APPROVED",
   submitted_at: "2026-12-04T02:08:27Z",
   body,

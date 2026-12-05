@@ -74,7 +74,7 @@ const incidentHumanReview = {
 
 const incidentBotReview = {
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: "2026-12-01T15:16:20Z",
   commit_id: TIP, // repainted
   body: `Approved. Head ${OLD_SHA.slice(0, 12)} pinned. Verdict: THI-2287 @ 2026-12-01T15:10:00Z`, // pins the OLD head
@@ -90,7 +90,7 @@ const freshHumanReview = {
 
 const freshBotReview = {
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: "2026-12-01T16:50:00Z",
   commit_id: TIP,
   body: `Approved. Head ${TIP_12} pinned. Verdict: THI-2287 @ 2026-12-01T16:45:00Z`,
@@ -378,13 +378,13 @@ describe("headCoverageViolation — v2 grammar counts as coverage in the v2 wind
 
   it("v1 (default): a bare 12-hex token without the `head` keyword does NOT count as coverage", () => {
     const pr = mergedPr({ merged_at: merged });
-    const bot = { state: "APPROVED", user: { login: "thingery-review-bot" }, submitted_at: merged, body: `ok ${TIP_12}` };
+    const bot = { state: "APPROVED", user: { login: "thingery-review-machine" }, submitted_at: merged, body: `ok ${TIP_12}` };
     expect(headCoverageViolation(pr, [bot])).not.toBeNull();
   });
 
   it("v2 window: the same bare token DOES count as coverage (no contradiction with v2ApprovalVerdict)", () => {
     const pr = mergedPr({ merged_at: merged });
-    const bot = { state: "APPROVED", user: { login: "thingery-review-bot" }, submitted_at: merged, body: `ok ${TIP_12}` };
+    const bot = { state: "APPROVED", user: { login: "thingery-review-machine" }, submitted_at: merged, body: `ok ${TIP_12}` };
     expect(headCoverageViolation(pr, [bot], true)).toBeNull();
     // unpinned bots still flag in the v2 window
     expect(headCoverageViolation(pr, [{ ...bot, body: "LGTM" }], true)).not.toBeNull();

@@ -6,12 +6,12 @@
     "url": "https://github.com/thingery/thingery",
     "source": "github"
   },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "thingery",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "transport": {
         "type": "stdio"
       },
@@ -32,7 +32,7 @@
     {
       "registryType": "npm",
       "identifier": "thingery",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "transport": {
         "type": "streamable-http",
         "url": "https://thingery.dev/mcp"

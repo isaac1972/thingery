@@ -63,7 +63,6 @@ export function renderDigest(p: {
     tag: p.frequency === "daily" ? "Daily digest" : "Weekly digest",
     tone: "info",
     heading: "Since your last digest.",
-    paragraph: "Here is what happened on Thingery since your last digest.",
     origin,
     digestRows: [
       ...p.items.map((it) => ({ title: it.itemTitle ?? it.eventType, url: it.url })),
@@ -108,15 +107,36 @@ const COLORS = {
   problem: "#A84A00",
 } as const;
 
+// Single-quoted family names: these are interpolated into double-quoted
+// style attributes, where a double quote would cut the declaration short.
 const FONTS = {
-  display: `"Bricolage Grotesque","Arial Black",Arial,sans-serif`,
-  body: `"Schibsted Grotesk",Helvetica,Arial,sans-serif`,
-  mono: `"Martian Mono",Menlo,Consolas,monospace`,
+  display: `'Bricolage Grotesque','Arial Black',Arial,sans-serif`,
+  body: `'Schibsted Grotesk',Helvetica,Arial,sans-serif`,
+  mono: `'Martian Mono',Menlo,Consolas,monospace`,
 } as const;
 
-/** Hosted Thread-mark PNG (public/assets/email-logo.png), 128×128, ink,
+/** Hosted Thread-mark PNG (public/assets/email-logo.png), 128×128, ink on a yellow
+ *  tile so it reads on light and dark backgrounds,
  *  displayed at the 30px lockup size (retina-sharp, one image per email). */
 const LOGO_PATH = "/assets/email-logo.png";
+
+/** Dark mode (approved boards, 2026-12-04). Classes override the light inline
+ *  styles where the client honours the query; yellow keeps ink text in both
+ *  modes. Clients that recolour mail on their own ignore this. */
+const DARK_RULES: Record<string, string> = {
+  page: "background-color:#14151A !important",
+  ink: "color:#F6F6F3 !important",
+  muted: "color:#C3C5CB !important",
+  panel: "background-color:#22242B !important",
+  line: "border-top-color:#373A44 !important",
+  rule: "border-top-color:#F6F6F3 !important",
+  info: "background-color:#7E8BFF !important;color:#14151A !important",
+  problem: "background-color:#FFA366 !important;color:#14151A !important",
+};
+
+const DARK_CSS = `@media (prefers-color-scheme:dark){${Object.entries(DARK_RULES)
+  .map(([name, rule]) => `.th-${name}{${rule}}`)
+  .join("")}}`;
 
 function safeOrigin(url: string): string {
   try {
@@ -149,7 +169,7 @@ interface EmailLayout {
   tag: string;
   tone: TagTone;
   heading: string;
-  paragraph: string;
+  paragraph?: string;
   /** Deployment base (absolute URL) — logo, and relative links when no
    *  deep link exists. Empty = no logo/CTA can be built. */
   origin: string;
@@ -166,137 +186,160 @@ interface EmailLayout {
   footerLinks?: Array<{ label: string; url: string }>;
 }
 
+function bodyText(size: number, color: string): string {
+  return `margin:0;font-family:${FONTS.body};font-size:${size}px;line-height:1.5;color:${color}`;
+}
+
+function fullWidthTable(cells: string, style = "", className = ""): string {
+  const attributes = `${className ? ` class="${className}"` : ""}${style ? ` style="${style}"` : ""}`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"${attributes}>${cells}</table>`;
+}
+
+function headerBlock(origin: string): string {
+  const logo = origin
+    ? `<img src="${escapeHtml(`${origin}${LOGO_PATH}`)}" width="30" height="30" alt="Thingery" style="display:block;border:0;width:30px;height:30px">`
+    : `<span style="display:inline-block;width:30px;height:30px">&nbsp;</span>`;
+  return (
+    `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
+    `<td style="padding:0 8px 0 0;vertical-align:middle">${logo}</td>` +
+    `<td class="th-ink" style="vertical-align:middle;font-family:${FONTS.display};font-size:24px;font-weight:800;letter-spacing:-0.04em;color:${COLORS.ink}">thingery</td>` +
+    `</tr></table>`
+  );
+}
+
+function tagBlock(tag: string, tone: TagTone): string {
+  const { bg, fg } = TAG_TONES[tone];
+  return (
+    `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
+    `<td class="th-${tone}" bgcolor="${bg}" style="background-color:${bg};padding:9px 14px;font-family:${FONTS.mono};font-size:12px;font-weight:700;color:${fg}">${escapeHtml(tag)}</td>` +
+    `</tr></table>`
+  );
+}
+
+function factsPanel(title?: string, amount?: string, facts: PanelRow[] = []): string {
+  const rows = [
+    ...(title !== undefined
+      ? [`<tr><td colspan="2" class="th-ink" style="padding:16px 16px 0;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(title)}</td></tr>`]
+      : []),
+    ...(amount !== undefined
+      ? [`<tr><td colspan="2" class="th-ink" style="padding:6px 16px 12px;font-family:${FONTS.mono};font-size:15px;font-weight:700;color:${COLORS.ink}">${escapeHtml(amount)}</td></tr>`]
+      : []),
+    // The inner table keeps the divider inset from the panel edges.
+    ...facts.map(
+      (r) =>
+        `<tr><td colspan="2" style="padding:0 16px">` +
+        fullWidthTable(
+          `<tr><td width="110" class="th-muted th-line" style="width:110px;padding:10px 16px 10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;${bodyText(15, COLORS.muted)}">${escapeHtml(r.label)}</td>` +
+            `<td class="th-ink th-line" style="padding:10px 0;border-top:1px solid ${COLORS.divider};vertical-align:top;word-break:break-word;${bodyText(15, COLORS.ink)}">${escapeHtml(r.value)}</td></tr>`,
+        ) +
+        `</td></tr>`,
+    ),
+  ];
+  if (rows.length === 0) return "";
+  if (facts.length > 0) rows.push(`<tr><td colspan="2" style="height:6px;font-size:0;line-height:0">&nbsp;</td></tr>`);
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`, "th-panel");
+}
+
+function digestPanel(items: Array<{ title: string; url?: string }>): string {
+  if (items.length === 0) return "";
+  const rows = items.map((r, i) => {
+    const border = i === 0 ? "" : `border-top:1px solid ${COLORS.divider};`;
+    const title = escapeHtml(r.title);
+    const content = r.url
+      ? `<a href="${escapeHtml(r.url)}" class="th-ink" style="color:${COLORS.ink};text-decoration:underline">${title}</a>`
+      : title;
+    return `<tr><td style="padding:0 16px">${fullWidthTable(`<tr><td class="th-ink th-line" style="${border}padding:16px 0;font-weight:600;${bodyText(16, COLORS.ink)}">${content}</td></tr>`)}</td></tr>`;
+  });
+  return fullWidthTable(rows.join(""), `background-color:${COLORS.panel}`, "th-panel");
+}
+
+/** The one primary button (bulletproof table button). */
+function buttonBlock(button: { label: string; url: string }): string {
+  return fullWidthTable(
+    `<tr><td bgcolor="${COLORS.yellow}" align="center" style="background-color:${COLORS.yellow};border-radius:6px">` +
+      `<a href="${escapeHtml(button.url)}" style="display:block;padding:16px 20px;border-radius:6px;font-family:${FONTS.body};font-size:17px;font-weight:600;color:${COLORS.ink};text-decoration:none;text-align:center">${escapeHtml(button.label)}</a>` +
+      `</td></tr>`,
+  );
+}
+
+/** Verify email: lead line, mono link box, expiry/safety note. */
+function linkFallbackBlocks(f: NonNullable<EmailLayout["linkFallback"]>): string[] {
+  const note = (text: string) => `<p class="th-muted" style="${bodyText(14, COLORS.muted)}">${escapeHtml(text)}</p>`;
+  const box = fullWidthTable(
+    `<tr><td class="th-panel th-ink" style="background-color:${COLORS.panel};padding:12px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(f.url)}</td></tr>`,
+  );
+  return [note(f.lead), box, ...(f.note ? [note(f.note)] : [])];
+}
+
+function secondaryLinks(links: Array<{ label: string; url: string }>): string {
+  const cells = links
+    .map(
+      (s) =>
+        `<td style="padding:12px 14px"><a href="${escapeHtml(s.url)}" class="th-ink" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(s.label)}</a></td>`,
+    )
+    .join("");
+  return `<table role="presentation" align="center" cellpadding="0" cellspacing="0" border="0" style="margin:0 auto"><tr>${cells}</tr></table>`;
+}
+
+/** Under a 2px ink rule: support line, unsubscribe where it applies,
+ *  canonical sentence verbatim. */
+function footerBlock(links: Array<{ label: string; url: string }> = []): string {
+  const line = bodyText(13, COLORS.muted);
+  const spaced = line.replace("margin:0", "margin:0 0 10px");
+  const lines = [
+    `<p class="th-muted" style="${spaced}">Questions? Reply to this email and it reaches support.</p>`,
+    ...links.map(
+      (f) =>
+        `<p style="${spaced}"><a href="${escapeHtml(f.url)}" class="th-ink" style="font-weight:600;color:${COLORS.ink};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
+    ),
+    `<p class="th-muted" style="${line}">${CANONICAL_SENTENCE}</p>`,
+  ];
+  return fullWidthTable(`<tr><td class="th-rule" style="border-top:2px solid ${COLORS.ink};padding-top:16px">${lines.join("")}</td></tr>`);
+}
+
 /** Renders the approved layout. Table-based, inline styles, phone tweaks via
  *  one small media query (Gmail/Apple Mail honor it; Outlook desktop keeps
  *  the desktop sizes — the graceful default). */
 function layoutHtml(l: EmailLayout): string {
-  const pad = `class="th-pad" style="padding-left:32px;padding-right:32px"`;
-  const rows: string[] = [];
-
-  // 1. Header: Thread mark + wordmark (30px lockup, gap 8).
-  const logo = l.origin
-    ? `<img src="${escapeHtml(`${l.origin}${LOGO_PATH}`)}" width="30" height="30" alt="Thingery" style="display:block;border:0;width:30px;height:30px">`
-    : `<span style="display:inline-block;width:30px;height:30px">&nbsp;</span>`;
-  rows.push(
-    `<tr><td ${pad} style="padding-top:0;padding-bottom:24px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
-      `<td style="padding:0 8px 0 0;vertical-align:middle">${logo}</td>` +
-      `<td style="padding:0;vertical-align:middle;font-family:${FONTS.display};font-size:26px;font-weight:800;letter-spacing:-0.5px;color:${COLORS.ink}">thingery</td>` +
-      `</tr></table></td></tr>`,
-  );
-
-  // 2. Status tag: flat rectangle, mono 12px bold.
-  const tone = TAG_TONES[l.tone];
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:16px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
-      `<td bgcolor="${tone.bg}" style="background-color:${tone.bg};padding:7px 12px;font-family:${FONTS.mono};font-size:12px;font-weight:700;line-height:1;color:${tone.fg}">${escapeHtml(l.tag)}</td>` +
-      `</tr></table></td></tr>`,
-  );
-
-  // 3. H1: display 800, 44px desktop / 34px phone (media query).
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:12px"><h1 class="th-h1" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1></td></tr>`,
-  );
-
-  // 4. One short paragraph.
-  rows.push(
-    `<tr><td ${pad} style="padding-bottom:20px"><p style="margin:0;font-family:${FONTS.body};font-size:15px;line-height:1.55;color:${COLORS.muted}">${escapeHtml(l.paragraph)}</p></td></tr>`,
-  );
-
-  // 5. White panel (radius 0): title, mono amount, label/value rows over #D9DAD6.
-  const panelRows = [
-    ...(l.panelTitle !== undefined
-      ? [`<tr><td style="padding:20px 24px 4px;font-family:${FONTS.body};font-size:18px;font-weight:700;line-height:1.3;color:${COLORS.ink}">${escapeHtml(l.panelTitle)}</td></tr>`]
-      : []),
-    ...(l.panelAmount !== undefined
-      ? [`<tr><td style="padding:2px 24px 16px;font-family:${FONTS.mono};font-size:20px;font-weight:700;color:${COLORS.ink}">${escapeHtml(l.panelAmount)}</td></tr>`]
-      : []),
-    ...(l.panelRows ?? []).map(
-      (r) =>
-        `<tr><td style="border-top:1px solid ${COLORS.divider};padding:12px 24px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>` +
-        `<td style="font-family:${FONTS.body};font-size:13px;color:${COLORS.muted}">${escapeHtml(r.label)}</td>` +
-        `<td align="right" style="font-family:${FONTS.body};font-size:14px;color:${COLORS.ink}">${escapeHtml(r.value)}</td>` +
-        `</tr></table></td></tr>`,
-    ),
-    ...(l.digestRows ?? []).map((r, i) => {
-      const border = i === 0 ? "" : `border-top:1px solid ${COLORS.divider};`;
-      if ("moreCount" in r) {
-        return `<tr><td style="${border}padding:14px 24px;font-family:${FONTS.body};font-size:14px;color:${COLORS.muted}">… and ${r.moreCount} more</td></tr>`;
-      }
-      const title = escapeHtml(r.title);
-      return r.url
-        ? `<tr><td style="${border}padding:14px 24px"><a href="${escapeHtml(r.url)}" style="font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink};text-decoration:none">${title}</a></td></tr>`
-        : `<tr><td style="${border}padding:14px 24px;font-family:${FONTS.body};font-size:15px;font-weight:600;color:${COLORS.ink}">${title}</td></tr>`;
-    }),
-  ];
-  if (panelRows.length > 0) {
-    rows.push(
-      `<tr><td ${pad} style="padding-bottom:0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.panel}" style="background-color:${COLORS.panel}">${panelRows.join("")}</table></td></tr>`,
-    );
-  }
-
-  // 6. ONE primary button: yellow, ink text, radius 6, full width
-  //  (bulletproof table button).
-  if (l.button) {
-    rows.push(
-      `<tr><td ${pad} style="padding-top:24px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>` +
-        `<td bgcolor="${COLORS.yellow}" align="center" style="background-color:${COLORS.yellow};border-radius:6px">` +
-        `<a href="${escapeHtml(l.button.url)}" style="display:block;padding:14px 24px;border-radius:6px;font-family:${FONTS.body};font-size:16px;font-weight:700;color:${COLORS.ink};text-decoration:none;text-align:center">${escapeHtml(l.button.label)}</a>` +
-        `</td></tr></table></td></tr>`,
-    );
-  }
-
-  // Verify email: paste-link mono box + expiry/safety note.
-  if (l.linkFallback) {
-    rows.push(
-      `<tr><td ${pad} style="padding-top:20px"><p style="margin:0 0 10px;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${escapeHtml(l.linkFallback.lead)}</p>` +
-        `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${COLORS.panel}" style="background-color:${COLORS.panel};border:1px solid ${COLORS.divider};padding:12px 14px;font-family:${FONTS.mono};font-size:12px;line-height:1.6;color:${COLORS.ink};word-break:break-all">${escapeHtml(l.linkFallback.url)}</td></tr></table>` +
-        (l.linkFallback.note
-          ? `<p style="margin:12px 0 0;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${escapeHtml(l.linkFallback.note)}</p>`
-          : "") +
-        `</td></tr>`,
-    );
-  }
-
-  // 7. Secondary links, clearly separated.
-  if (l.secondary && l.secondary.length > 0) {
-    const links = l.secondary
-      .map(
-        (s) =>
-          `<a href="${escapeHtml(s.url)}" style="color:${COLORS.muted};text-decoration:underline">${escapeHtml(s.label)}</a>`,
-      )
-      .join(`<span style="color:${COLORS.divider}"> &nbsp;·&nbsp; </span>`);
-    rows.push(
-      `<tr><td ${pad} align="center" style="padding-top:16px"><p style="margin:0;font-family:${FONTS.body};font-size:14px;line-height:1.6;color:${COLORS.muted}">${links}</p></td></tr>`,
-    );
-  }
-
-  // 8. Footer under a 2px ink rule: support line, unsubscribe where it
-  //  applies, canonical sentence verbatim.
-  const footerLines = [
-    `<p style="margin:0 0 12px">Questions? Reply to this email and it reaches support.</p>`,
-    ...(l.footerLinks ?? []).map(
-      (f) =>
-        `<p style="margin:0 0 12px"><a href="${escapeHtml(f.url)}" style="color:${COLORS.muted};text-decoration:underline">${escapeHtml(f.label)}</a></p>`,
-    ),
-    `<p style="margin:0">${CANONICAL_SENTENCE}</p>`,
-  ];
-  rows.push(
-    `<tr><td ${pad} style="padding-top:28px;padding-bottom:28px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="border-top:2px solid ${COLORS.ink};padding-top:16px;font-family:${FONTS.body};font-size:13px;line-height:1.6;color:${COLORS.muted}">${footerLines.join("")}</td></tr></table></td></tr>`,
-  );
+  const items = (l.digestRows ?? []).flatMap((r) => ("moreCount" in r ? [] : [r]));
+  const more = (l.digestRows ?? []).flatMap((r) => ("moreCount" in r ? [r.moreCount] : []));
+  const blocks = [
+    headerBlock(l.origin),
+    tagBlock(l.tag, l.tone),
+    `<h1 class="th-h1 th-ink" style="margin:0;font-family:${FONTS.display};font-weight:800;font-size:44px;line-height:1.05;letter-spacing:-0.03em;color:${COLORS.ink}">${escapeHtml(l.heading)}</h1>`,
+    l.paragraph ? `<p class="th-ink" style="${bodyText(17, COLORS.ink)}">${escapeHtml(l.paragraph)}</p>` : "",
+    factsPanel(l.panelTitle, l.panelAmount, l.panelRows),
+    digestPanel(items),
+    ...more.map((count) => `<p class="th-muted" style="${bodyText(15, COLORS.muted)}">… and ${count} more</p>`),
+    l.button ? buttonBlock(l.button) : "",
+    ...(l.linkFallback ? linkFallbackBlocks(l.linkFallback) : []),
+    l.secondary?.length ? secondaryLinks(l.secondary) : "",
+    footerBlock(l.footerLinks),
+  ].filter((block) => block !== "");
+  // One cell and one style attribute per block, 20px apart.
+  const rows = blocks.map((block, i) => {
+    const top = i === 0 ? 28 : 20;
+    const bottom = i === blocks.length - 1 ? 32 : 0;
+    return `<tr><td class="th-pad" style="padding:${top}px 32px ${bottom}px">${block}</td></tr>`;
+  });
 
   return (
     `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\n` +
     `<html xmlns="http://www.w3.org/1999/xhtml" lang="en">\n<head>\n` +
     `<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />\n` +
     `<meta name="viewport" content="width=device-width, initial-scale=1" />\n` +
+    `<meta name="color-scheme" content="light dark" />\n` +
+    `<meta name="supported-color-schemes" content="light dark" />\n` +
     `<title>${escapeHtml(l.heading)}</title>\n` +
     `<style type="text/css">\n` +
+    `:root{color-scheme:light dark;supported-color-schemes:light dark}\n` +
     `body{margin:0;padding:0;background-color:${COLORS.page}}\n` +
     `@media only screen and (max-width:600px){.th-pad{padding-left:20px !important;padding-right:20px !important}.th-h1{font-size:34px !important}}\n` +
+    `${DARK_CSS}\n` +
     `</style>\n</head>\n` +
-    `<body style="margin:0;padding:0;background-color:${COLORS.page}">\n` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center" style="padding:24px 0">\n` +
-    `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px;max-width:600px">\n${rows.join("\n")}\n</table>\n` +
+    `<body class="th-page" style="margin:0;padding:0;background-color:${COLORS.page}">\n` +
+    `<table class="th-page" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${COLORS.page}" style="background-color:${COLORS.page}"><tr><td align="center">\n` +
+    `<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px">\n${rows.join("\n")}\n</table>\n` +
     `</td></tr></table>\n</body>\n</html>\n`
   );
 }
@@ -818,6 +861,210 @@ export function renderSellerPayoutsEnabled(baseUrl?: string): RenderedEmail {
   return { subject, text, html };
 }
 
+// THI-2294 §S4 (SB-6): holding-limit sweep notices. PII-free bodies; amounts
+// never appear in the chase/escalation mails (the balance lives on the
+// dashboard); sent to platform-account addresses only (RA3).
+
+/** `seller.payout_auto_transfer.v1` — the sweep sent the whole balance to the
+ *  bank automatically before the holding limit (§S4 trigger). */
+export function renderSellerPayoutAutoTransfer(): RenderedEmail {
+  const subject = "Your balance was sent to your bank automatically — Thingery";
+  const text =
+    "Your balance was sent to your bank automatically (holding limit).\n\n" +
+    "Thingery sends sellers their available balance automatically before the " +
+    "platform holding limit, so your money reaches your bank without you " +
+    "having to request it. Bank transfers usually complete within a few days.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Balance sent",
+    origin: "",
+    tone: "normal",
+    heading: "Your balance was sent to your bank automatically.",
+    paragraph:
+      "Your available balance was sent to your bank automatically (holding limit). Bank transfers usually complete within a few days.",
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_bank_paid.v1` — the bank transfer completed (webhook
+ *  `payout.paid`). No order facts; the payout amount is on the dashboard. */
+export function renderSellerPayoutBankPaid(): RenderedEmail {
+  const subject = "Your bank transfer completed — Thingery";
+  const text =
+    "Your bank transfer completed — the money is in your bank account.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Transfer complete",
+    origin: "",
+    tone: "normal",
+    heading: "Your bank transfer completed.",
+    paragraph: "The payout reached your bank account.",
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_add_bank.v1` — balance held with no bank account on file
+ *  (sweep chase, O3): money cannot move until a bank is added. */
+export function renderSellerPayoutAddBank(baseUrl?: string): RenderedEmail {
+  const subject = "Action needed: add your bank details — Thingery";
+  const text =
+    "Your balance cannot be sent to you because no bank account is connected " +
+    "to your payout account. Add your bank details to receive your money; " +
+    "Thingery sends available balances automatically before the platform " +
+    "holding limit.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    tone: "problem",
+    heading: "Add your bank details to receive your balance.",
+    paragraph:
+      "Your balance is waiting because no bank account is connected to your payout account. Add your bank details and your balance is sent automatically.",
+    origin: baseUrl ?? "",
+    button: baseUrl ? { label: "Open Thingery", url: baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+// --- THI-2294 seller-balance SB-2 (spec rev 6 §S1) -------------------------
+
+const REQUIREMENTS_URL_PATH = "/order/payout-setup";
+
+function formatIsoUtc(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString().replace("T", " ").replace("Z", " UTC");
+}
+
+/** `seller.payout_requirements.v1` — Stripe asked the connected account for
+ *  information (requirements.currently_due / currently_pending / deadline).
+ *  With `dashboard: none` Thingery is the only chaser; the email links the
+ *  Thingery activation page. Never auto-submits anything — the seller
+ *  finishes the steps in Thingery (spec §S1). */
+export function renderSellerPayoutRequirements(p: { baseUrl?: string; deadlineIso?: string }): RenderedEmail {
+  const subject = "Action needed on your payout account — Thingery";
+  const deadline = p.deadlineIso ? formatIsoUtc(p.deadlineIso) : "";
+  const paragraph =
+    "Stripe needs more information before money from your sales can reach you. " +
+    "Payouts stay paused until you finish the steps on your payout page." +
+    (deadline ? ` Stripe's deadline for this: ${deadline}.` : "") +
+    " We will never ask you to approve account changes anywhere else — finish the steps in Thingery.";
+  const activationUrl = p.baseUrl ? `${p.baseUrl}${REQUIREMENTS_URL_PATH}` : "";
+  const text =
+    "Stripe needs more information before money from your sales can reach you.\n" +
+    "Payouts stay paused until you finish the steps on your payout page." +
+    (deadline ? ` Stripe's deadline for this: ${deadline}.` : "") +
+    (activationUrl ? `\n\nFinish your payout setup: ${activationUrl}` : "") +
+    `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    tone: "problem",
+    heading: "Action needed on your payout account.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: activationUrl ? { label: "Finish your payout setup", url: activationUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `seller.payout_escalation.v1` — N3 second notice inside 72h of the
+ *  holding period: a pending bank change must be confirmed out-of-band or
+ *  the deadline rules take over (§S4 ladder). */
+export function renderSellerPayoutEscalation(): RenderedEmail {
+  const subject = "Action needed: confirm your bank details — Thingery";
+  const text =
+    "A bank change is pending on your payout account and your balance cannot " +
+    "be sent until it is confirmed. Please verify your bank details now, or " +
+    "contact support if you did not request a change. Unverified changes " +
+    "block your payout at the platform holding limit.\n\n" +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Action needed",
+    origin: "",
+    tone: "problem",
+    heading: "Confirm your bank details now.",
+    paragraph:
+      "A bank change is pending on your payout account. Your balance cannot be sent until it is confirmed — verify your bank details, or contact support if you did not request a change.",
+  });
+  return { subject, text, html };
+}
+
+/** `security.bank_change.v1` — the payout bank account was added or replaced.
+ *  States the 72-hour payout hold AND its expiry when one applies (spec F4:
+ *  "and its expiry"). Security mail: always delivered to both the current
+ *  and previous sign-in address (N4). */
+export function renderSellerBankChange(p: {
+  baseUrl?: string;
+  holdUntilIso?: string;
+  addedCount?: number;
+  removedCount?: number;
+}): RenderedEmail {
+  const subject = "Bank details changed on your payout account — Thingery";
+  const hold = p.holdUntilIso ? formatIsoUtc(p.holdUntilIso) : "";
+  const paragraph =
+    "The bank account for your payouts on Thingery changed. " +
+    (hold
+      ? `As a security measure, payouts to your bank are paused for 72 hours — until ${hold}. This delay happens after every bank change and cannot be skipped. `
+      : "") +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — money moves to the bank on file.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Bank details changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `security.account_email_change.v1` — the contact email on the
+ *  Stripe-connected payout account itself changed (RA3: this notice binds to
+ *  the Thingery sign-in address, never the connected-account email). */
+export function renderSecurityAccountEmailChange(p: { baseUrl?: string }): RenderedEmail {
+  const subject = "Your payout account's contact email changed — Thingery";
+  const paragraph =
+    "The contact email on the Stripe-connected payout account for your Thingery shop changed. " +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — someone may be rerouting your payouts.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Payout account email changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
+/** `security.email_change.v1` — the Thingery sign-in email changed (N4).
+ *  The same notice goes to the previous address (the alarm) and the new one
+ *  (the confirmation); `perspective` says which copy this row renders. */
+export function renderSecurityEmailChange(p: {
+  baseUrl?: string;
+  perspective: "old" | "new";
+  fromEmail: string;
+  toEmail: string;
+}): RenderedEmail {
+  const subject = "Your Thingery sign-in email changed — Thingery";
+  const paragraph =
+    `The sign-in email on your Thingery account changed from ${p.fromEmail} to ${p.toEmail}. ` +
+    (p.perspective === "old"
+      ? `Security notices for your account now go to ${p.toEmail}. `
+      : "Security notices for your account go to this address. ") +
+    "If you made this change, no action is needed. If you did NOT make this change, reply to this email immediately — sign-in and payout emails can be rerouted by whoever controls the address.";
+  const text = paragraph + `\n\n— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Security notice",
+    tone: "problem",
+    heading: "Sign-in email changed.",
+    paragraph,
+    origin: p.baseUrl ?? "",
+    button: p.baseUrl ? { label: "Open Thingery", url: p.baseUrl } : undefined,
+  });
+  return { subject, text, html };
+}
+
 /** `seller.stale_sale_warning.v1` / `seller.stuck_transit_warning.v1` — the
  * sweep's early warning before the hard deadline cancels/refunds. */
 export function renderSellerDeadlineWarning(p: OrderFacts & { kind: "stale_sale" | "stuck_transit" }): RenderedEmail {
@@ -1001,6 +1248,43 @@ export function renderOrderEmail(
     // THI-780 PR 3: item/account-level events.
     case "seller.payouts_enabled":
       return renderSellerPayoutsEnabled(baseUrl);
+    // THI-2294 §S4 (SB-6): holding-limit sweep notices. Orders-class
+    // (prefs-gated transactional), PII-free; sent to platform-account
+    // addresses only, never the connected-account email (RA3).
+    case "seller.payout_auto_transfer": // the sweep paid the whole balance automatically (holding limit)
+      return renderSellerPayoutAutoTransfer();
+    case "seller.payout_bank_paid": // a payout landed at the bank (webhook payout.paid)
+      return renderSellerPayoutBankPaid();
+    case "seller.payout_add_bank": // balance held with no bank on file (sweep chase, O3)
+      return renderSellerPayoutAddBank(baseUrl);
+    case "seller.payout_escalation": // N3 second notice inside 72h of the holding period
+      return renderSellerPayoutEscalation();
+
+    // THI-2294 SB-2: Stripe asked the seller for information — the chase
+    // links the Thingery activation page (never auto-submits, spec §S1).
+    case "seller.payout_requirements":
+      return renderSellerPayoutRequirements({
+        baseUrl,
+        deadlineIso: str("deadline_iso"),
+      });
+    // THI-2294 SB-2 security notices (N4): account-less rows, always
+    // delivered to both the current and previous sign-in address.
+    case "security.bank_change":
+      return renderSellerBankChange({
+        baseUrl,
+        holdUntilIso: str("hold_until_iso"),
+        addedCount: num("added_count"),
+        removedCount: num("removed_count"),
+      });
+    case "security.account_email_change":
+      return renderSecurityAccountEmailChange({ baseUrl });
+    case "security.email_change":
+      return renderSecurityEmailChange({
+        baseUrl,
+        perspective: str("perspective") === "new" ? "new" : "old",
+        fromEmail: str("from_email") ?? "",
+        toEmail: str("to_email") ?? "",
+      });
     case "seller.stale_sale_warning":
       return renderSellerDeadlineWarning({ ...facts, kind: "stale_sale" });
     case "seller.stuck_transit_warning":
@@ -1042,7 +1326,26 @@ export function renderOrderEmail(
     // throw, so those rows dead-lettered at render until this fix.
     case "operator.post_payout_chargeback":
     case "operator.reversal_failed": // §A4: a transfer reversal failed — tracked debt, rule 11 retries
-    case "operator.reversal_escalated": { // §A4: bounded retries exhausted — manual recovery
+    case "operator.reversal_escalated": // §A4: bounded retries exhausted — manual recovery
+    // THI-2294 §S4 (SB-6): holding-limit invariant arm + deadline ladder.
+    case "operator.holding_limit":
+    case "operator.deadline_risk":
+    case "operator.deadline_escalation":
+    case "operator.deadline_withhold": // RA5 fail-secure branch (fraud indicator — never pays)
+    case "operator.holding_override": // RA5 audited override (no indicator — payout released)
+    case "operator.sweep_payout_error":
+    case "operator.balance_sweep_backlog": { // THI-2294 §S4 (SB-6): holding-limit ladder alerts
+      const lines = Array.isArray(payload.lines)
+        ? (payload.lines as unknown[]).map(String)
+        : [];
+      return renderOperatorAlert({ title: str("title") ?? "Thingery operator alert", lines });
+    }
+    // THI-2294 SB-2 payout-security alerts (same plain operator renderer;
+    // payload carries title + PII-free lines from the webhook handler).
+    case "operator.payout_requirements":
+    case "operator.payout_bank_change":
+    case "operator.payout_account_email_change":
+    case "operator.payout_schedule_not_manual": {
       const lines = Array.isArray(payload.lines)
         ? (payload.lines as unknown[]).map(String)
         : [];

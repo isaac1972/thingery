@@ -24,7 +24,11 @@ org-level, so the API probe lives in the public repo).
   land in alerts). Any change is a finding; names ending in `ENABLED` (the arm
   switches) are critical.
 - **Deployed SHA**: the newest successful run of `deploy.yml` on `main` defines
-  "deployed". The check then:
+  "deployed". Runs are listed **without** GitHub's server-side `status` filter
+  and filtered client-side (`status=completed` + `conclusion=success`, push or
+  `workflow_dispatch` event, newest by `run_started_at`): on 2026-12-04 the
+  filtered listing omitted a completed-success run (`47370749221`) for 9h+ and
+  caused a false drift alert (THI-2861, gh#469 fp=f9541bc9). The check then:
   - alerts immediately when the deployed SHA is **not an ancestor** of `main`
     HEAD (or unknown to git — the force-push/rewrite signature);
   - alerts when `main` is ahead of the deployed SHA, no deploy run is in
