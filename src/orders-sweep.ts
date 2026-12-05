@@ -78,17 +78,23 @@ async function refundFirst(order: OrderRow) {
  * while the loser's `refund_id` set is dropped — without this handler the
  * order would pay out on top (rule 4) and no trace would remain. Detect the
  * losing race, persist refund_id via a guarded CAS (status-restricted to the
- * payout-reachable pair, never overwriting an existing id — the #11 cancel
- * path legitimately sets its own under the same refund:{order_id} key), and
- * fire one refund_race_orphan operator alert (THI-1660 pattern: console
- * floor + opalert:{ref} dedupe). Rule 4's refund_id IS NULL filter plus the
- * fresh-row re-check in attemptPayout (C1b) then hold the payout off. */
+ * payout-reachable statuses, never overwriting an existing id — the #11
+ * cancel path legitimately sets its own under the same refund:{order_id}
+ * key), and fire one refund_race_orphan operator alert (THI-1660 pattern:
+ * console floor + opalert:{ref} dedupe). Rule 4's refund_id IS NULL filter
+ * plus the fresh-row re-check in attemptPayout (C1b) then hold the payout
+ * off. C1-d (THI-2949) widened the CAS with label_issued: a rule-2 refund
+ * losing to a seller #5 record_tracking leaves the row label_issued, which
+ * is payout-reachable too (carrier #10 → #12/#13, buyer #6c confirm — and
+ * the charge.refunded webhook cannot back-stop it, #21 is legal only from
+ * refunding). Recording an issued refund is truth-preserving on any of
+ * these non-terminal statuses. */
 async function persistRefundRaceOrphan(order: OrderRow, refundId: string, rule: string): Promise<void> {
   const guarded = await pool.query(
-    "UPDATE orders SET refund_id = $2 WHERE id = $1 AND status IN ('delivered','in_transit') AND refund_id IS NULL",
+    "UPDATE orders SET refund_id = $2 WHERE id = $1 AND status IN ('delivered','in_transit','label_issued') AND refund_id IS NULL",
     [order.id, refundId],
   );
-  if (guarded.rowCount === 0) return; // winner outside the payout-reachable pair, or id already recorded
+  if (guarded.rowCount === 0) return; // winner outside the guarded statuses, or id already recorded
   console.error(
     `[sweep:${rule}] operator alert: order ${order.id} refund ${refundId} orphaned by a transition race — refund_id persisted, payout guard applies (refund_race_orphan)`,
   );
@@ -97,11 +103,11 @@ async function persistRefundRaceOrphan(order: OrderRow, refundId: string, rule: 
     ref: `refundrace:${order.id}`,
     subject: `Refund race orphan: order ${order.id} — Thingery`,
     payload: {
-      title: `Sweep refund orphaned by a delivered/in_transit race winner (order ${order.id})`,
+      title: `Sweep refund orphaned by a delivered/in_transit/label_issued race winner (order ${order.id})`,
       lines: [
         `Order: ${order.id}`,
         `Refund: ${refundId} (already issued to the buyer)`,
-        "Action: reconcile manually — payout is blocked while refund_id is set; resolve the undeliverable-order outcome",
+        "Action: reconcile manually — payout is blocked while refund_id is set (on a label_issued row it applies transitively once the order reaches delivered); resolve the undeliverable-order outcome",
       ],
     },
   }).catch(() => undefined);
