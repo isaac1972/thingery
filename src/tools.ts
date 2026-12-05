@@ -30,9 +30,9 @@ import {
   type AccountAddressRow,
 } from "./addresses.js";
 import { CountryCodeError, isIsoCountryCode, normalizeCountryCode } from "./countries.js";
-import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, payoutSetupLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
+import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
 import { orderFlowConfig } from "./config.js";
-import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
+import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, labelBasisForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
 import { ORDER_STATUSES, type OrderStatus } from "./orders.js";
 import { getSellerSummary, SellerNotFoundError, SELLER_LISTINGS_MAX_LIMIT, SELLER_LISTINGS_MAX_OFFSET } from "./sellers.js";
 import { listSellerReviews, ReviewError } from "./reviews.js";
@@ -96,6 +96,16 @@ export const SESSION_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "list_connected_apps",
   "revoke_connected_app",
   "get_api_key_info",
+]);
+
+/** Flag-conditional tools (THI-2294 SB-8, seller-balance spec §S8/O5):
+ *  registered ONLY when the deployment sets SELLER_MANUAL_PAYOUTS — flag-off
+ *  deployments keep a byte-identical tool list (there is no Thingery balance
+ *  surface to read there; the REST counterpart 404s for the same reason).
+ *  Exported so the drift tests can carve them out of the flag-off pins and
+ *  pin the flag-on surface instead. */
+export const FLAG_CONDITIONAL_TOOLS: ReadonlySet<string> = new Set([
+  "get_seller_balance",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1683,6 +1693,26 @@ export function registerTools(
     },
   );
 
+  // THI-2294 SB-7 (seller-balance spec §S8): the description is selected at
+  // registration from the deployment's SELLER_MANUAL_PAYOUTS flag (orderFlowConfig
+  // re-reads env per call; registration happens once at server start, so the
+  // selection follows the deployment flag). Each deployment serves the text
+  // that is TRUE for its mode — no aspirational copy at any commit (O5/§S7).
+  const payoutSetupDescription = orderFlowConfig().sellerManualPayouts
+    ? "Get set up to receive payouts when your items sell: returns Thingery's payout activation " +
+      "page URL (activation_url) and balance page URL (balance_url) when payments are enabled for this " +
+      "deployment, plus current activation status. On this deployment seller money lands on the " +
+      "seller's Thingery balance; bank transfers are whole-balance only and are done by the seller " +
+      "on the balance page (or automatically at the holding limit) — agents cannot move money and " +
+      "there is no transfer tool. Activation is optional — items stay buyable as off-platform orders " +
+      "without it — but platform payment (Stripe Checkout with buyer protection) requires it. " +
+      "Rate-limited (10 per hour per seller). Requires seller auth."
+    : "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
+      "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
+      "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
+      "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
+      "are single-use and rate-limited (10 per hour per seller). Requires seller auth.";
+
   server.registerTool(
     "get_payout_setup",
     {
@@ -1694,12 +1724,7 @@ export function registerTools(
         idempotentHint: false,
         openWorldHint: false,
       },
-      description:
-        "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
-        "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
-        "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
-        "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
-        "are single-use and rate-limited (10 per hour per seller). Requires seller auth.",
+      description: payoutSetupDescription,
       inputSchema: {},
     },
     async () => {
@@ -1731,7 +1756,16 @@ export function registerTools(
           return err("Payout setup limit reached (10 per hour) — try again later.", "rate_limited");
         }
         const accountId = await getOrCreateStripeAccount(seller.id, stripe);
-        const link = await createOnboardingLink(accountId, publicBaseUrl(), stripe);
+        // THI-2294 SB-7 (seller-balance spec §S8): on flag-on deployments NO
+        // Stripe-hosted link is minted — the tool returns Thingery's own
+        // activation page + the balance page (F2 makes createOnboardingLink
+        // refuse outright, so this branch is the contract, the guard the
+        // seatbelt). No link minted → no single-use-link semantics; the
+        // 10/hour limiter above still applies (account creation and status
+        // reads remain real work). email_required and the card-only note are
+        // mode-independent. Flag off ⇒ byte-identical hosted-link path (O5).
+        const manualPayouts = orderFlowConfig().sellerManualPayouts;
+        const link = manualPayouts ? null : await createOnboardingLink(accountId, publicBaseUrl(), stripe);
         const setup = await getPayoutSetup(seller.id);
         // THI-1625 B-2 (thi1611 spec §B2): under card-only mode the seller is
         // told why card orders may still be blocked after onboarding — the
@@ -1753,8 +1787,23 @@ export function registerTools(
               " Your payout account's country is not enabled for card orders on this deployment — onboarded listings still cannot be ordered with card payment.";
           }
         }
+        if (manualPayouts) {
+          return ok({
+            activation_url: `${publicBaseUrl()}/order/payout-setup`,
+            balance_url: `${publicBaseUrl()}/account/balance`,
+            onboarded: setup?.onboardedAt != null,
+            stripe_account_id: accountId,
+            ...(cardOrdersBlockedReason ? { card_orders_blocked_reason: cardOrdersBlockedReason } : {}),
+            note: setup?.onboardedAt
+              ? "Payout account is activated — your listings accept platform payment." + countryBlockedNote
+              : "Open the activation URL to finish payout setup (~5 minutes). Money lands on your " +
+                  "Thingery balance and moves to your bank from the balance page (always the whole " +
+                  "available balance) or automatically at the holding limit — it is never sent by an agent." +
+                  countryBlockedNote,
+          });
+        }
         return ok({
-          onboarding_url: link.url,
+          onboarding_url: link!.url,
           onboarded: setup?.onboardedAt != null,
           stripe_account_id: accountId,
           ...(cardOrdersBlockedReason ? { card_orders_blocked_reason: cardOrdersBlockedReason } : {}),
@@ -1780,6 +1829,78 @@ export function registerTools(
   );
 
   // ---- Order flow (spec THI-3 rev 2 §4.1 + rev 3 §11.2; PR-4) ----
+
+  // THI-2294 SB-8 (seller-balance spec §S8): read-only balance snapshot tool.
+  // Registered ONLY on manual-payouts deployments — flag-off deployments keep
+  // a byte-identical tool list (O5; there is no Thingery balance surface to
+  // read there, the REST counterpart GET /api/payouts/balance 404s for the
+  // same reason). Board decision (§S8, standing): agents never move money —
+  // there is no transfer tool; the person transfers the whole balance on the
+  // balance page. This tool is the read side only (readOnlyHint: true).
+  // Deliberately NOT in PROTECTED_TOOLS: that pin requires unconditional
+  // registration (tests/protected-tools.test.ts: every entry is a registered
+  // tool), so this flag-conditional tool self-challenges at handler level
+  // instead (unauthorized without a seller — pinned in
+  // tests/seller-balance-tool.test.ts).
+
+  if (orderFlowConfig().sellerManualPayouts) {
+    server.registerTool(
+      "get_seller_balance",
+      {
+        title: "Get seller balance",
+        annotations: {
+          title: "Get seller balance",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        description:
+          "Your seller balance on this deployment (manual-payouts mode): per-currency available and " +
+          "pending amounts (minor-unit cents), your last payouts (id, amount, currency, status, arrival), " +
+          "the estimated days until the automatic holding-limit transfer, the holding-limit configuration, " +
+          "and the configured manual-transfer minimum (manual_payout_minimum_eur — 0 means off). Read-only. " +
+          "Money moves to your bank only via whole-balance transfers you make on the balance page " +
+          "(balance_url) or automatically at the holding limit — agents cannot move money and there is " +
+          "no transfer tool. A deployment-set minimum gates only manual transfers from the balance page, " +
+          "never the automatic holding-limit transfer, and never how much moves (whole balance only). " +
+          "Rate-limited (30 per hour per seller). Requires seller auth.",
+        inputSchema: {},
+      },
+      async () => {
+        const seller = requireSeller();
+        if (!seller) return err("Missing or invalid Authorization: Bearer API key (thg_...) or OAuth token (thgo_...)", "unauthorized");
+        // Kill switch first — unconfigured deployments keep the stable
+        // payments_not_configured error and never consume the limiter bucket
+ // (same posture as get_payout_setup).
+        if (!stripeConfigured()) {
+          return err("Stripe payments are not configured on this Thingery deployment (STRIPE_SECRET_KEY unset).", "payments_not_configured");
+        }
+        const stripe = getStripe();
+        if (!stripe) return err("Stripe payments are not configured on this deployment.", "payments_not_configured");
+        // §S8: 30/hour per seller — real Stripe reads behind it. Over-limit
+        // fails closed with rate_limited and logs a rate_limit event
+        // (THI-112 H4.2), same as every other tool-side limiter.
+        if (!sellerBalanceLimiter.allow(`seller:${seller.id}`)) {
+          logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: seller.id });
+          return err("Balance read limit reached (30 per hour) — try again later.", "rate_limited");
+        }
+        // Shared with GET /api/payouts/balance (SB-3) — one snapshot
+        // implementation, two surfaces (spec §S8/§S9).
+        const snapshot = await getSellerBalanceSnapshot(seller.id, publicBaseUrl(), stripe);
+        if (!snapshot) {
+          return err("No payout account connected — call get_payout_setup to activate payouts first.", "payout_account_not_ready");
+        }
+        return ok({
+          ...snapshot,
+          note: "Transfers move the entire available balance to your bank — only from the balance page " +
+            "(balance_url) or automatically at the holding limit. A deployment-set minimum gates only " +
+            "manual transfers from the balance page, never the automatic one, and never how much moves. " +
+            "Agents cannot move money.",
+        });
+      },
+    );
+  }
 
   server.registerTool(
     "create_order",
@@ -1940,7 +2061,9 @@ export function registerTools(
         "tracking, deadlines. Requires authentication; only order parties can see it. " +
         "The seller of a shipped order also gets shipping_address while the order is sold or " +
         "label_issued, and on off_platform orders only after the buyer agreed through " +
-        "share_shipping_address; it is omitted for buyers and in every other state. Off_platform " +
+        "share_shipping_address; it is omitted for buyers and in every other state. While a sold order " +
+        "has a buyer-paid label to buy, the seller also gets label_basis: the from_address, weight_grams " +
+        "and dimensions_mm that buy_shipping_label will use, fixed when the buyer ordered. Off_platform " +
         "shipped orders carry shipping_address_consent, telling each party whether that agreement " +
         "is awaited or granted. Orders also carry shipping_verification (order-time carrier address " +
         "check): status and checked_at for both parties; a kept suggestion is visible to the buyer " +
@@ -1956,9 +2079,11 @@ export function registerTools(
       const shippingAddress = shippingAddressForSeller(order, seller.id);
       const consent = shippingAddressConsent(order, seller.id);
       const verification = shippingVerificationFor(order, seller.id, "order");
+      const labelBasis = labelBasisForSeller(order, seller.id);
       return ok({
         order: {
           ...orderToPublic(order),
+          ...(labelBasis ? { label_basis: labelBasis } : {}),
           ...(shippingAddress ? { shipping_address: shippingAddress } : {}),
           ...(consent ? { shipping_address_consent: consent } : {}),
           ...(verification ? { shipping_verification: verification } : {}),
@@ -2409,8 +2534,9 @@ export function registerTools(
       },
       description:
         "Buyer confirms receiving the purchased item: the order moves to delivered and the dispute window " +
-        "opens (48h default). For local pickup this is the delivery step; for shipped items it is " +
-        "an early confirm (carriers usually report delivery automatically).",
+        "opens (48h default). For local pickup this is the delivery step; for shipped items it is legal " +
+        "once the seller has recorded tracking (order is label_issued, before the carrier reports transit) " +
+        "and while in_transit — an early confirm (carriers usually report delivery automatically).",
       inputSchema: { order_id: z.string().uuid() },
     },
     async (args) => {
@@ -2474,7 +2600,9 @@ export function registerTools(
       },
       description:
         "Buyer waives the remaining dispute window and releases the seller's payout immediately " +
-        "(delivered → payout_pending for Stripe orders; → completed for off-platform). Use when " +
+        "(delivered → payout_pending — the seller's money is committed and lands on their Thingery " +
+        "balance on manual-payouts deployments, or sweeps to their bank on other deployments; " +
+        "→ completed for off-platform). Use when " +
         "everything arrived fine and you want the seller paid now.",
       inputSchema: { order_id: z.string().uuid() },
     },

@@ -141,7 +141,7 @@ describe.skipIf(!available)("admin reports queue UI (spec report-moderation §5,
     expect(body).toContain('name="robots" content="noindex"');
   });
 
-  it("renders open reports newest-first with the motivation; omits resolved and dismissed rows", async () => {
+  it("queues open reports newest-first; the open case carries the motivation and actions", async () => {
     const seller = await seedSeller();
     const older = await seedItem(seller);
     const newer = await seedItem(seller);
@@ -159,23 +159,52 @@ describe.skipIf(!available)("admin reports queue UI (spec report-moderation §5,
       `UPDATE reports SET status = 'dismissed', resolved_at = now() WHERE id = $1`,
       [dismissedReport],
     );
-    const body = await (await get("/admin/reports")).text();
-    const newerAt = body.indexOf(`Newer motivation ${runTag}`);
-    const olderAt = body.indexOf(`Older motivation ${runTag}`);
+    const queue = await (await get("/admin/reports")).text();
+    const newerAt = queue.indexOf(`href="/admin/reports/${newerReport}"`);
+    const olderAt = queue.indexOf(`href="/admin/reports/${olderReport}"`);
     expect(newerAt).toBeGreaterThan(-1);
-    expect(olderAt).toBeGreaterThan(-1);
     expect(newerAt).toBeLessThan(olderAt); // newest first
-    expect(body).not.toContain(`Resolved motivation ${runTag}`);
-    expect(body).not.toContain(`Dismissed motivation ${runTag}`);
-    expect(body).toContain(`/admin/reports/${newerReport}/suspend`);
-    expect(body).toContain(`/admin/reports/${olderReport}/dismiss`);
+    expect(queue).not.toContain(resolvedReport);
+    expect(queue).not.toContain(dismissedReport);
+
+    const open = await (await get(`/admin/reports/${newerReport}`)).text();
+    expect(open).toContain(`Newer motivation ${runTag}`);
+    expect(open).toContain(`action="/admin/reports/${newerReport}/suspend"`);
+    expect(open).toContain(`formaction="/admin/reports/${newerReport}/dismiss"`);
+    expect(open).toContain(`formaction="/admin/reports/${newerReport}/takedown"`);
+    // Permanent delete sits behind a closed disclosure.
+    expect(open).toContain("<details><summary>Delete listing");
+    expect((await get(`/admin/reports/${dismissedReport}`)).status).toBe(404);
+    expect((await get(`/admin/reports/${newerReport}`, false)).status).toBe(303);
+  });
+
+  it("inbox mixes both queues newest first and stays behind the session", async () => {
+    const seller = await seedSeller();
+    const older = await seedReport(await seedItem(seller));
+    const newer = await seedReport(await seedItem(seller));
+    await db.query("UPDATE reports SET created_at = now() - interval '1 hour' WHERE id = $1", [older]);
+    const res = await get("/admin/inbox");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = await res.text();
+    expect(body.indexOf(newer)).toBeLessThan(body.indexOf(older));
+    expect(body).toMatch(/All \d+</);
+    expect((await get("/admin/inbox", false)).headers.get("location")).toBe("/admin/login");
+  });
+
+  it("dismiss accepts the inbox form's single reason field as the note", async () => {
+    const item = await seedItem(await seedSeller());
+    const report = await seedReport(item);
+    expect((await postForm(`/admin/reports/${report}/dismiss`, { csrf, reason: "Checked, fine" })).status).toBe(303);
+    const { rows } = await db.query("SELECT status, dismiss_note FROM reports WHERE id = $1", [report]);
+    expect(rows[0]).toMatchObject({ status: "dismissed", dismiss_note: "Checked, fine" });
   });
 
   it("escapes reporter- and seller-controlled content (B2)", async () => {
     const seller = await seedSeller();
     const item = await seedItem(seller, `<b>Title ${runTag}</b>`);
-    await seedReport(item, `<script>alert("${runTag}")</script>`);
-    const body = await (await get("/admin/reports")).text();
+    const report = await seedReport(item, `<script>alert("${runTag}")</script>`);
+    const body = await (await get(`/admin/reports/${report}`)).text();
     expect(body).not.toContain(`<script>alert`);
     expect(body).not.toContain(`<b>Title ${runTag}</b>`);
     expect(body).toContain(`&lt;script&gt;alert(&quot;${runTag}&quot;)&lt;/script&gt;`);
@@ -377,6 +406,6 @@ describe.skipIf(!available)("admin reports queue UI (spec report-moderation §5,
     );
     const body = await (await get("/admin/reports")).text();
     expect(body).toContain("More than 100 open reports — showing the 100 most recent");
-    expect(body.split('class="card"').length - 1).toBe(100);
+    expect((body.match(/href="\/admin\/reports\/[0-9a-f-]{36}"/g) ?? []).length).toBe(100);
   });
 });

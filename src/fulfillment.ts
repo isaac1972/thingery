@@ -1,6 +1,6 @@
 // Fulfillment + dispute tools (spec THI-3 rev 2 §4.2/§5.2 + rev 3 §11.2; PR-5).
 //
-// record_tracking (#5/#23), confirm_payment (#24), confirm_receipt (#6/#13),
+// record_tracking (#5/#23), confirm_payment (#24), confirm_receipt (#6/#6c/#13),
 // open_dispute (#15), release_funds (#17/#17b), buy_shipping_label (#5b —
 // label-purchase spec). All state changes go through
 // the PR-2 transition core (src/orders.ts). Money only moves on
@@ -52,6 +52,15 @@ async function partyOrder(orderId: string, actorId: string, mustBe: "buyer" | "s
     throw new OrderFlowError("not_found", "Order not found.");
   }
   return order;
+}
+
+/** Joins server-constructed note sentences with a single-space separator
+ *  (THI-2914: failure + outcome sentences used to concatenate directly,
+ *  producing "…call.Tracking recorded."). Parts are server constants only —
+ *  no user-controlled text ever flows into notes (Security C4). */
+function joinNotes(...parts: Array<string | undefined>): string | undefined {
+  const joined = parts.filter((p): p is string => Boolean(p)).join(" ").trim();
+  return joined || undefined;
 }
 
 function rethrow(err: unknown): never {
@@ -130,10 +139,13 @@ export async function recordTracking(
       trackerRegistered = true;
     }
   } catch (err) {
+    // THI-2914: the payload carries carrier + tracking_code + source so the
+    // sweep retry rule (rule 12) can count attempts per tracking code.
+    // Parameterized JSONB stays the only carrier/tracking channel.
     await pool.query(
       `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
        VALUES ($1, 'tracker_registration_failed', 'system', NULL, $2, $3::jsonb)`,
-      [orderId, (err as Error).message, JSON.stringify({ carrier: input.carrier })],
+      [orderId, (err as Error).message, JSON.stringify({ carrier: input.carrier, tracking_code: input.trackingCode, source: "record_tracking" })],
     );
     note = "Tracking stored, but carrier tracker registration failed — retry with a corrected record_tracking call.";
   }
@@ -191,14 +203,14 @@ export async function recordTracking(
         return {
           order: next,
           trackerRegistered,
-          note: `${note ?? ""}Tracking recorded. The buyer's unused shipping line (€${(order.label_quote.amount_cents / 100).toFixed(2)}) was refunded.`.trim(),
+          note: joinNotes(note, `Tracking recorded. The buyer's unused shipping line (€${(order.label_quote.amount_cents / 100).toFixed(2)}) was refunded.`),
         };
       } catch (err) {
         console.error(`[record_tracking] label line refund failed for order ${order.id} (sweep will retry):`, err);
         return {
           order: next,
           trackerRegistered,
-          note: `${note ?? ""}Tracking recorded. The buyer's unused shipping-line refund is pending and will be retried automatically.`.trim(),
+          note: joinNotes(note, "Tracking recorded. The buyer's unused shipping-line refund is pending and will be retried automatically."),
         };
       }
     }
@@ -826,8 +838,9 @@ export async function confirmPayment(orderId: string, sellerId: string, note?: s
 
 /**
  * Buyer confirms receipt (#6 pickup: sold → delivered; #13 early confirm:
- * in_transit → delivered). Opens the dispute window (§4.4:
- * DISPUTE_WINDOW_HOURS, default 48h) in the same transition.
+ * in_transit → delivered; #6c label_issued → delivered — tracking recorded,
+ * carrier has not reported transit/delivery yet). Opens the dispute window
+ * (§4.4: DISPUTE_WINDOW_HOURS, default 48h) in the same transition.
  */
 export async function confirmReceipt(orderId: string, buyerId: string): Promise<OrderRow> {
   const order = await partyOrder(orderId, buyerId, "buyer");

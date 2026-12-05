@@ -65,7 +65,14 @@ Declared attributes are validated: their types, required fields and allowed valu
 
 ## Payouts
 
-To get paid through Thingery with buyer protection, a seller finishes Stripe onboarding with `get_payout_setup`. It is optional on deployments that allow off-platform orders: without it, items can still be bought as off-platform orders. On deployments running card-only mode (`CARD_ONLY_MODE`), an un-onboarded seller's listings stay publishable but cannot be ordered — `get_payout_setup` and publish responses say so. See [Orders](/guides/orders).
+To get paid through Thingery with buyer protection, a seller sets up payouts with `get_payout_setup`. It is optional on deployments that allow off-platform orders: without it, items can still be bought as off-platform orders. On deployments running card-only mode (`CARD_ONLY_MODE`), an un-onboarded seller's listings stay publishable but cannot be ordered — `get_payout_setup` and publish responses say so. See [Orders](/guides/orders).
+
+What "paid out" means — and what setup looks like — follows the deployment's payout mode (`SELLER_MANUAL_PAYOUTS`):
+
+- **Stripe Express mode** (default): `get_payout_setup` returns a single-use Stripe onboarding link. After delivery and the dispute window, `paid_out` means Stripe has swept the money to the seller's bank on Stripe's schedule.
+- **Manual-payouts mode** (`SELLER_MANUAL_PAYOUTS=1`): `get_payout_setup` returns Thingery's own payout activation page. The seller activates there; afterwards money from sales lands on the seller's **Thingery balance** (`paid_out` = money reached the balance, not the bank), and `get_seller_balance` reads balances and recent payouts. Bank transfers are **whole-balance only** — no partial amounts — and happen when the seller makes a transfer on the balance page, or automatically once the balance reaches the deployment's holding limit. Agents cannot move money: there is no transfer tool; agents return the balance-page link and the person confirms the transfer there.
+
+Thingery takes no commission in either mode: the seller receives the full item price.
 
 ## Agent skill
 

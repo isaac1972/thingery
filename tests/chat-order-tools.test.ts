@@ -18,7 +18,7 @@ import { afterEach, beforeAll, afterAll, beforeEach, describe, expect, it, vi } 
 import { executeTool, normalizeOrderArgs, TOOLS, chatTurn, signChatConfirmToken, verifyChatConfirmToken, decodeOrderPayload, orderOpVerb } from "../src/chat.js";
 import { registerTools } from "../src/tools.js";
 import { confirmPayment, recordTracking } from "../src/fulfillment.js";
-import { createOrder, shareShippingAddress, getOrderView } from "../src/order-flow.js";
+import { createOrder, orderCreateLimiter, shareShippingAddress, getOrderView } from "../src/order-flow.js";
 import type { SellerRow } from "../src/db.js";
 
 // Same seam pattern as tests/chat.test.ts: getOrderView mockable so a test
@@ -584,6 +584,9 @@ describe.skipIf(!available)("chat buyer order writes behind the confirm gate (DB
 
   beforeEach(async () => {
     await client.query("TRUNCATE order_events, webhook_events, orders, items, sellers RESTART IDENTITY CASCADE");
+    // Fixed seller ids across tests → the create_order per-account bucket
+    // must start empty per test (docs/specs/order-create-rate-limit.md).
+    orderCreateLimiter.reset();
     await client.query(
       "INSERT INTO sellers (id, api_key_hash, display_name, email) VALUES ($1, 'gate-a', 'chat-a', 'a@x') , ($2, 'gate-b', 'chat-b', 'b@x')",
       [sellerA.id, sellerB.id],

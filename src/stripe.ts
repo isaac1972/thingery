@@ -43,6 +43,16 @@ import { RateLimiter } from "./rate-limit.js";
  *  renders, and log a `rate_limit` security event ("/mcp", THI-112 H4.2). */
 export const payoutSetupLimiter = new RateLimiter(10, 60 * 60_000);
 
+/** THI-2294 SB-8 (seller-balance spec §S8): the get_seller_balance MCP tool's
+ *  read budget — 30/hour per seller, real Stripe reads behind it (balance +
+ *  payouts + account per call). Same fail-closed posture as the setup
+ *  limiter: kill-switch check first (unconfigured deployments never consume
+ *  the bucket), over-limit reads fail closed with `rate_limited` and log a
+ *  `rate_limit` security event. Distinct bucket from the REST balance read
+ *  (routes.ts) — each surface carries its own budget, the established
+ *  per-surface pattern. */
+export const sellerBalanceLimiter = new RateLimiter(30, 60 * 60_000);
+
 /** A6 (THI-1624): explicit API-version pin — the SDK's typed version, written
  *  as a literal `satisfies Stripe.LatestApiVersion`. A literal (NOT the SDK's
  *  silent default or the API_VERSION static) is the point: bumping the stripe
@@ -769,14 +779,48 @@ export async function getOrCreateStripeAccount(
   return reread.rows[0]?.stripe_account_id ?? account.id;
 }
 
+/** THI-2294 F2 (seller-balance spec §S2/§S8, rev 6): Stripe ACCEPTS hosted
+ *  onboarding links for `dashboard: none` accounts (THI-2293 spike evidence),
+ *  so "dead" is enforced here, fail closed — on a SELLER_MANUAL_PAYOUTS
+ *  deployment no Stripe-hosted flow may ever exist (board decision 1: the
+ *  platform owns requirement collection on its own activation page). The
+ *  mint throws this explicit error and fires a deduped operator alert
+ *  (opalert:payout_hosted_link_disabled:{account_id}); callers surface it as
+ *  a machine-readable failure, never a hosted URL. Flag off ⇒ byte-identical
+ *  behaviour (O5). */
+export class PayoutHostedLinkDisabledError extends Error {
+  constructor(readonly stripeAccountId: string) {
+    super(
+      `payout hosted onboarding link disabled for ${stripeAccountId} — SELLER_MANUAL_PAYOUTS deployment; use the Thingery activation page`,
+    );
+    this.name = "PayoutHostedLinkDisabledError";
+  }
+}
+
 /** Stripe-hosted onboarding link (Accounts v2 account_links, §6.3 + THI-1681).
  *  Single-use, HTTPS-only URLs (even in sandbox); refresh/return both land on
- *  the payout-setup page, which re-calls get_payout_setup for a fresh link. */
+ *  the payout-setup page, which re-calls get_payout_setup for a fresh link.
+ *  THI-2294 F2: refused outright on flag-on deployments — see
+ *  PayoutHostedLinkDisabledError. */
 export async function createOnboardingLink(
   stripeAccountId: string,
   baseUrl: string,
   stripe: Stripe = getStripe() ?? undefined!,
 ): Promise<Stripe.V2.Core.AccountLink> {
+  if (orderFlowConfig().sellerManualPayouts) {
+    console.error(
+      `[payouts] hosted onboarding link refused for ${stripeAccountId} — SELLER_MANUAL_PAYOUTS deployment (THI-2294 F2)`,
+    );
+    // The console.error floor already fired; the alert must never break the
+    // refusal path itself (same posture as alertLabelRefundStackIfPresent).
+    await planOperatorAlert({
+      kind: "payout_hosted_link_disabled",
+      ref: `payout_hosted_link_disabled:${stripeAccountId}`,
+      subject: "Hosted onboarding link mint attempted on a manual-payouts deployment",
+      payload: { stripe_account_id: stripeAccountId },
+    }).catch(() => undefined);
+    throw new PayoutHostedLinkDisabledError(stripeAccountId);
+  }
   return stripe.v2.core.accountLinks.create({
     account: stripeAccountId,
     use_case: {

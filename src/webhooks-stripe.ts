@@ -776,6 +776,49 @@ export async function processStripeEvent(event: Stripe.Event, db: PoolClient, cf
       });
       return;
     }
+    case "payout.paid": {
+      // THI-2294 §S4 (SB-6): the seller-side bank transfer completed — tell
+      // the seller ("your bank transfer completed", at-most-once per payout
+      // via `payout_paid:{payout_id}` riding the webhook_events dedupe).
+      // A6 posture: the orders are already paid_out and no order transition
+      // applies — no order-row writes. Flag-gated (O5): this notification is
+      // a §S4 behavior; flag-off deployments keep byte-identical handling
+      // (falls through to the unknown-case default).
+      if (!cfg.sellerManualPayouts) return;
+      const paid = object as unknown as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        arrival_date?: number;
+      };
+      if (!paid.id) return;
+      const paidAccountId = event.account ?? null;
+      if (!paidAccountId) return; // platform payout — no seller to notify
+      const seller = await db.query<{ id: string; email: string | null }>(
+        "SELECT id, email FROM sellers WHERE stripe_account_id = $1",
+        [paidAccountId],
+      );
+      const sellerId = seller.rows[0]?.id;
+      if (!sellerId || !seller.rows[0].email) {
+        console.info(`[webhooks:stripe] payout.paid ${paid.id}: no seller match for ${paidAccountId} — nothing to notify`);
+        return;
+      }
+      await planAccountNotification({
+        recipientId: sellerId,
+        toEmail: seller.rows[0].email,
+        eventType: "seller.payout_bank_paid",
+        role: "seller",
+        subject: "Your bank transfer completed — Thingery",
+        payload: {
+          payout_id: paid.id,
+          amount: paid.amount ?? null,
+          currency: paid.currency ?? null,
+        },
+        dedupeKey: `payout_paid:${paid.id}`,
+        client: db,
+      });
+      return;
+    }
     case "account.updated": {
       const account = object as unknown as Stripe.Account & { capabilities?: { transfers?: string } };
       // F5: known connected accounts only — unknown ids change nothing.

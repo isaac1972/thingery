@@ -38,6 +38,24 @@ export type OperatorAlertKind =
   // and its escalation twin when the bounded retries exhaust.
   | "reversal_failed"
   | "reversal_escalated"
+  // THI-2294 §S4 (SB-6): holding-limit sweep invariant arm + N3/RA5
+  // deadline-escalation ladder. deadline_withhold is the RA5 fail-secure
+  // branch (fraud indicator — money stays put past the Stripe period);
+  // holding_override is its audited twin (no indicator — documented admin
+  // override releases the payout despite the hold).
+  | "holding_limit"
+  | "deadline_risk"
+  | "deadline_escalation"
+  | "deadline_withhold"
+  | "holding_override"
+  | "sweep_payout_error"
+  | "balance_sweep_backlog"
+  // THI-2913 C1a (Security THI-2921): a sweep refund (rules 2/3/2b) that
+  // succeeded but lost the transition CAS to a delivered/in_transit winner —
+  // the buyer is already refunded while the order can still reach payout;
+  // the refund_id was persisted and the payout guard (C1b) holds. Operator
+  // reconciles the raced order (refund + undeliverable-order resolution).
+  | "refund_race_orphan"
   // THI-2294 seller-balance SB-2 (spec rev 6 §S1): account.updated-derived
   // payout-security alerts. Refs (→ dedupe_key `opalert:{ref}`):
   //   payout_requirements        requirements:{account_id}:{deadline-or-items-hash}
@@ -47,7 +65,10 @@ export type OperatorAlertKind =
   | "payout_requirements"
   | "payout_bank_change"
   | "payout_account_email_change"
-  | "payout_schedule_not_manual";
+  | "payout_schedule_not_manual"
+  // THI-2294 F2 (SB-7): hosted-link mint attempted on a manual-payouts
+  // deployment — fail-closed refusal, deduped per account.
+  | "payout_hosted_link_disabled";
 
 /** Shared account-less outbox writer: one row (notification_id NULL) with
  *  ON CONFLICT (dedupe_key) DO NOTHING, ride-or-own transaction. Riding
