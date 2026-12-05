@@ -82,7 +82,7 @@ const STATE_BRANCH = "ops/merge-freeze";
 const STATE_PATH = "ops/merge-freeze.json";
 const TRACKING_TITLE = "Merge-freeze state";
 const MAX_PAGES = 20;
-const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-machine", "thingery-review-bot[bot]"]);
+const BOT_REVIEWER_LOGINS = new Set(["thingery-review-machine", "thingery-review-bot[bot]"]);
 
 // THI-1989 B1 pin extraction — kept in sync with scripts/check-merge-gate.mjs
 // (canonical helper emission first, loose legacy fallback second).

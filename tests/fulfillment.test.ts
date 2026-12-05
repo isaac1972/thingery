@@ -9,10 +9,10 @@ import type Stripe from "stripe";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setStripeForTests } from "../src/stripe.js";
-import { applyTransition } from "../src/orders.js";
+import { applyTransition, IllegalTransitionError } from "../src/orders.js";
 import { createOrder, shareShippingAddress } from "../src/order-flow.js";
 import { OrderFlowError, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds, buyShippingLabel, MAX_LABELS_PER_SELLER_PER_DAY } from "../src/fulfillment.js";
-import { runSweeps } from "../src/orders-sweep.js";
+import { runSweeps, MAX_TRACKER_REGISTRATION_ATTEMPTS } from "../src/orders-sweep.js";
 import { registerTools } from "../src/tools.js";
 import { pool } from "../src/db.js";
 import { processStripeEvent } from "../src/webhooks-stripe.js";
@@ -284,6 +284,86 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
 
     const outsider = await confirmReceipt(order.id, sellerId).catch((e: unknown) => e as OrderFlowError); // seller is not the buyer
     expect((outsider as OrderFlowError).code).toBe("not_found");
+  });
+
+  // -----------------------------------------------------------------------
+  // #6c (THI-2908 F1, Security THI-2921 condition C2 merge-gate tests):
+  // buyer confirm_receipt from label_issued → delivered. Mirror of #13 —
+  // same 48h window, both payment modes, payout math unchanged, no bespoke
+  // path (confirmReceipt's existing sold+shipping refusal still gates).
+  // -----------------------------------------------------------------------
+
+  it("#6c: confirm_receipt from label_issued → delivered, 48h window (stripe)", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6A" });
+    const delivered = await confirmReceipt(order.id, buyerId);
+    expect(delivered.status).toBe("delivered");
+    expect(delivered.dispute_deadline).not.toBeNull();
+    const hours = (new Date(delivered.dispute_deadline!).getTime() - Date.now()) / 3600_000;
+    expect(hours).toBeGreaterThan(47);
+    expect(hours).toBeLessThan(49);
+  });
+
+  it("#6c: confirm_receipt from label_issued → delivered, 48h window (off_platform)", async () => {
+    const order = await seedOrder({ mode: "off_platform" });
+    await confirmPayment(order.id, sellerId, "cash");
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6B" });
+    const delivered = await confirmReceipt(order.id, buyerId);
+    expect(delivered.status).toBe("delivered");
+    expect(delivered.dispute_deadline).not.toBeNull();
+    const hours = (new Date(delivered.dispute_deadline!).getTime() - Date.now()) / 3600_000;
+    expect(hours).toBeGreaterThan(47);
+    expect(hours).toBeLessThan(49);
+  });
+
+  it("#6c guards: sold+shipping still refused (fulfillment_mismatch); carrier event after the confirm is an illegal loser", async () => {
+    const order = await seedOrder({ mode: "stripe", onboarded: true });
+    await applyTransition({ orderId: order.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    const early = await confirmReceipt(order.id, buyerId).catch((e: unknown) => e as OrderFlowError);
+    expect((early as OrderFlowError).code).toBe("fulfillment_mismatch"); // preserved verbatim
+
+    await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "T6C" });
+    await confirmReceipt(order.id, buyerId); // #6c → delivered
+    // A carrier_update that lost the race to the buyer's #6c confirm is an
+    // illegal loser: delivered has no carrier_update exit, the CAS refuses.
+    const loser = await applyTransition({ orderId: order.id, trigger: "carrier_update", actor: { type: "carrier", id: "evt_late" } }).catch((e: unknown) => e);
+    expect(loser).toBeInstanceOf(IllegalTransitionError);
+    const status = await db.query<{ status: string }>("SELECT status FROM orders WHERE id = $1", [order.id]);
+    expect(status.rows[0].status).toBe("delivered");
+  });
+
+  it("#6c payout math: quote-mode delivered → price-only transfer; flat-mode → price+shipping", async () => {
+    // Quote mode (§3): shipping_price_cents stored 0 at create, the label line
+    // lives in label_quote. The fake charge carries the buyer's real total
+    // (10000 item + 500 label line = 10500); the seller's transfer must be
+    // price-only (10000) — the label line is the buyer's money, never the
+    // seller's (payoutBaseCents excludes it by construction).
+    const quote = await seedOrder({ mode: "stripe", onboarded: true });
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    await applyTransition({ orderId: quote.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await db.query("UPDATE orders SET shipping_price_cents = 0, label_quote = $2::jsonb WHERE id = $1", [
+      quote.id,
+      JSON.stringify({ shipment_id: "shp_6c", rate_id: "rate_6c", carrier: "DHLExpress", service: "ExpressWorldwide", amount_cents: 500, currency: "EUR" }),
+    ]);
+    await recordTracking(quote.id, sellerId, { carrier: "DHL", trackingCode: "T6D" });
+    await confirmReceipt(quote.id, buyerId); // #6c → delivered
+    const r1 = await releaseFunds(quote.id, buyerId);
+    expect(r1.order.status).toBe("payout_pending");
+    expect(calls).toEqual([`transfers.create:payout:${quote.id}:10000`]);
+
+    // Flat mode: shipping_price_cents stays 500 → payout = price + shipping.
+    setStripeForTests(null);
+    const flat = await seedOrder({ mode: "stripe", onboarded: true });
+    const flatFake = fakeStripe();
+    setStripeForTests(flatFake.client);
+    await applyTransition({ orderId: flat.id, trigger: "stripe_payment", actor: { type: "stripe", id: "evt" }, sets: { payment_intent_id: `pi_${n}` } });
+    await recordTracking(flat.id, sellerId, { carrier: "DHL", trackingCode: "T6E" });
+    await confirmReceipt(flat.id, buyerId); // #6c → delivered
+    const r2 = await releaseFunds(flat.id, buyerId);
+    expect(r2.order.status).toBe("payout_pending");
+    expect(flatFake.calls).toEqual([`transfers.create:payout:${flat.id}:10500`]);
   });
 
   it("open_dispute: within window → disputed; after window → dispute_window_closed", async () => {
@@ -1358,5 +1438,157 @@ describe.skipIf(!available)("fulfillment tools (DB)", () => {
     // Second pass: nothing left to do (dedupe by durable state).
     const again = await runSweeps();
     expect(again["10-label-line-refund"].acted).toBe(0);
+  });
+
+  // --- THI-2914 (fix F3, Security C4): bounded tracker-registration retry
+  // (sweep rule 12) + note separator. The live failure: Shippo /tracks HTTP
+  // 400 left tracking recorded with no tracker — no carrier events, so the
+  // order stalls in label_issued forever.
+
+  it("THI-2914 sweep rule 12: retries a failed tracker registration — tracker stored + tracker_registered event", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false, status: 500 })) as typeof fetch; // inline attempt 1 fails
+    const first = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "RT1" });
+    expect(first.order.tracker_id).toBeNull();
+    globalThis.fetch = (async () => ({ ok: true, json: async () => ({ id: "trk_retry" }) })) as typeof fetch;
+    try {
+      const report = await runSweeps();
+      expect(report["12-tracker-retry"].acted).toBe(1);
+      const row = await db.query<{ tracker_id: string | null; status: string }>("SELECT tracker_id, status FROM orders WHERE id = $1", [order.id]);
+      expect(row.rows[0].tracker_id).toBe("trk_retry");
+      expect(row.rows[0].status).toBe("label_issued"); // no state change
+      const evt = await db.query("SELECT payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registered'", [order.id]);
+      expect(evt.rowCount).toBe(1);
+      expect(evt.rows[0].payload).toEqual({ carrier: "UPS", tracking_code: "RT1" });
+      // Second pass: durable state (tracker_id set) — never re-selected.
+      expect((await runSweeps())["12-tracker-retry"].acted).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it(`THI-2914: tracker-registration attempts are capped at ${MAX_TRACKER_REGISTRATION_ATTEMPTS} per tracking code (inline + sweep combined)`, async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls += 1; return { ok: false, status: 400 }; }) as typeof fetch;
+    try {
+      await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "BND1" }); // attempt 1 (inline)
+      await runSweeps(); // attempt 2
+      await runSweeps(); // attempt 3 — budget reached
+      const afterBudget = calls;
+      expect(afterBudget).toBe(3);
+      await runSweeps(); // bound: no further provider calls, ever
+      await runSweeps();
+      expect(calls).toBe(afterBudget);
+      const evt = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed'", [order.id]);
+      expect(evt.rows[0].c).toBe(MAX_TRACKER_REGISTRATION_ATTEMPTS);
+      const last = await db.query("SELECT payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' ORDER BY created_at DESC LIMIT 1", [order.id]);
+      expect(last.rows[0].payload).toMatchObject({ tracking_code: "BND1", attempt: 3, source: "sweep" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914: a #23 correction to a new tracking code opens a fresh retry budget", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls += 1; return { ok: false, status: 400 }; }) as typeof fetch;
+    try {
+      await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "OLD1" }); // OLD1 attempt 1
+      await runSweeps(); // OLD1 attempt 2
+      await runSweeps(); // OLD1 attempt 3 — OLD1 exhausted
+      const exhausted = calls;
+      await runSweeps();
+      expect(calls).toBe(exhausted);
+      const corrected = await recordTracking(order.id, sellerId, { carrier: "GLS", trackingCode: "NEW2" }); // NEW2 attempt 1 (inline, #23 correction)
+      expect(corrected.order.tracking_code).toBe("NEW2");
+      expect(corrected.order.tracker_id).toBeNull();
+      await runSweeps(); // NEW2 attempt 2 — fresh budget, provider is called again
+      expect(calls).toBe(exhausted + 2); // correction + one sweep retry
+      const old1 = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' AND payload->>'tracking_code' = 'OLD1'", [order.id]);
+      const new2 = await db.query("SELECT count(*)::int AS c FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' AND payload->>'tracking_code' = 'NEW2'", [order.id]);
+      expect(old1.rows[0].c).toBe(3);
+      expect(new2.rows[0].c).toBe(2);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914: the record_tracking note joins failure + outcome sentences with a separator (server-constructed strings only)", async () => {
+    const order = await seedQuoteModeSoldOrder();
+    const { client } = stripeWithRefunds();
+    setStripeForTests(client);
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false, status: 400 })) as typeof fetch;
+    try {
+      const result = await recordTracking(order.id, sellerId, { carrier: "DHL", trackingCode: "SEP1" });
+      expect(result.note).toContain("retry with a corrected record_tracking call. Tracking recorded.");
+      expect(result.note).not.toContain("call.Tracking");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("THI-2914 sweep rule 12: degraded (no provider key) — rule opens its bucket, no attempts, no events", async () => {
+    const order = await seedOrder(); // no EASYPOST_API_KEY: record_tracking stores without automation
+    await confirmPayment(order.id, sellerId);
+    const stored = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "DG1" });
+    expect(stored.order.tracker_id).toBeNull();
+    const report = await runSweeps();
+    expect(report["12-tracker-retry"]).toEqual({ acted: 0, skipped: 0, errored: 0 });
+    const evt = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type IN ('tracker_registration_failed','tracker_registered')", [order.id]);
+    expect(evt.rowCount).toBe(0);
+  });
+
+  // --- THI-2941 (Security, PR #548 follow-up): provider-adapter error text
+  // must never reach order_events.reason verbatim. A raw network-layer throw
+  // (fetch TypeError) can embed the request URL and Authorization fragments —
+  // the transport boundary (withBoundedProviderErrors, src/shipping/registry.ts)
+  // normalizes ANY adapter throw to the canonical `${id} ${op} failed` shape
+  // before both persistence sites (record_tracking inline + sweep rule 12)
+  // store `(err as Error).message`. Regression: fails against pre-THI-2941
+  // code, where the raw TypeError message was persisted as-is.
+  it("THI-2941: raw adapter/network error text never reaches order_events.reason (inline + sweep rule 12)", async () => {
+    process.env.EASYPOST_API_KEY = "EZTK_TEST_KEY";
+    const order = await seedOrder();
+    await confirmPayment(order.id, sellerId);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new TypeError("fetch failed: POST https://api.easypost.com/v2/trackers Authorization: Basic EZTK_SECRET_POISON");
+    }) as typeof fetch;
+    try {
+      const stored = await recordTracking(order.id, sellerId, { carrier: "UPS", trackingCode: "SAN1" });
+      expect(stored.order.tracker_id).toBeNull(); // degraded as before — only the reason text changed
+      const q = () =>
+        db.query<{ reason: string; payload: Record<string, unknown> }>(
+          "SELECT reason, payload FROM order_events WHERE order_id = $1 AND event_type = 'tracker_registration_failed' ORDER BY created_at",
+          [order.id],
+        );
+      let evts = await q();
+      expect(evts.rowCount).toBe(1);
+      expect(evts.rows[0].reason).toBe("easypost register_tracker failed");
+      expect(evts.rows[0].reason).not.toContain("easypost.com");
+      expect(evts.rows[0].reason).not.toContain("EZTK_SECRET_POISON");
+      expect(evts.rows[0].payload).toMatchObject({ carrier: "UPS", tracking_code: "SAN1", source: "record_tracking" });
+
+      await runSweeps(); // rule 12 retries through the same boundary
+      evts = await q();
+      expect(evts.rowCount).toBe(2);
+      expect(evts.rows[1].reason).toBe("easypost register_tracker failed");
+      expect(evts.rows[1].reason).not.toContain("EZTK_SECRET_POISON");
+      expect(evts.rows[1].payload).toMatchObject({ tracking_code: "SAN1", attempt: 2, source: "sweep" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });

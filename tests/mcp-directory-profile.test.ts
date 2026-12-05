@@ -27,7 +27,7 @@ import crypto from "node:crypto";
 import pg from "pg";
 import { mcpRoutes, TOOL_NAMES } from "../src/mcp-gate.js";
 import { RateLimiter } from "../src/rate-limit.js";
-import { registerTools, parseToolProfile, DIRECTORY_PROFILE_TOOLS, PROTECTED_TOOLS, SESSION_ONLY_TOOLS } from "../src/tools.js";
+import { registerTools, parseToolProfile, DIRECTORY_PROFILE_TOOLS, FLAG_CONDITIONAL_TOOLS, PROTECTED_TOOLS, SESSION_ONLY_TOOLS } from "../src/tools.js";
 import { apiKeyHash } from "../src/auth.js";
 
 /** THE PIN (THI-614 include list). Sorted alphabetically. Any change here is
@@ -95,6 +95,10 @@ const EXCLUDED_PIN: readonly string[] = [
   "get_api_key_info",
   "get_order",
   "get_payout_setup",
+  // THI-2294 SB-8: the seller's own balance snapshot — account-scoped payout
+ // data, never in the directory listing. Flag-conditional (registered only
+ // on SELLER_MANUAL_PAYOUTS deployments; see the flag-conditional test).
+  "get_seller_balance",
   "list_addresses",
   "list_connected_apps",
   "list_notifications",
@@ -195,16 +199,21 @@ describe("directory profile pin (registration-time gating)", () => {
     registerTools(server, { seller: null });
     expect(registered.size).toBe(43);    // The base surface carries every non-session excluded tool; the 3
     // session-only ones join only under a web session (next test).
-    const baseExcluded = EXCLUDED_PIN.filter((n) => !SESSION_ONLY_TOOLS.has(n));
+    const baseExcluded = EXCLUDED_PIN.filter(
+      (n) => !SESSION_ONLY_TOOLS.has(n) && !FLAG_CONDITIONAL_TOOLS.has(n),
+    );
     expect(baseExcluded.length).toBe(24);
     for (const name of baseExcluded) {
       expect(registered.has(name)).toBe(true);
     }
     // Cross-drift with the funnel instrumentation set (same invariant as
     // tests/tool-call-events.test.ts, from the directory side): the anonymous
-    // registration is exactly TOOL_NAMES minus the session-only tools.
+    // registration is exactly TOOL_NAMES minus the session-only and
+    // flag-conditional tools (flag off in this suite — O5 byte-identical).
     expect([...registered.keys()].sort()).toEqual(
-      [...TOOL_NAMES].filter((n) => !SESSION_ONLY_TOOLS.has(n)).sort(),
+      [...TOOL_NAMES].filter(
+        (n) => !SESSION_ONLY_TOOLS.has(n) && !FLAG_CONDITIONAL_TOOLS.has(n),
+      ).sort(),
     );
   });
 
@@ -230,7 +239,35 @@ describe("directory profile pin (registration-time gating)", () => {
     const dir = captureServer();
     registerTools(dir.server, { seller: fakeSeller, credential: "session" }, "directory");
     expect([...dir.registered.keys()].sort()).toEqual([...DIRECTORY_PIN]);
-    // And the full session surface is exactly the funnel set (43).    expect([...full.registered.keys()].sort()).toEqual([...TOOL_NAMES].sort());
+    // And the full session surface (flag off) is the funnel set minus the
+    // flag-conditional tool.
+    expect([...full.registered.keys()].sort()).toEqual(
+      [...TOOL_NAMES].filter((n) => !FLAG_CONDITIONAL_TOOLS.has(n)).sort(),
+    );
+  });
+
+  it("flag-conditional balance tool (THI-2294 SB-8): full surface only, flag on; never directory", () => {
+    const fakeSeller = { id: "11111111-1111-1111-1111-111111111111" } as import("../src/db.js").SellerRow;
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    try {
+      const full = captureServer();
+      registerTools(full.server, { seller: fakeSeller, credential: "session" });
+      expect(full.registered.size).toBe(47);
+      expect(full.registered.has("get_seller_balance")).toBe(true);
+      // Anonymous full surface also gains it (handler 401s without a seller,
+      // same parity as get_payout_setup).
+      const anon = captureServer();
+      registerTools(anon.server, { seller: null });
+      expect(anon.registered.size).toBe(44);
+      expect(anon.registered.has("get_seller_balance")).toBe(true);
+      // The directory profile NEVER lists it — account-scoped payout data,
+ // with or without a session, with or without the flag.
+      const dir = captureServer();
+      registerTools(dir.server, { seller: fakeSeller, credential: "session" }, "directory");
+      expect(dir.registered.has("get_seller_balance")).toBe(false);
+    } finally {
+      delete process.env.SELLER_MANUAL_PAYOUTS;
+    }
   });
 
   it("included per-account tools keep their 401-gate annotation (THI-11 §2.10c)", () => {
@@ -316,7 +353,9 @@ describe("/mcp?profile=directory (HTTP, DB-free)", () => {
   it("default /mcp (no param) still serves the full surface (43 tools for a non-session caller)", async () => {
     const names = await toolNames("/mcp");
     expect(names.length).toBe(43);
-    for (const name of EXCLUDED_PIN.filter((n) => !SESSION_ONLY_TOOLS.has(n))) {
+    for (const name of EXCLUDED_PIN.filter(
+      (n) => !SESSION_ONLY_TOOLS.has(n) && !FLAG_CONDITIONAL_TOOLS.has(n),
+    )) {
       expect(names).toContain(name);
     }
   });

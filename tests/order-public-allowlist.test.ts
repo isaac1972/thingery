@@ -84,13 +84,13 @@ const VIEW_FIELDS = [...ROW_FIELDS, "item_title", "payment_url"];
 type ToolResult = { content: { text: string }[] };
 type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>;
 
-function toolHandlers(): Map<string, ToolHandler> {
+function toolHandlers(viewerId: string = orderRow.buyer_id): Map<string, ToolHandler> {
   const handlers = new Map<string, ToolHandler>();
   const fakeServer = {
     registerTool: (name: string, _config: unknown, handler: ToolHandler) => handlers.set(name, handler),
   };
   // Only the id is read by these handlers; the rest of SellerRow is irrelevant here.
-  registerTools(fakeServer as never, { seller: { id: orderRow.buyer_id } as never });
+  registerTools(fakeServer as never, { seller: { id: viewerId } as never });
   return handlers;
 }
 
@@ -165,6 +165,28 @@ describe("order tools expose an explicit allowlist of fields", () => {
         service: "Classic",
       },
     });
+  });
+
+  it("shows the seller what a paid label will be bought with, and nobody else", async () => {
+    expect(await orderReturnedBy("get_order")).not.toHaveProperty("label_basis");
+
+    const asSeller = async () => {
+      const handler = toolHandlers(orderRow.seller_id).get("get_order")!;
+      const result = await handler({ order_id: ORDER_ID });
+      return (JSON.parse(result.content[0].text) as { order: Record<string, unknown> }).order;
+    };
+    vi.mocked(getOrderView).mockResolvedValue({
+      ...orderView,
+      label_quote: { ...orderRow.label_quote, origin: { ...orderRow.label_quote.origin, email: "seller@x.dev" } },
+    } as never);
+    expect((await asSeller()).label_basis).toEqual({
+      from_address: { name: "Seller", line1: "Via Orig 1", city: "Turin", postal_code: "10121", country: "IT" },
+      weight_grams: 2000,
+      dimensions_mm: null,
+    });
+
+    vi.mocked(getOrderView).mockResolvedValue({ ...orderView, status: "label_issued" } as never);
+    expect(await asSeller()).not.toHaveProperty("label_basis");
   });
 
   it("keeps a null payment_url as null on get_order", async () => {

@@ -21,6 +21,39 @@ may change without a major version bump.
   first page marks the thread read for the caller's account. The other party
   never sees it. The tool is no longer annotated read-only.
 
+### Fixed
+
+- **Orders with recorded tracking no longer stall when carrier tracker
+  registration fails.** A failed `record_tracking` tracker registration
+  (e.g. a Shippo HTTP 400) left the order with tracking stored but no
+  carrier tracker — no carrier events ever arrived, so the order sat in
+  `label_issued`/`in_transit` forever. A new bounded sweep retry registers
+  the tracker automatically: at most 3 attempts per tracking code (inline
+  + sweep combined), one per sweep pass (10-min cadence), every failure
+  still event-logged (`tracker_registration_failed`), success logged as
+  `tracker_registered`; a tracking correction (#23) opens a fresh budget.
+  `record_tracking` notes now join the failure and outcome sentences with
+  a proper separator instead of concatenating them directly.
+
+- **Provider-adapter error text is now normalized before it can be stored
+  or surfaced.** Every shipping-provider call crosses a central error
+  boundary (`withBoundedProviderErrors`, applied in the provider registry):
+  typed provider faults (`ProviderError` — op name + HTTP status +
+  enum-ish provider code; `TerminalProviderError` — outcome-unknown
+  terminal faults) pass through unchanged, local deadline aborts keep
+  their contract, and any other throw is replaced by a bounded
+  `` `<provider id> <op> failed` `` message (original kept as `cause` for
+  server-side logs only). Raw adapter/network error text (request URLs,
+  Authorization fragments, response-body snippets) can therefore never
+  land in `order_events.reason` (e.g. `tracker_registration_failed`) or
+  seller-facing error messages, including from future provider adapters.
+  §5.3 label re-quote semantics are preserved exactly: re-quote still
+  engages only on typed, known-outcome provider refusals — outcome-unknown
+  faults stay terminal (double-purchase guard). Provider-controlled
+  transaction status text embedded in Shippo label-purchase errors is
+  allowlisted to a short token. No observable message string changes for
+  today's typed provider faults.
+
 ## [0.3.0] - 2026-12-04
 
 ### Upgrading from 0.2.0
