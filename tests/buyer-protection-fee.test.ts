@@ -1,7 +1,6 @@
-// D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2,
-// request_confirmation a123166a; spec docs/specs/buyer-protection-fee.md).
+// D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md).
 //
-// Covers the four board invariants at unit level:
+// Covers the four spec invariants at unit level:
 //  R-constants — 2% and €0.40 live in exactly one module; the fee function is
 //                the only calculator (round_to_cent(2% × base) + €0.40).
 //  R1 payout   — seller net = payout base is byte-identical with fee 0 and
@@ -36,7 +35,7 @@ import {
 // ---------------------------------------------------------------- constants
 
 describe("fee constants — single source of truth", () => {
-  it("pins the board-approved amounts (THI-1784 rev 2: 2% + €0.40)", () => {
+  it("pins the approved amounts (2% + €0.40)", () => {
     expect(BUYER_PROTECTION_RATE_BPS).toBe(200);
     expect(BUYER_PROTECTION_FIXED_CENTS).toBe(40);
     expect(BUYER_PROTECTION_LINE_NAME).toBe("Buyer protection");
@@ -210,7 +209,7 @@ describe("R1 invariant — the fee never touches seller net", () => {
     // (probe THI-2473 direction inverted for a synthetic pair). The seller's
     // share is round(gross × bt / chargeTotal) — with the fee in the
     // denominator the item+shipping share is preserved as closely as integer
-    // cents allow; the fee's pro-rata share funds the pool (THI-1782).
+    // cents allow; the fee's pro-rata share funds the pool.
     const withFee = await sellerNetTransfer(
       { ...payoutOrder, buyer_protection_fee_cents: 250 },
       stripeReturning(piWith({ chargeAmount: 10750, btAmount: 2205, btCurrency: "gbp" })),

@@ -171,8 +171,7 @@ export async function createCheckoutSession(
       },
     });
   }
-  // D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2; spec
-  // docs/specs/buyer-protection-fee.md): ONE extra line inside this same
+  // D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): ONE extra line inside this same
   // charge — a second charge would add another Stripe fixed fee and read
   // hostile at checkout. The line name renders from the single constants
  // source (src/fees.ts); the amount is the value the caller persisted on

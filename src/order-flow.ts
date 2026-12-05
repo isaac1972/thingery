@@ -415,8 +415,7 @@ export async function createOrder(
     if (mode === "stripe") {
       const stripe = getStripe();
       if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
-      // D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2;
-      // spec docs/specs/buyer-protection-fee.md): computed ONCE here via the
+      // D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): computed ONCE here via the
       // single-source constants module, persisted on the row in the same
       // statement that records the checkout session, and rendered by the
       // session as ONE extra line inside THIS charge. Quote mode: the base is

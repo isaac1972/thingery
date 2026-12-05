@@ -535,8 +535,7 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address_shared_at TIMESTAMP
 -- unchanged. bought_at (ISO UTC) is the A2 daily-budget aggregation key.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_purchase JSONB;
 -- {shipment_id, rate_id, carrier, service, cost_cents, currency, bought_at}
--- D3 buyer-protection fee (board decision 2026-12-05, THI-1784 rev 2; spec
--- docs/specs/buyer-protection-fee.md): the single extra line charged to
+-- D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): the single extra line charged to
 -- buyers on card-native Stripe orders — round_to_cent(2% × (item + shipping))
 -- + €0.40, computed ONCE in src/fees.ts (the only place the constants live)
 -- and stored at order creation. 0 = no fee line: off_platform orders, and

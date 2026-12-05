@@ -1,7 +1,7 @@
-// D3 buyer-protection fee — the SINGLE SOURCE OF TRUTH for the fee the board
-// approved on 2026-12-05 (THI-1784 plan rev 2, request_confirmation a123166a;
-// cost model THI-1782 c76bd3af; account fee schedule verified THI-1786; spec
-// docs/specs/buyer-protection-fee.md).
+// D3 buyer-protection fee — the SINGLE SOURCE OF TRUTH for the fee this
+// product charges on card-native Stripe orders (spec
+// docs/specs/buyer-protection-fee.md; amounts pinned by
+// tests/buyer-protection-fee.test.ts).
 //
 // What it is: buyers on card-native Stripe orders pay one extra "Buyer
 // protection" line inside the SAME Stripe charge — 2% × (item + shipping) +
@@ -30,7 +30,7 @@ export const BUYER_PROTECTION_LINE_NAME = "Buyer protection";
 /**
  * The fee: round_to_cent(2% × base) + €0.40, integer cents in and out.
  * `Math.round` on a positive base is round-half-up at the cent — the rounding
- * the board decision names ("rounded to the cent").
+ * the accepted fee model names ("rounded to the cent").
  */
 export function buyerProtectionFeeCents(baseCents: number): number {
   return Math.round((baseCents * BUYER_PROTECTION_RATE_BPS) / 10_000) + BUYER_PROTECTION_FIXED_CENTS;

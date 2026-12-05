@@ -12,7 +12,7 @@ may change without a major version bump.
 
 ### Added
 
-- **Buyer protection fee on card orders (board decision 2026-12-05).** Stripe
+- **Buyer protection fee on card orders.** Stripe
   orders now charge buyers one extra "Buyer protection" line inside the same
   Checkout charge: 2% × (item + shipping) + €0.40, rounded to the cent. It
   funds the platform-borne Stripe costs (dispute fees, unreturned refund
