@@ -97,6 +97,17 @@ everything else still works — skip step 1 and identify the item yourself.
    either attach one more turn or give the item page URL as the place to snap or upload one
    (it publishes instantly).
 
+## After the sale
+
+When an order completes (delivered past the dispute window, or the buyer releases early), the
+seller's money lands per the deployment's payout mode (`SELLER_MANUAL_PAYOUTS`). On manual-payouts
+deployments it lands on the seller's **Thingery balance** — `get_seller_balance` reads balances and
+recent payouts — and moves to their bank only as a **whole-balance** transfer the person makes on the
+balance page (or automatically once the balance reaches the deployment's holding limit). On other
+deployments it sweeps to the seller's bank on Stripe's schedule. Either way: **agents cannot move
+money — there is no transfer tool.** Point the seller at the balance page and let the person confirm
+the transfer there; "paid out" always means the money reached their Thingery balance, not their bank.
+
 ## Rules
 
 - Never invent condition details you cannot see; say what's unverifiable.

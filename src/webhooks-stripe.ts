@@ -31,9 +31,10 @@ import type Stripe from "stripe";
 import type { PoolClient } from "pg";
 import { pool } from "./db.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
-import { getStripe, createRefundForOrder, isNothingDueRefund, chargeTotalCents } from "./stripe.js";
+import { getStripe, createRefundForOrder, isNothingDueRefund, chargeTotalCents, setManualPayoutSchedule, PayoutScheduleNotManualError } from "./stripe.js";
 import { planAccountNotification } from "./notify/items.js";
 import { planOperatorAlert } from "./notify/operator.js";
+import { applyAccountUpdatedSellerSecurity } from "./notify/seller-security.js";
 import { applyTransition, IllegalTransitionError, TERMINAL_STATUSES, type OrderRow, type OrderStatus } from "./orders.js";
 
 /** Spec §6.5 acceptance failure (F5): stored + logged, NO state change, 2xx —
@@ -276,12 +277,24 @@ async function ingestStripeWebhook(
  *  gate. Same known-account WHERE as the flip; idempotent under redelivery;
  *  never cleared — an account's country is stable data, unlike the
  *  capability flip. Absent/NULL keeps the stored value (legacy accounts
- *  stay NULL until Stripe delivers their next account event). */
+ *  stay NULL until Stripe delivers their next account event).
+ *  THI-2294 F3 flip gate (spec rev 6, manual payouts flag): before setting
+ *  stripe_onboarded_at, assert the account's balance_settings payout
+ *  schedule is `manual`; if not, attempt EXACTLY ONE repair (set manual);
+ *  if that fails the account does not become payout-ready (no flip) and a
+ *  deduped `schedule_not_manual:{account_id}` opalert fires. This closes
+ *  SB-1's carried crash-window (account-id stored before the schedule was
+ *  set) at the flip itself, for BOTH event generations — the shared writer
+ *  is the one structural place to assert it. Flag-off deployments skip the
+ *  gate entirely (O5: byte-identical). Transient Stripe errors on the
+ *  assert throw (500 → rule-6 reprocess); only a definitive
+ *  PayoutScheduleNotManualError fails the flip closed. */
 async function flipSellerOnboarding(
   db: PoolClient,
   accountId: string,
   active: boolean,
   country?: string | null,
+  cfg?: OrderFlowConfig,
 ): Promise<void> {
   if (country) {
     await db.query(
@@ -289,12 +302,6 @@ async function flipSellerOnboarding(
       [accountId, country],
     );
   }
-  const flipped = await db.query<{ id: string; email: string | null }>(
-    `UPDATE sellers SET stripe_onboarded_at = $2
-      WHERE stripe_account_id = $1 AND $2::timestamptz IS NOT NULL AND stripe_onboarded_at IS NULL
-      RETURNING id, email`,
-    [accountId, active ? new Date() : null],
-  );
   if (!active) {
     await db.query(
       "UPDATE sellers SET stripe_onboarded_at = NULL WHERE stripe_account_id = $1",
@@ -302,6 +309,44 @@ async function flipSellerOnboarding(
     );
     return;
   }
+  if (cfg?.sellerManualPayouts) {
+    const stripe = getStripe();
+    if (!stripe) throw new Error("manual payouts enabled but Stripe is not configured");
+    const settings = await stripe.balanceSettings.retrieve(undefined, { stripeAccount: accountId });
+    if ((settings.payments?.payouts?.schedule?.interval ?? null) !== "manual") {
+      try {
+        await setManualPayoutSchedule(accountId, stripe); // the ONE repair attempt
+      } catch (err) {
+        if (err instanceof PayoutScheduleNotManualError) {
+          // Fail-closed: no payout-ready flip. Deduped opalert — one row
+          // per account, ever, however often Stripe re-asks.
+          await planOperatorAlert({
+            kind: "payout_schedule_not_manual",
+            ref: `schedule_not_manual:${accountId}`,
+            subject: "Payout schedule not manual after repair",
+            payload: {
+              title: "Payout schedule not manual after repair",
+              lines: [
+                `account=${accountId}`,
+                "transfers=active but balance_settings payout schedule is not manual",
+                "one repair attempt failed; account NOT payout-ready (no stripe_onboarded_at)",
+                "check the Stripe dashboard balance_settings before manual intervention",
+              ],
+            },
+            client: db,
+          });
+          return;
+        }
+        throw err; // transient — retryable via rule 6
+      }
+    }
+  }
+  const flipped = await db.query<{ id: string; email: string | null }>(
+    `UPDATE sellers SET stripe_onboarded_at = $2
+      WHERE stripe_account_id = $1 AND $2::timestamptz IS NOT NULL AND stripe_onboarded_at IS NULL
+      RETURNING id, email`,
+    [accountId, active ? new Date() : null],
+  );
   if (flipped.rows[0]) {
     await planAccountNotification({
       recipientId: flipped.rows[0].id,
@@ -434,7 +479,7 @@ async function ingestStripeV2Webhook(
   try {
     await db.query("BEGIN");
     try {
-      await processStripeV2Notification(notif, db);
+      await processStripeV2Notification(notif, db, cfg);
       await db.query("UPDATE webhook_events SET processed_at = now() WHERE id = $1", [storedId]);
       await db.query("COMMIT");
       res.status(200).json({ received: true });
@@ -471,7 +516,11 @@ async function ingestStripeV2Webhook(
 /** Exported for sweep rule 6's v2-aware reprocessor (THI-1698): a stranded
  *  notification is rebuilt from its stored REDACTED payload and re-run
  *  through this exact handler so verify→dedupe semantics cannot drift. */
-export async function processStripeV2Notification(notif: Stripe.V2.Core.EventNotification, db: PoolClient): Promise<void> {
+export async function processStripeV2Notification(
+  notif: Stripe.V2.Core.EventNotification,
+  db: PoolClient,
+  cfg?: OrderFlowConfig,
+): Promise<void> {
   if (notif.type !== "v2.core.account[configuration.recipient].capability_status_updated") return;
   const account = (await notif.fetchRelatedObject()) as
     | {
@@ -487,7 +536,7 @@ export async function processStripeV2Notification(notif: Stripe.V2.Core.EventNot
   if (!account?.id) throw new WebhookRejectError("capability event without a related account");
   const active =
     account.configuration?.recipient?.capabilities?.stripe_balance?.stripe_transfers?.status === "active";
-  await flipSellerOnboarding(db, account.id, active, account.country);
+  await flipSellerOnboarding(db, account.id, active, account.country, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -727,13 +776,61 @@ export async function processStripeEvent(event: Stripe.Event, db: PoolClient, cf
       });
       return;
     }
+    case "payout.paid": {
+      // THI-2294 §S4 (SB-6): the seller-side bank transfer completed — tell
+      // the seller ("your bank transfer completed", at-most-once per payout
+      // via `payout_paid:{payout_id}` riding the webhook_events dedupe).
+      // A6 posture: the orders are already paid_out and no order transition
+      // applies — no order-row writes. Flag-gated (O5): this notification is
+      // a §S4 behavior; flag-off deployments keep byte-identical handling
+      // (falls through to the unknown-case default).
+      if (!cfg.sellerManualPayouts) return;
+      const paid = object as unknown as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        arrival_date?: number;
+      };
+      if (!paid.id) return;
+      const paidAccountId = event.account ?? null;
+      if (!paidAccountId) return; // platform payout — no seller to notify
+      const seller = await db.query<{ id: string; email: string | null }>(
+        "SELECT id, email FROM sellers WHERE stripe_account_id = $1",
+        [paidAccountId],
+      );
+      const sellerId = seller.rows[0]?.id;
+      if (!sellerId || !seller.rows[0].email) {
+        console.info(`[webhooks:stripe] payout.paid ${paid.id}: no seller match for ${paidAccountId} — nothing to notify`);
+        return;
+      }
+      await planAccountNotification({
+        recipientId: sellerId,
+        toEmail: seller.rows[0].email,
+        eventType: "seller.payout_bank_paid",
+        role: "seller",
+        subject: "Your bank transfer completed — Thingery",
+        payload: {
+          payout_id: paid.id,
+          amount: paid.amount ?? null,
+          currency: paid.currency ?? null,
+        },
+        dedupeKey: `payout_paid:${paid.id}`,
+        client: db,
+      });
+      return;
+    }
     case "account.updated": {
       const account = object as unknown as Stripe.Account & { capabilities?: { transfers?: string } };
       // F5: known connected accounts only — unknown ids change nothing.
       // THI-780 PR 3: badge the seller exactly once per Stripe account on the
       // NULL→set flip (plan §5): re-off cycles never re-badge, and the
-      // notification is idempotent under webhook redelivery.
-      await flipSellerOnboarding(db, account.id, account.capabilities?.transfers === "active", account.country);
+      // notification is idempotent under webhook redelivery. The F3 flip
+      // gate (manual payouts flag) lives inside the shared writer.
+      await flipSellerOnboarding(db, account.id, account.capabilities?.transfers === "active", account.country, cfg);
+      // THI-2294 SB-2: requirements chase + bank-change notice/hold +
+      // connected-email change — flag-gated inside (O5), riding this event's
+      // transaction (commit or roll back with the event).
+      await applyAccountUpdatedSellerSecurity({ db, cfg, event, account });
       return;
     }
     case "charge.dispute.created": {

@@ -112,8 +112,17 @@ async function accountGate(
   // no account gates apply (operator-alerts PR of this phase; ops.* is the
   // THI-1451 item-report mirror — the report alias is an internal mailbox,
   // not a marketplace account, so the Phase 0 gate deliberately bypasses it).
+  // THI-2294 SB-2 (spec rev 6 N4): account-less security.* rows get the same
+  // exemption — these are the security notices (bank change, email change).
+  // They MUST NOT be suppressible: the account gate resolves by to_email,
+  // which for the previous-address copy belongs to no account (fail-closed
+  // skip would silence the exact alarm N4 exists for), and an attacker with
+  // a hijacked session can flip prefs/bounce state — security mail is the
+  // one class that must land regardless. PII discipline F6: payloads carry
+  // ids, addresses and hold timestamps only.
   if (row.notification_id === null &&
-      (row.template.startsWith("operator.") || row.template.startsWith("ops."))) {
+      (row.template.startsWith("operator.") || row.template.startsWith("ops.") ||
+       row.template.startsWith("security."))) {
     return { ok: true };
   }
   const acct = await db.query<{ verified: boolean; bounced: boolean; prefs: unknown }>(

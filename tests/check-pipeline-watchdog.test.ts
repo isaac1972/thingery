@@ -26,6 +26,7 @@ import {
   hashShort,
   isDeployablePath,
   parseArgs,
+  pickDeployedRun,
   selectNewFindings,
   sha256hex,
   snapshotVars,
@@ -160,6 +161,60 @@ describe("deployFindings", () => {
 
   it("a null decision yields no findings", () => {
     expect(deployFindings(null, { drill: true, deployedSha: DRILL_SHA, head: HEAD })).toHaveLength(0);
+  });
+});
+
+describe("pickDeployedRun", () => {
+  // THI-2861: GitHub's filtered listing (`status=success`) dropped a
+  // completed-success run (47370749221) for 9h+, so the watchdog now lists runs
+  // unfiltered and applies the client-side filter below.
+  const run = (over = {}) => ({
+    id: 1,
+    status: "completed",
+    conclusion: "success",
+    event: "push",
+    head_sha: SHA_A,
+    html_url: "https://example.invalid/run/1",
+    run_started_at: "2026-12-04T10:00:00Z",
+    ...over,
+  });
+
+  it("selects a completed/success push run from an unfiltered listing", () => {
+    expect(pickDeployedRun([run()])?.head_sha).toBe(SHA_A);
+    expect(pickDeployedRun([run({ head_sha: SHA_B, id: 2 }), run()])?.id).toBe(2);
+  });
+
+  it("excludes non-success conclusions and non-completed statuses", () => {
+    const listing = [
+      run({ id: 2, conclusion: "failure" }),
+      run({ id: 3, conclusion: "cancelled" }),
+      run({ id: 4, conclusion: "timed_out" }),
+      run({ id: 5, status: "in_progress" }),
+      run({ id: 6, status: "queued" }),
+      run({ id: 7, status: "completed", conclusion: "startup_failure" }),
+    ];
+    expect(pickDeployedRun(listing)).toBeNull();
+    // ...but a success run later in the same listing is still found
+    expect(pickDeployedRun([...listing, run({ id: 8 })])?.id).toBe(8);
+  });
+
+  it("excludes non-deploy events", () => {
+    expect(pickDeployedRun([run({ event: "schedule" }), run({ event: "repository_dispatch" })])).toBeNull();
+    expect(pickDeployedRun([run({ event: "workflow_dispatch", id: 9 })])?.id).toBe(9);
+  });
+
+  it("takes the newest by run_started_at, not list order", () => {
+    const older = run({ id: 1, run_started_at: "2026-12-04T09:00:00Z" });
+    const newer = run({ id: 2, run_started_at: "2026-12-04T11:00:00Z" });
+    expect(pickDeployedRun([older, newer])?.id).toBe(2);
+    expect(pickDeployedRun([newer, older])?.id).toBe(2);
+    // runs without run_started_at sort oldest (treated as epoch 0)
+    expect(pickDeployedRun([run({ id: 3 }), run({ id: 4, run_started_at: "2026-12-04T11:00:00Z" })])?.id).toBe(4);
+  });
+
+  it("returns null for empty or missing listings", () => {
+    expect(pickDeployedRun([])).toBeNull();
+    expect(pickDeployedRun(undefined)).toBeNull();
   });
 });
 

@@ -410,9 +410,13 @@ phishing concerns — threat-model them before building, not after.
   `require_last_push_approval: true`), required checks `verify` +
   `Secret scan (gitleaks)` (strict — branch must be up to date with `main`), force pushes
   and deletions blocked, and `enforce_admins: true` — admins have no bypass. The
-  independent-reviewer arm is the machine user `thingery-review-bot` (Write
-  collaborator, approvals via its least-privilege fine-grained PAT — `Contents: read`,
-  `Pull requests: read+write` only, write-denial-probed). The PAT is held solely by
+  independent-reviewer arm is the machine user `thingery-review-machine` (Write
+  collaborator, approvals via its classic PAT — scope `repo`, the minimum classic scope
+  containing PR read/write; migrated from the orphaned `thingery-review-bot` fine-grained
+  PAT per the ADR 0007 identity-migration amendment, THI-2214/THI-2216, board direction
+  THI-2758; retired 2026-12-04 — THI-2774: its approvals count only for merges before
+  2026-12-04T20:10:14Z, the historical-approval grandfather (ADR 0007 retirement
+  amendment), and it never satisfies a live gate). The PAT is held solely by
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
   flow: author agent opens PR → CI green → independent reviewer approves → author merges.
@@ -1087,6 +1091,21 @@ anyone can run it anytime.
    watch for typosquats when adding packages, and pin GitHub Actions to full SHAs
    (currently `appleboy/ssh-action@v1` is tag-pinned — tighten when touching deploy).
 
+**Automated detection — the weekly sweep (`deps-audit-sweep.yml`):** cadence item 2's
+manual weekly look is backed by a scheduled workflow that re-runs the exact CI gate
+command (`npm audit --omit=dev --audit-level=high`) against `main` every Monday 05:23 UTC
+and on every `package-lock.json` push to `main`, plus a non-gating full-tree audit
+report and a CycloneDX SBOM artifact. Why: the gate is advisory-DB-data-dependent —
+the identical tree passed at 2026-12-01T12:12:20Z and failed at 12:22:42Z (advisory
+drift), so `main` can go red/exposed with zero new commits, between PRs. On gate
+failure the sweep files the "Dependency audit sweep alerts" tracking issue (create or
+append — no per-run issue spam). If a sweep run fails, `main`'s own CI gate would fail
+on the current tree: treat as an alert on this issue, and treat shipped/prod findings
+as §8-adjacent incidents (immediate). Findings are triaged here per the cadence above:
+severity + exploitability (is the package shipped?) + owner; fix PR or documented
+accept-with-date; dev-only 30-day SLA, production immediate. The companion repo's
+sweep runs the equivalent gate on its own tree (private platform repo).
+
 ## 8. Incident response, briefly
 
 - **Suspected key/secret leak:** rotate the secret first (VPS `.env` / GitHub Secrets /
@@ -1234,6 +1253,11 @@ are met and names where the remediation is tracked.
   `isaac1972`) approved by the machine user `thingery-review-bot` via its
   least-privilege PAT (identity + write-denial probes + persistence receipts on
   THI-497), then merged through the gate as squash `98b3ec5` — no admin override.
+  (Historical record — the reviewer identity was migrated to `thingery-review-machine`
+  in 2026-12; see the ADR 0007 identity-migration amendment, THI-2214; retired
+  2026-12-04 with the historical-approval grandfather — approvals by the retired identity
+  count only for merges before 2026-12-04T20:10:14Z (ADR 0007 retirement amendment,
+  THI-2774).)
   Historical context: accepted as interim 2026-10-31 (board confirmation of THI-225,
   CEO ruling = phased Option 1; compensating controls: strict checks, `enforce_admins`,
   mandatory Security pre-merge review for sensitive changes, THI-224 F1–F5).

@@ -17,7 +17,9 @@ import {
   payoutSetupLimiter,
   setStripeForTests,
   createCheckoutSession,
+  createOnboardingLink,
   PayoutScheduleNotManualError,
+  PayoutHostedLinkDisabledError,
 } from "../src/stripe.js";
 import { registerTools } from "../src/tools.js";
 
@@ -100,6 +102,42 @@ describe("charge/payout money helpers (rev 3 §11.4 + buyer-paid-shipping §3)",
   it("a null/absent label_quote (pre-feature and flat orders) adds nothing", () => {
     expect(chargeTotalCents({ price_cents: 10000, shipping_price_cents: 500, label_quote: null })).toBe(10500);
     expect(chargeTotalCents({ price_cents: 10000, shipping_price_cents: 500, label_quote: undefined })).toBe(10500);
+  });
+});
+
+// THI-2294 SB-7 (seller-balance spec §S8): the get_payout_setup description is
+// selected at registration from the deployment's SELLER_MANUAL_PAYOUTS flag —
+// each deployment serves the text that is TRUE for its mode, no aspirational
+// copy at any commit (O5/§S7). Pure registration test — no DB, no Stripe.
+describe("get_payout_setup description — flag-selected (SB-7, spec §S8)", () => {
+  function grab(): string {
+    const cap = new Map<string, { description?: string }>();
+    registerTools(
+      { registerTool: (name: string, c: { description?: string }) => void cap.set(name, c) } as never,
+      { seller: null } as never,
+    );
+    return cap.get("get_payout_setup")?.description ?? "";
+  }
+
+  it("default (flag off): Stripe-hosted onboarding wording, byte-identical to today", () => {
+    delete process.env.SELLER_MANUAL_PAYOUTS;
+    const d = grab();
+    expect(d).toMatch(/Stripe Express onboarding URL/);
+    expect(d).toMatch(/single-use/);
+    expect(d).not.toMatch(/activation_url/);
+    expect(d).not.toMatch(/balance_url/);
+  });
+
+  it("flag on: activation + balance page wording; no agent money movement; no single-use-link semantics", () => {
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    const d = grab();
+    expect(d).toMatch(/activation_url/);
+    expect(d).toMatch(/balance_url/);
+    expect(d).toMatch(/whole-balance only/);
+    expect(d).toMatch(/no transfer tool/);
+    expect(d).toMatch(/agents cannot move money/);
+    expect(d).not.toMatch(/single-use/);
+    expect(d).not.toMatch(/Stripe Express onboarding URL/);
   });
 });
 
@@ -419,6 +457,63 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     const id = await getOrCreateStripeAccount(sellerId, fake.client);
     expect(id).toBe("acct_1"); // stored earlier, not the fake's acct_2
     expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
+  });
+
+  // --- THI-2294 SB-7: flag-aware get_payout_setup (activation page replaces the hosted link) ---
+
+  it("SB-7 flag on: returns the activation + balance page URLs — never a hosted link, no mint", async () => {
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    payoutSetupLimiter.reset();
+    try {
+      const { isError, body } = await callTool("get_payout_setup");
+      expect(isError).toBe(false);
+      const base = (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
+      expect(body.activation_url).toBe(`${base}/order/payout-setup`);
+      expect(body.balance_url).toBe(`${base}/account/balance`);
+      expect(body.onboarding_url).toBeUndefined();
+      expect(body.onboarded).toBe(false); // p1's acct_1 has stripe_onboarded_at NULL
+      expect(body.stripe_account_id).toBe("acct_1");
+      expect(body.note).toMatch(/balance/);
+      expect(body.note).not.toMatch(/single-use/);
+      // No hosted link minted — decision 1: no Stripe-hosted flows on a
+      // manual-payouts deployment (F2's guard is the seatbelt, this the contract).
+      expect(fake.calls.filter((c) => c.method === "v2.core.accountLinks.create")).toHaveLength(0);
+    } finally {
+      payoutSetupLimiter.reset(); // leave the shared bucket clean
+    }
+  });
+
+  it("SB-7 F2 guard: createOnboardingLink refuses on a flag-on deployment + deduped opalert; flag off still mints", async () => {
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    process.env.OPERATOR_ALERT_EMAIL = "ops@t.dev";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    try {
+      await expect(createOnboardingLink("acct_none_f2", "http://localhost:3000", fake.client)).rejects.toThrow(
+        PayoutHostedLinkDisabledError,
+      );
+      expect(fake.calls.filter((c) => c.method === "v2.core.accountLinks.create")).toHaveLength(0);
+      // Deduped operator alert: at-most-once per account across re-runs.
+      await createOnboardingLink("acct_none_f2", "http://localhost:3000", fake.client).catch(() => undefined);
+      const alerts = await client.query<{ dedupe_key: string }>(
+        "SELECT dedupe_key FROM email_outbox WHERE dedupe_key = $1",
+        ["opalert:payout_hosted_link_disabled:acct_none_f2"],
+      );
+      expect(alerts.rows).toHaveLength(1);
+      // Flag off ⇒ byte-identical hosted-link mint (O5).
+      delete process.env.SELLER_MANUAL_PAYOUTS;
+      const link = await createOnboardingLink("acct_none_f2", "http://localhost:3000", fake.client);
+      expect(link.url).toMatch(/^https:\/\/onboard\.test\//);
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+      await client.query("DELETE FROM email_outbox WHERE dedupe_key = $1", [
+        "opalert:payout_hosted_link_disabled:acct_none_f2",
+      ]);
+    }
   });
 });
 

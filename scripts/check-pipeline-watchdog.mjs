@@ -383,10 +383,24 @@ function ancestry(deployed, head) {
 
 // ---------------------------------------------------------------- GitHub IO
 
+// GitHub's server-side filtered run listing has been observed to omit runs that
+// exist and completed successfully (2026-12-04: run 47370749221 vanished from
+// `status=success` for 9h+ while a direct run GET returned it — THI-2861), so we
+// list recent runs unfiltered and apply the success filter client-side.
+export function pickDeployedRun(runs) {
+  const candidates = (runs ?? []).filter(
+    (r) => r.status === "completed" && r.conclusion === "success" && ["push", "workflow_dispatch"].includes(r.event),
+  );
+  if (candidates.length === 0) return null;
+  return candidates.reduce((newest, r) =>
+    Date.parse(r.run_started_at ?? 0) > Date.parse(newest.run_started_at ?? 0) ? r : newest,
+  );
+}
+
 async function resolveDeployedSha() {
-  const res = await api(`/repos/${REPO}/actions/workflows/${DEPLOY_WORKFLOW}/runs?branch=main&status=success&per_page=10`);
+  const res = await api(`/repos/${REPO}/actions/workflows/${DEPLOY_WORKFLOW}/runs?branch=main&per_page=15`);
   if (!res.ok) throw new Error(`deploy runs -> HTTP ${res.status}`);
-  const run = (res.json?.workflow_runs ?? []).find((r) => ["push", "workflow_dispatch"].includes(r.event));
+  const run = pickDeployedRun(res.json?.workflow_runs);
   return run ? { sha: run.head_sha, runId: run.id, runUrl: run.html_url, at: run.run_started_at } : null;
 }
 
