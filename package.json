@@ -17,7 +17,8 @@
   "type": "module",
   "mcpName": "io.github.thingery/thingery",
   "bin": {
-    "thingery": "dist/index.js"
+    "thingery": "dist/index.js",
+    "thingery-import": "dist/import-cli/main.js"
   },
   "files": [
     "dist",

@@ -108,6 +108,20 @@ export class ProviderError extends Error {
   }
 }
 
+/** Terminal provider fault whose OUTCOME IS UNKNOWN — the request may have
+ *  succeeded (money possibly spent) but the response was malformed or
+ *  unusable (e.g. label bought, label_url not https). Deliberately NOT a
+ *  ProviderError so §5.3 re-quote can never engage on an unknown-outcome
+ *  label purchase (double-purchase guard, recorded taxonomy in shippo.ts).
+ *  Messages are server-side constants; the transport boundary
+ *  (withBoundedProviderErrors) passes these through unchanged. */
+export class TerminalProviderError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TerminalProviderError";
+  }
+}
+
 /** Webhook signature verification failure (bad/missing signature or header).
  *  `wireMessage` is the exact HTTP body the ingest route must emit 400 with,
  *  so responses stay byte-identical to the pre-interface endpoint. */
@@ -198,6 +212,75 @@ export function pickRate(
     if (best === null || r.costCents < best.costCents) best = r;
   }
   return best;
+}
+
+/**
+ * THI-2941 (Security, PR #548 follow-up): central error normalization at the
+ * ShippingProvider boundary. Provider-call results are persisted and
+ * surfaced verbatim elsewhere (order_events.reason via
+ * tracker_registration_failed, seller-facing OrderFlowError text), so no raw
+ * adapter/network error text may cross the seam — a raw fetch/JSON-parse
+ * throw can embed URL-ish or credential-bearing context (request URL, auth
+ * header fragments, response-body snippets).
+ *
+ * Normalization rule (fail-closed):
+ * - ProviderError (incl. EasyPostError/ShippoError): canonical by
+ *   construction — op name + HTTP status + enum-ish provider code, server
+ *   constants only. Passes through unchanged (its class is load-bearing:
+ *   §5.3 re-quote engages ONLY on it).
+ * - TerminalProviderError: outcome-unknown terminal fault, message is a
+ *   server constant by contract. Passes through unchanged (and must NOT
+ *   become a ProviderError — double-purchase guard above).
+ * - AbortError/TimeoutError: local deadline control flow (fixed messages,
+ *   zero external content); callers key on the name (shipping-quotes.ts).
+ *   Passes through unchanged.
+ * - ANYTHING else (raw fetch TypeError, JSON SyntaxError with body snippet,
+ *   adapter bugs, thrown non-Errors): replaced by a bounded plain Error
+ *   `${providerId} ${op} failed`. Plain Error ⇒ terminal/no-re-quote
+ *   semantics are preserved. The original rides as `cause` for server-side
+ *   logs only — callers persist only err.message, never the cause.
+ */
+export function normalizeProviderError(providerId: ShippingProviderId, op: string, err: unknown): Error {
+  if (err instanceof ProviderError || err instanceof TerminalProviderError) return err;
+  if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) return err;
+  const bounded = new Error(`${providerId} ${op} failed`);
+  bounded.cause = err;
+  return bounded;
+}
+
+/**
+ * Wraps the provider-call methods so no raw error text can escape the seam
+ * (THI-2941). Applied ONCE in the registry (getShippingProvider) — the
+ * single hand-out point every consumer uses (complete mediation), so future
+ * adapters are covered without touching their call sites. Webhook-path
+ * methods (verifyWebhook/parseWebhook/dedupeId) and isConfigured stay
+ * unwrapped: their errors are the documented typed contract
+ * (VerificationError/WebhookParseError) built from server constants, in
+ * process, with no provider exchange behind them.
+ */
+export function withBoundedProviderErrors(p: ShippingProvider): ShippingProvider {
+  const guarded =
+    <Args extends unknown[], R>(op: string, fn: (...args: Args) => Promise<R>) =>
+    async (...args: Args): Promise<R> => {
+      try {
+        return await fn.apply(p, args);
+      } catch (err) {
+        throw normalizeProviderError(p.id, op, err);
+      }
+    };
+  return {
+    id: p.id,
+    displayName: p.displayName,
+    supportsAddressVerification: p.supportsAddressVerification,
+    isConfigured: () => p.isConfigured(),
+    createShipment: guarded("create_shipment", p.createShipment),
+    buyLabel: guarded("buy_label", p.buyLabel),
+    registerTracker: guarded("register_tracker", p.registerTracker),
+    verifyWebhook: (raw, headers) => p.verifyWebhook(raw, headers),
+    parseWebhook: (raw) => p.parseWebhook(raw),
+    dedupeId: (raw) => p.dedupeId(raw),
+    verifyAddress: guarded("verify_address", p.verifyAddress),
+  };
 }
 
 /**

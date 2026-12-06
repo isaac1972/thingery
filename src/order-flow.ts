@@ -15,6 +15,9 @@ import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
+import { buyerProtectionBaseCents as buyerProtectionBase, buyerProtectionFeeCents as buyerProtectionFee } from "./fees.js";
+import { RateLimiter } from "./rate-limit.js";
+import { logSecurityEvent } from "./security-events.js";
 import { AddressSuggestedError, verifyOrderAddress, type ShippingVerificationRecord } from "./address-verification.js";
 import {
   getSellerDefaultOrigin,
@@ -153,7 +156,38 @@ export function cardOnlyOrderability(
   return { orderable: true, reason: null, paymentAvailable: true };
 }
 
-export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderView; paymentUrl: string | null }> {
+// Quote-path rate limit (spec docs/specs/order-create-rate-limit.md): every
+// create_order call costs a live carrier shipment creation (the buyer-paid
+// quote probe) plus a Stripe Checkout session, and the quote outcome is a
+// validity oracle for carrier-side address/point validation — so the entry
+// point gets a per-account brake, same token-bucket as the sibling limiters
+// (ordermsg 20/h, quote_shipping 20/h; this path is strictly more expensive).
+// In-memory and per process (single-instance v1 posture, src/rate-limit.ts);
+// the cap is a constant, not env — the review names no knob.
+export const ORDER_CREATE_PER_BUYER_PER_HOUR = 10;
+export const orderCreateLimiter = new RateLimiter(ORDER_CREATE_PER_BUYER_PER_HOUR, 60 * 60_000);
+
+export async function createOrder(
+  input: CreateOrderInput,
+  // Test seam: same injectable-default pattern as sendOrderMessage; callers
+  // in production pass nothing and share the module-global bucket.
+  limiter: RateLimiter = orderCreateLimiter,
+): Promise<{ order: OrderView; paymentUrl: string | null }> {
+  // First thing, before any I/O: a rejected call spends no DB read, no
+  // reservation, no provider shipment, no checkout session. Fail-closed
+  // over-count (the fulfillment quota precedent): a call that later fails
+  // validation (not_found / self_order / item_unavailable) has still spent
+  // its slot — never under-counting. Key is the resolved account id, so the
+  // MCP buyer token and the chat tool-loop share one bucket per identity;
+  // unauthenticated callers are refused at the tool/auth layer and never
+  // reach this function.
+  if (!limiter.allow(`createorder:acct:${input.buyerId}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: input.buyerId });
+    throw new OrderFlowError(
+      "rate_limited",
+      `Order creation limit reached (${ORDER_CREATE_PER_BUYER_PER_HOUR} per hour per account). Try again later.`,
+    );
+  }
   const cfg = orderFlowConfig();
   const db = await pool.connect();
   try {
@@ -381,19 +415,32 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     if (mode === "stripe") {
       const stripe = getStripe();
       if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
+      // D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): computed ONCE here via the
+      // single-source constants module, persisted on the row in the same
+      // statement that records the checkout session, and rendered by the
+      // session as ONE extra line inside THIS charge. Quote mode: the base is
+      // item + label line (the buyer's item+shipping spend — shipping_price_
+      // cents is stored 0 there). Off_platform never reaches this branch and
+      // keeps the column default 0. R1: the payout base below is untouched —
+      // the fee never reaches seller net.
+      const buyerProtectionFeeCents = buyerProtectionFee(buyerProtectionBase(order));
       const session = await createCheckoutSession(
         {
           orderId: order.id,
           item: { title: row.title, currency: row.currency, price_cents: row.price_cents },
           shippingPriceCents: order.shipping_price_cents,
           labelQuoteAmountCents: labelQuoteAmountCents,
+          buyerProtectionFeeCents,
           expiresAt: deadline,
           baseUrl: (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, ""),
         },
         stripe,
       );
-      await db.query("UPDATE orders SET checkout_session_id = $2 WHERE id = $1", [order.id, session.id]);
-      order = { ...order, checkout_session_id: session.id };
+      await db.query(
+        "UPDATE orders SET checkout_session_id = $2, buyer_protection_fee_cents = $3 WHERE id = $1",
+        [order.id, session.id, buyerProtectionFeeCents],
+      );
+      order = { ...order, checkout_session_id: session.id, buyer_protection_fee_cents: buyerProtectionFeeCents };
       paymentUrl = session.url;
     }
 
@@ -462,6 +509,7 @@ export type OrderListEntry = Pick<
   | "id" | "item_id" | "buyer_id" | "status" | "payment_mode" | "price_cents" | "shipping_price_cents" | "currency"
   | "fulfillment" | "carrier" | "tracking_code" | "label_url" | "label_quote" | "payment_deadline" | "dispute_deadline"
   | "status_changed_at" | "created_at" | "updated_at" | "shipping_verification"
+  | "buyer_protection_fee_cents"
 > & { item_title: string };
 
 /**
@@ -486,7 +534,7 @@ export async function listOrdersForAccount(params: {
   const { rows } = await pool.query<OrderListEntry>(
     `SELECT o.id, o.item_id, o.buyer_id, o.status, o.payment_mode, o.price_cents, o.shipping_price_cents, o.currency,
             o.fulfillment, o.carrier, o.tracking_code, o.label_url, o.label_quote, o.payment_deadline, o.dispute_deadline,
-            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, i.title AS item_title
+            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, o.buyer_protection_fee_cents, i.title AS item_title
      FROM orders o JOIN items i ON i.id = o.item_id
      WHERE ${ROLE_PREDICATES[role]}
        AND ($2::text IS NULL OR o.status = $2)

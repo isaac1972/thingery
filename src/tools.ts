@@ -30,7 +30,7 @@ import {
   type AccountAddressRow,
 } from "./addresses.js";
 import { CountryCodeError, isIsoCountryCode, normalizeCountryCode } from "./countries.js";
-import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, stripeConfigured } from "./stripe.js";
+import { createOnboardingLink, getPayoutSetup, getOrCreateStripeAccount, getStripe, getSellerBalanceSnapshot, payoutSetupLimiter, sellerBalanceLimiter, PayoutSetupEmailRequiredError, PayoutSetupCountryRequiredError, PayoutSetupCountryNotSupportedError, payoutCountries, stripeConfigured } from "./stripe.js";
 import { orderFlowConfig } from "./config.js";
 import { cancelOrder, cardOnlyOrderability, cardOnlyPaymentsBlocker, createOrder, getOrderView, listOrdersForAccount, MAX_ORDER_LIST_LIMIT, ORDER_ROLES, OrderFlowError, sellerPayoutGate, shareShippingAddress, shippingAddressConsent, shippingAddressForSeller, labelBasisForSeller, shippingVerificationFor, type CardOnlyOrderabilityReason, type OrderRole } from "./order-flow.js";
 import { ORDER_STATUSES, type OrderStatus } from "./orders.js";
@@ -412,6 +412,9 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
   payment_deadline: Date | null; dispute_deadline: Date | null;
   status_changed_at: Date; created_at: Date; updated_at: Date; payment_url?: string | null;
   label_quote?: { amount_cents: number; currency: string; carrier: string; service: string } | null;
+  /** D3 stored fee (docs/specs/buyer-protection-fee.md); undefined on chat/
+   *  get_order view rows that predate it → rendered as 0. */
+  buyer_protection_fee_cents?: number | null;
 }) {
   // Explicit allowlist: a new orders column stays private until it is added
   // here on purpose. item_title and payment_url exist only on OrderView rows;
@@ -426,6 +429,11 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
     payment_mode: order.payment_mode,
     price_cents: order.price_cents,
     shipping_price_cents: order.shipping_price_cents,
+    // D3 buyer-protection fee (docs/specs/buyer-protection-fee.md): the stored
+    // per-order fee line (0 = none: off_platform, pickup-with-no-fee edge, and
+    // pre-fee orders). The amounts behind it live only in src/fees.ts — never
+    // restated here.
+    buyer_protection_fee_cents: order.buyer_protection_fee_cents ?? 0,
     currency: order.currency,
     fulfillment: order.fulfillment,
     carrier: order.carrier,
@@ -451,9 +459,14 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
           amount_cents: order.shipping_price_cents,
           currency: order.currency,
         },
-    // What the buyer is charged (§9): flat price+shipping; quote mode
-    // price+label (shipping_price_cents is stored 0 there).
-    total_price_cents: order.price_cents + order.shipping_price_cents + (order.label_quote?.amount_cents ?? 0),
+    // What the buyer is charged (§9 + D3): flat price+shipping, quote mode
+    // price+label (shipping_price_cents is stored 0 there), plus the stored
+    // buyer-protection fee line — the amount Stripe actually took.
+    total_price_cents:
+      order.price_cents +
+      order.shipping_price_cents +
+      (order.label_quote?.amount_cents ?? 0) +
+      (order.buyer_protection_fee_cents ?? 0),
   };
 }
 /** THI-360 PR 2 (spec rev 2): buyer-intent payload for tool output — id,
@@ -1706,12 +1719,12 @@ export function registerTools(
       "on the balance page (or automatically at the holding limit) — agents cannot move money and " +
       "there is no transfer tool. Activation is optional — items stay buyable as off-platform orders " +
       "without it — but platform payment (Stripe Checkout with buyer protection) requires it. " +
-      "Rate-limited (10 per hour per seller). Requires seller auth."
+      "Rate-limited (10 per hour per seller). Requires seller auth. A first-time setup needs the seller's country, which decides what Stripe asks for: a saved address supplies it, otherwise ask the user where they live and pass country (country_required otherwise)."
     : "Get set up to receive payouts when your items sell: returns a Stripe Express onboarding URL " +
       "when payments are enabled for this Thingery deployment, plus current onboarding status. " +
       "Onboarding is optional — items stay buyable as off-platform orders without it — but " +
       "platform payment (Stripe Checkout with buyer protection) requires it. Onboarding links " +
-      "are single-use and rate-limited (10 per hour per seller). Requires seller auth.";
+      "are single-use and rate-limited (10 per hour per seller). Requires seller auth. A first-time setup needs the seller's country, which decides what Stripe asks for: a saved address supplies it, otherwise ask the user where they live and pass country (country_required otherwise).";
 
   server.registerTool(
     "get_payout_setup",
@@ -1725,9 +1738,15 @@ export function registerTools(
         openWorldHint: false,
       },
       description: payoutSetupDescription,
-      inputSchema: {},
+      inputSchema: {
+        country: z
+          .string()
+          .length(2)
+          .optional()
+          .describe("ISO 3166-1 alpha-2 country the user says they live in. Used only without a saved address; never guess it."),
+      },
     },
-    async () => {
+    async ({ country }: { country?: string }) => {
       const seller = requireSeller();
       if (!seller) return err("Missing or invalid Authorization: Bearer API key (thg_...) or OAuth token (thgo_...)", "unauthorized");
       try {
@@ -1755,7 +1774,7 @@ export function registerTools(
           logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: seller.id });
           return err("Payout setup limit reached (10 per hour) — try again later.", "rate_limited");
         }
-        const accountId = await getOrCreateStripeAccount(seller.id, stripe);
+        const accountId = await getOrCreateStripeAccount(seller.id, stripe, country);
         // THI-2294 SB-7 (seller-balance spec §S8): on flag-on deployments NO
         // Stripe-hosted link is minted — the tool returns Thingery's own
         // activation page + the balance page (F2 makes createOnboardingLink
@@ -1822,6 +1841,16 @@ export function registerTools(
               "Set your email (signup/settings) and call get_payout_setup again.",
             "email_required",
           );
+        }
+        if (e instanceof PayoutSetupCountryRequiredError) {
+          return err(
+            "Payout setup needs your country and this account has no saved address. " +
+              "Ask the user which country they live in, then call get_payout_setup again with country.",
+            "country_required",
+          );
+        }
+        if (e instanceof PayoutSetupCountryNotSupportedError) {
+          return err(`Payments are not available in that country. Supported: ${payoutCountries().join(", ")}.`, "country_not_supported");
         }
         return err(`get_payout_setup failed: ${describeError(e)}`);
       }
@@ -1931,7 +1960,9 @@ export function registerTools(
         "(the check outcome). The result's total_price_cents is what the buyer pays — flat shipping is the listing's " +
         "shipping_price_cents; on shipping-quote mode (see the result's `shipping` block, " +
         "mode 'label_quote') it is the carrier label amount quoted for this order, shown " +
-        "as its own Shipping line in Stripe Checkout. On off_platform " +
+        "as its own Shipping line in Stripe Checkout. Stripe orders also carry " +
+        "buyer_protection_fee_cents — one extra 'Buyer protection' line in the same " +
+        "Checkout charge (0 on off_platform); tell the buyer the total before they pay. On off_platform " +
         "orders the seller cannot see the address until you agree with share_shipping_address " +
         "after they confirm payment. Requires authentication (buyer account).",
       inputSchema: {

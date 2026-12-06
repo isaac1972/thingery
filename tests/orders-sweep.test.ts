@@ -8,7 +8,7 @@ import pg from "pg";
 import type Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setStripeForTests, chargeTotalCents } from "../src/stripe.js";
-import { runSweeps } from "../src/orders-sweep.js";
+import { runSweeps, attemptPayout } from "../src/orders-sweep.js";
 import { confirmReceipt } from "../src/fulfillment.js";
 import { orderFlowConfig, type OrderFlowConfig } from "../src/config.js";
 import { applyTransition, type PaymentMode } from "../src/orders.js";
@@ -1149,5 +1149,242 @@ describe.skipIf(!available)("deadline sweeps (DB)", () => {
     } finally {
       delete process.env.OPERATOR_ALERT_EMAIL;
     }
+  });
+
+  // --- Rule 2b (THI-2913 F2, Security THI-2921 C1/C3): label_issued unwind.
+
+  const toLabelIssued = async (orderId: string, code: string) => {
+    await applyTransition({ orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: code } });
+  };
+
+  it("rule 2b: stale label_issued stripe → refunding + refund-first (#9c); off_platform → cancelled (#9d); item freed both arms", async () => {
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await toLabelIssued(a.orderId, "T2B1");
+    const b = await seed("off_platform");
+    await applyTransition({ orderId: b.orderId, trigger: "confirm_payment", actor: { type: "seller", id: await sellerId(b.sellerEmail) } });
+    await toLabelIssued(b.orderId, "T2B2");
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id IN ($2, $3)",
+      [String(cfg.labelIssuedStaleDays + 1), a.orderId, b.orderId],
+    );
+    const report = await runSweeps(cfg);
+    const recA = await order(a.orderId);
+    expect(recA.status).toBe("refunding"); // #9c
+    expect(recA.refund_id).toMatch(/^re_/); // refund-first id persisted with the transition
+    expect(calls.some((c) => c.startsWith("refunds.create:refund:"))).toBe(true); // refund:{order_id}
+    expect((await order(b.orderId)).status).toBe("cancelled"); // #9d
+    expect((await item(a.itemId)).status).toBe("active");
+    expect((await item(b.itemId)).status).toBe("active");
+    expect(report["2b-stale-label"].acted).toBe(2);
+    // Second pass: dedupe — nothing fires twice (sweep:2b:{order_id}).
+    const again = await runSweeps(cfg);
+    expect(again["2b-stale-label"].acted).toBe(0);
+    expect(calls.filter((c) => c.startsWith("refunds.create:")).length).toBe(1);
+  });
+
+  it("rule 2b (THI-780 pattern): half-window band fires seller.stale_label_warning once; past the window it only acts", async () => {
+    const { client } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await toLabelIssued(a.orderId, "T2BW1");
+    const b = await seed("stripe");
+    await toSold(b.orderId, b.sellerEmail);
+    await toLabelIssued(b.orderId, "T2BW2");
+    await db.query("UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2", ["11", a.orderId]); // inside [10.5, 21)
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.labelIssuedStaleDays + 1), b.orderId], // past the full window
+    );
+    await runSweeps(cfg);
+    // In-band: warned, not acted.
+    expect((await order(a.orderId)).status).toBe("label_issued");
+    const warn = await db.query("SELECT event_type, payload FROM notifications WHERE dedupe_key = $1", [`warn:stale_label:${a.orderId}`]);
+    expect(warn.rowCount).toBe(1);
+    expect(warn.rows[0].event_type).toBe("seller.stale_label_warning");
+    expect(warn.rows[0].payload.order_id).toBe(a.orderId);
+    // Past-window: acted, never warned (the band excludes it).
+    expect((await order(b.orderId)).status).toBe("refunding");
+    expect((await db.query("SELECT 1 FROM notifications WHERE dedupe_key = $1", [`warn:stale_label:${b.orderId}`])).rowCount).toBe(0);
+    // Dedupe: a later pass never re-plans the warning.
+    await runSweeps(cfg);
+    expect((await db.query("SELECT count(*)::int AS c FROM notifications WHERE dedupe_key = $1", [`warn:stale_label:${a.orderId}`])).rows[0].c).toBe(1);
+  });
+
+  it("rule 2b + buyer-paid shipping §6: line-refunded quote-mode order refunds the product line only", async () => {
+    // record_tracking already returned the 733c label line (line_refund_id);
+    // the 21d unwind refunds the remaining product line (10000c), never the
+    // line again (refundCents deducts the refunded line from the charge).
+    const { client, refundAmounts } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await db.query(
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      [a.orderId, JSON.stringify({ amount_cents: 733, currency: "EUR", line_refund_id: "re_line" })],
+    );
+    await toLabelIssued(a.orderId, "T2BQ");
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.labelIssuedStaleDays + 1), a.orderId],
+    );
+    const report = await runSweeps(cfg);
+    expect((await order(a.orderId)).status).toBe("refunding");
+    expect(report["2b-stale-label"].acted).toBe(1);
+    expect(refundAmounts).toEqual([10000]);
+  });
+
+  // C1a/C1c (THI-2921): the refund fires BEFORE the unwind CAS, so a buyer
+  // #6c confirm racing the sweep leaves an irrevocable refund on a delivered
+  // order. The race orphan must (1) persist refund_id on the winner via
+  // guarded CAS, (2) fire refund_race_orphan, and (3) never pay out — the
+  // C1b refund_id IS NULL filters + fresh-row re-check hold the payout off.
+  it("C1a/C1c: rule 2b refund losing to a #6c confirm → refund_id persisted on the delivered row + refund_race_orphan alert", async () => {
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await toLabelIssued(a.orderId, "T2BR");
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.labelIssuedStaleDays + 1), a.orderId],
+    );
+    // The race, staged at the seam where it happens for real: the Stripe
+    // refund succeeds, then the buyer's #6c confirm wins the row before the
+    // sweep's unwind CAS runs. Also opens (then backdates) the 48h dispute
+    // window so rule 4 sees the order as payout-eligible within this test.
+    const fake = client as unknown as { refunds: { create: (a: unknown, o: unknown) => Promise<unknown> } };
+    const realCreate = fake.refunds.create;
+    fake.refunds.create = async (ra: unknown, ro: unknown) => {
+      const refund = await realCreate.call(fake.refunds, ra, ro);
+      await applyTransition({ orderId: a.orderId, trigger: "confirm_receipt", actor: { type: "buyer", id: "b" } });
+      await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [a.orderId]);
+      return refund;
+    };
+    process.env.OPERATOR_ALERT_EMAIL = "thi2913-orphan@example.test";
+    try {
+      const report = await runSweeps(cfg);
+      // The unwind lost the CAS: order sits delivered with the refund.
+      expect(report["2b-stale-label"].skipped).toBe(1);
+      const rec = await order(a.orderId);
+      expect(rec.status).toBe("delivered");
+      expect(rec.refund_id).toMatch(/^re_/); // C1a guarded persist — never dropped again
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:refundrace:${a.orderId}`]);
+      expect(box.rows[0].c).toBe(1); // refund_race_orphan, at-most-once
+      // C1c regression (fails on pre-C1 code): rule 4 must never pay out on
+      // top — the candidate filter excludes the refund-bearing delivered row.
+      const r4 = await runSweeps(cfg);
+      expect(r4["4-payout"].acted).toBe(0);
+      expect((await order(a.orderId)).status).toBe("delivered");
+      expect((await order(a.orderId)).transfer_id).toBeNull();
+      expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(false);
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
+  });
+
+  it("C1a/C1c: rule 3 refund losing to a #12 carrier delivery → orphan persisted + alert (class closed across 2/3/2b)", async () => {
+    const { client } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await toLabelIssued(a.orderId, "T2B3");
+    await applyTransition({ orderId: a.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_3" } }); // #10 → in_transit
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.inTransitStuckDays + 1), a.orderId],
+    );
+    const fake = client as unknown as { refunds: { create: (a: unknown, o: unknown) => Promise<unknown> } };
+    const realCreate = fake.refunds.create;
+    fake.refunds.create = async (ra: unknown, ro: unknown) => {
+      const refund = await realCreate.call(fake.refunds, ra, ro);
+      await applyTransition({ orderId: a.orderId, trigger: "carrier_update", actor: { type: "carrier", id: "trk_3" } }); // #12 wins → delivered
+      return refund;
+    };
+    process.env.OPERATOR_ALERT_EMAIL = "thi2913-orphan@example.test";
+    try {
+      const report = await runSweeps(cfg);
+      expect(report["3-stuck-transit"].skipped).toBe(1);
+      const rec = await order(a.orderId);
+      expect(rec.status).toBe("delivered");
+      expect(rec.refund_id).toMatch(/^re_/);
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:refundrace:${a.orderId}`]);
+      expect(box.rows[0].c).toBe(1);
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
+  });
+
+  // C1d (THI-2949, Security THI-2946 fast-follow): rule 2's refund losing
+  // the CAS to a seller #5 record_tracking leaves the row label_issued —
+  // the last uncovered corner of the TOCTOU refund-vs-payout class
+  // (delivered/in_transit winners are C1a). The refund is irrevocable and
+  // the row is payout-reachable (#10 → #12/#13, #6c confirm), so the
+  // orphan persist must cover label_issued too: refund_id recorded, alert
+  // fired once, and rule 4 never pays out on top after a later confirm.
+  it("C1d: rule 2 refund losing to a #5 record_tracking → refund_id persisted on the label_issued row + alert; later confirm never pays out", async () => {
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await db.query(
+      "UPDATE orders SET status_changed_at = now() - ($1 || ' days')::interval WHERE id = $2",
+      [String(cfg.staleSoldDays + 1), a.orderId],
+    );
+    // The race, staged at the seam where it happens for real: the Stripe
+    // refund succeeds, then the seller's #5 record_tracking wins the row
+    // before the sweep's unwind CAS runs.
+    const fake = client as unknown as { refunds: { create: (a: unknown, o: unknown) => Promise<unknown> } };
+    const realCreate = fake.refunds.create;
+    fake.refunds.create = async (ra: unknown, ro: unknown) => {
+      const refund = await realCreate.call(fake.refunds, ra, ro);
+      await applyTransition({ orderId: a.orderId, trigger: "record_tracking", actor: { type: "seller", id: "s" }, sets: { carrier: "DHL", tracking_code: "T29", tracker_id: "trk_29" } }); // #5 wins → label_issued
+      return refund;
+    };
+    process.env.OPERATOR_ALERT_EMAIL = "thi2949-orphan@example.test";
+    try {
+      const report = await runSweeps(cfg);
+      // The unwind lost the CAS: order sits label_issued with the refund.
+      expect(report["2-stale-sale"].skipped).toBe(1);
+      const rec = await order(a.orderId);
+      expect(rec.status).toBe("label_issued");
+      expect(rec.refund_id).toMatch(/^re_/); // C1d guarded persist — dropped without it (fails on pre-THI-2949 code)
+      const box = await db.query("SELECT count(*)::int AS c FROM email_outbox WHERE dedupe_key = $1", [`opalert:refundrace:${a.orderId}`]);
+      expect(box.rows[0].c).toBe(1); // refund_race_orphan, at-most-once
+      // Payout-reachability regression: a follow-up #6c confirm must never
+      // let rule 4 pay out on top of the orphaned refund.
+      await applyTransition({ orderId: a.orderId, trigger: "confirm_receipt", actor: { type: "buyer", id: "b" } }); // #6c label_issued → delivered
+      await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [a.orderId]);
+      const r4 = await runSweeps(cfg);
+      expect(r4["4-payout"].acted).toBe(0);
+      expect((await order(a.orderId)).status).toBe("delivered");
+      expect((await order(a.orderId)).transfer_id).toBeNull();
+      expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(false);
+    } finally {
+      delete process.env.OPERATOR_ALERT_EMAIL;
+    }
+  });
+
+  it("C1b: refund-bearing payout_pending order is never retried for payout (retry-arm filter + fresh-row refusal)", async () => {
+    const { client, calls } = fakeStripe();
+    setStripeForTests(client);
+    const a = await seed("stripe");
+    await toSold(a.orderId, a.sellerEmail);
+    await applyTransition({ orderId: a.orderId, trigger: "confirm_receipt", actor: { type: "buyer", id: "b" } }); // #6 sold → delivered
+    await db.query("UPDATE orders SET dispute_deadline = now() - interval '1 hour' WHERE id = $1", [a.orderId]);
+    await applyTransition({ orderId: a.orderId, trigger: "dispute_window_elapsed", actor: { type: "system", id: "sweep" }, dedupeKey: `seed4:${a.orderId}` }); // #16 → payout_pending
+    // Simulate a refund that landed after candidate selection (e.g. a C1a
+    // orphan persisted on the row): payout must refuse, both at candidate
+    // selection and at the fresh-row re-check inside attemptPayout.
+    await db.query("UPDATE orders SET refund_id = 're_orphan' WHERE id = $1", [a.orderId]);
+    await expect(attemptPayout(await order(a.orderId))).rejects.toThrow(/refund-bearing order refused payout/);
+    const r4 = await runSweeps(cfg);
+    expect(r4["4-payout"].acted).toBe(0);
+    expect((await order(a.orderId)).transfer_id).toBeNull();
+    expect((await order(a.orderId)).status).toBe("payout_pending"); // stays put, alerted — never paid
+    expect(calls.some((c) => c.startsWith("transfers.create:"))).toBe(false);
   });
 });
