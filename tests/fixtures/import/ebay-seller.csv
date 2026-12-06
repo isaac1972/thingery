@@ -1,0 +1,6 @@
+Action(SiteID=US|Country=US|Currency=USD|Version=1193),Category ID,Title,Description,ConditionID,C+S Tax%,Quantity,SKU,Start Price,Buy It Now Price,Format,Duration,Location,Image 1 URL,Image 2 URL
+Add/Revise,293,Vintage Polaroid 600 Land Camera,"Rainbow stripe body, tested and working, includes film shield.",3000,,2,POL-600-01,49.99,,FixedPrice,GTC,"Rome, IT",https://img.example.com/polaroid-1.jpg,
+Add/Revise,177937,Star Wars Kenner Luke Skywalker figure,"Original 1977 Kenner figure.
+Cape slightly faded, see photos for details.",4000,,1,SW-77-LUKE,89.50,,Auction,10 Days,"Milano, IT",https://img.example.com/luke-1.jpg,https://img.example.com/luke-2.jpg
+Add/Revise,15032,Nintendo Switch Lite Turquoise,"Boxed with charger, screen mint. Joystick drift repaired with a new stick.",3000,,0,NSW-LITE-TQ,129.00,,FixedPrice,GTC,Roma,https://img.example.com/switch-1.jpg,
+Add/Revise,58187,Nikon FM2 35mm SLR body,"Light seals replaced, meter accurate within 1/3 stop.",3000,,3,NIK-FM2-BODY,179.00,,FixedPrice,GTC,Roma,https://img.example.com/nikon-1.jpg,notaurl.gif

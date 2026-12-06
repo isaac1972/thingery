@@ -15,15 +15,26 @@
   },
   "favicon": "/favicon.svg",
   "fonts": {
-    "heading": { "family": "Bricolage Grotesque", "weight": 800 },
-    "body": { "family": "Schibsted Grotesk" }
+    "heading": {
+      "family": "Bricolage Grotesque",
+      "weight": 800
+    },
+    "body": {
+      "family": "Schibsted Grotesk"
+    }
   },
   "background": {
-    "color": { "light": "#f6f6f3", "dark": "#14151a" }
+    "color": {
+      "light": "#f6f6f3",
+      "dark": "#14151a"
+    }
   },
   "navbar": {
     "links": [
-      { "label": "GitHub", "href": "https://github.com/thingery/thingery" }
+      {
+        "label": "GitHub",
+        "href": "https://github.com/thingery/thingery"
+      }
     ],
     "primary": {
       "type": "button",
@@ -32,19 +43,33 @@
     }
   },
   "contextual": {
-    "options": ["copy", "view", "claude", "chatgpt", "cursor", "vscode", "mcp"]
+    "options": [
+      "copy",
+      "view",
+      "claude",
+      "chatgpt",
+      "cursor",
+      "vscode",
+      "mcp"
+    ]
   },
   "navigation": {
     "groups": [
       {
         "group": "Get started",
-        "pages": ["index", "quickstart", "connect", "authentication"]
+        "pages": [
+          "index",
+          "quickstart",
+          "connect",
+          "authentication"
+        ]
       },
       {
         "group": "Guides",
         "pages": [
           "guides/selling",
           "guides/buying",
+          "guides/import-cli",
           "guides/orders",
           "guides/alerts-and-wanted",
           "guides/frameworks"
@@ -52,15 +77,27 @@
       },
       {
         "group": "MCP tools",
-        "pages": ["tools/overview", "tools/listings", "tools/orders", "tools/alerts", "tools/wanted"]
+        "pages": [
+          "tools/overview",
+          "tools/listings",
+          "tools/orders",
+          "tools/alerts",
+          "tools/wanted"
+        ]
       },
       {
         "group": "Self-hosting",
-        "pages": ["self-hosting/install", "self-hosting/configuration"]
+        "pages": [
+          "self-hosting/install",
+          "self-hosting/configuration"
+        ]
       },
       {
         "group": "Reference",
-        "pages": ["reference/data-conventions", "reference/troubleshooting"]
+        "pages": [
+          "reference/data-conventions",
+          "reference/troubleshooting"
+        ]
       }
     ]
   },

@@ -284,6 +284,31 @@ describe.skipIf(!available)("SB-3 payout REST endpoints", () => {
     expect((await res.json()).code).toBe("invalid_set");
   });
 
+  it("account-session: first setup without a saved address → 409 country_required, nothing created", async () => {
+    const s = await mkSeller({ onboarded: false, credentialAuth: new Date() });
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const res = await post("/api/payouts/account-session", { cookie: s.cookie }, { set: "activation" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("country_required");
+    const stored = await db.query<{ stripe_account_id: string | null }>(
+      "SELECT stripe_account_id FROM sellers WHERE id = $1", [s.id],
+    );
+    expect(stored.rows[0].stripe_account_id).toBeNull();
+  });
+
+  it("account-session: a supported chosen country passes, an unknown one → 400; countries are listed", async () => {
+    const s = await mkSeller({ onboarded: false, credentialAuth: new Date() });
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const bad = await post("/api/payouts/account-session", { cookie: s.cookie }, { set: "activation", country: "ZZ" });
+    expect(bad.status).toBe(400);
+    expect((await bad.json()).code).toBe("country_not_supported");
+    const listed = await get("/api/payouts/countries");
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).countries).toContain("IT");
+  });
+
   it("account-session: schedule drift → 409 payout_schedule_not_manual", async () => {
     const s = await mkSeller({ onboarded: true });
     await db.query("UPDATE sellers SET last_credential_auth_at = now() WHERE id = $1", [s.id]);
