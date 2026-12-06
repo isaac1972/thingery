@@ -54,7 +54,19 @@ export const TOOL_PAGES: ToolPage[] = [
     intro:
       "Search and item reads are public. Publishing needs an account, and a listing stays hidden " +
       "until it has at least one photo. draft_listing turns a photo or one-line description into " +
-      "a proposal you review before publishing — it never creates anything.",
+      "a proposal you review before publishing — it never creates anything.\n\n" +
+      "**Provenance fields (referral listings)** — some listings are referral listings: the shop " +
+      "sells on its own site and Thingery sends buyers there. For these, results carry provenance " +
+      "fields so agents can be honest about who sells what:\n\n" +
+      "| Field | Type | Meaning |\n" +
+      "| --- | --- | --- |\n" +
+      "| `seller_name` | string | The external referral shop's name. On item payloads `seller_*` means the referral shop — not the Thingery seller account used elsewhere. |\n" +
+      "| `seller_url` | string | The shop's https origin (scheme + host only). The same URL `/go/{itemId}` redirects to, with attribution. |\n" +
+      "| `seller_image_badge` | boolean | Always present on referral listings (unlike the other fields, which appear only when meaningful): `true` = an image badge like \"Buy on shop.example\" is welcome; `false` = the shop opted out — keep provenance textual. |\n" +
+      "| `availability_status` | `\"live\" \\| \"verify\" \\| \"delisted\"` | Present only once the availability checker has actually looked: `live` = the shop page answered OK; `verify` = one failure signal, re-checking; `delisted` = confirmed gone (or 72 h without a good answer). |\n" +
+      "| `availability_last_checked` | string (ISO 8601) | When that check ran. Never fabricated — both availability fields are absent until a check exists. |\n\n" +
+      "First-party listings (sold directly on Thingery) carry none of these fields, so absence " +
+      "means \"no referral, no availability data\" — not missing data.",
     tools: [
       "search_items",
       "get_item",

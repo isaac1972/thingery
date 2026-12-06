@@ -8,8 +8,15 @@
 // Presence of profile.shop IS the referral opt-in; removing the key with
 // --off is the off-switch.
 //
+// --no-badge (THI-3120): stores badge:false inside profile.shop — the shop's
+// provenance stays textual (title suffix + disclaimer on thingery.dev) and
+// item payloads carry seller_image_badge:false, so any agent-rendered image
+// badge honors the choice. Default onboarding leaves the key absent
+// (= badge allowed). --off removes the whole shop key; --no-badge only flips
+// the badge.
+//
 // Usage:
-//   tsx scripts/onboard-shop.ts <sellerId> <https-origin> [shopName]
+//   tsx scripts/onboard-shop.ts [--no-badge] <sellerId> <https-origin> [shopName]
 //   tsx scripts/onboard-shop.ts --off <sellerId>
 //
 // Fails loudly on a malformed url — never writes a profile /go would reject.
@@ -19,10 +26,14 @@ import { shopOriginOf } from "../src/go-redirect.js";
 
 const args = process.argv.slice(2);
 const off = args[0] === "--off";
-const [sellerId, shopUrl, shopName] = off ? [args[1]] : args;
+const noBadge = !off && (args[0] === "--no-badge" || args[1] === "--no-badge");
+const positional = args.filter((a) => a !== "--off" && a !== "--no-badge");
+const [sellerId, shopUrl, shopName] = off
+  ? [positional[0]]
+  : [positional[0], positional[1], positional[2]];
 
 if (!sellerId || (!off && !shopUrl)) {
-  console.error("Usage: tsx scripts/onboard-shop.ts [--off] <sellerId> [https-origin] [shopName]");
+  console.error("Usage: tsx scripts/onboard-shop.ts [--no-badge] <sellerId> <https-origin> [shopName] | --off <sellerId>");
   process.exit(2);
 }
 
@@ -64,7 +75,11 @@ const mismatched = await pool.query(
   [sellerId],
 );
 const profile = {
-  shop: { url: origin, ...(shopName ? { name: shopName } : {}) },
+  shop: {
+    url: origin,
+    ...(shopName ? { name: shopName } : {}),
+    ...(noBadge ? { badge: false } : {}),
+  },
 };
 await pool.query(
   `UPDATE sellers
@@ -72,6 +87,6 @@ await pool.query(
     WHERE id = $1`,
   [sellerId, JSON.stringify(profile.shop)],
 );
-console.log(`Referral shop onboarded: "${owned.rows[0].display_name}" (${sellerId}) → ${origin}`);
+console.log(`Referral shop onboarded: "${owned.rows[0].display_name}" (${sellerId}) → ${origin}${noBadge ? " (badge opted out: text-only provenance)" : ""}`);
 console.log(`Items with an external_url (origins are re-checked per click): ${mismatched.rows[0].n}`);
 await pool.end();
