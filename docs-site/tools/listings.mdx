@@ -211,7 +211,7 @@ List your own second-hand listings (the authenticated seller's items — for sal
 
 **Update listing** · Needs an account · Writes
 
-Update one of your own listings: flip between stored (private inventory) and active (for sale — all data/photos/indexing preserved), mark it reserved or sold (or delist it), adjust the asking price or shipping price, or edit title/description/condition. Stored rules: only an active listing can be stored, a stored listing can only flip to active or deleted, and a listing with a live order cannot be stored (typed errors: invalid_item_transition / item_in_order). Operator-suspended listings cannot be changed by sellers — only the operators reinstate or remove them. Changing shipping_price_cents only affects future orders; existing orders keep the price they snapshotted. Requires API key.
+Update one of your own listings: flip between stored (private inventory) and active (for sale — all data/photos/indexing preserved), mark it reserved or sold (or delist it), adjust the asking price or shipping price, or edit title/description/condition. Stored rules: only an active listing can be stored, a stored listing can only flip to active or deleted, and a listing with a live order cannot be stored (typed errors: invalid_item_transition / item_in_order). Operator-suspended listings cannot be changed by sellers — only the operators reinstate or remove them. Changing shipping_price_cents only affects future orders; existing orders keep the price they snapshotted. Also sets where the item is (location) and how it ships (shipping_tier, weight_grams, dimensions_mm); a pickup-only (local) listing cannot carry a shipping price. Requires API key.
 
 **Parameters**
 
@@ -236,6 +236,18 @@ Update one of your own listings: flip between stored (private inventory) and act
 </ParamField>
 <ParamField body="attributes" type="object">
   Replaces the whole attributes object (read-modify-write).
+</ParamField>
+<ParamField body="location" type="string">
+  e.g. 'Milan, IT'. Up to 120 characters.
+</ParamField>
+<ParamField body="weight_grams" type="integer">
+  For shipping estimation. At least 1.
+</ParamField>
+<ParamField body="dimensions_mm" type="string">
+  LxWxH, e.g. '380x300x180'. Up to 40 characters.
+</ParamField>
+<ParamField body="shipping_tier" type="string">
+  locker | parcel | bulky | local. One of `locker`, `parcel`, `bulky`, `local`, `unknown`.
 </ParamField>
 
 ## `format_listing`
