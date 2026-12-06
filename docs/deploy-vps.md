@@ -640,10 +640,24 @@ Setup:
    ```
 
 2. **VPS: the deploy wrapper** (canonical deploy steps, root-owned so only the
-   operator can change them):
+   operator can change them) **and the build-serialization lock** (THI-3067 — the
+   wrapper and the platform web build engine share one `flock` file so an
+   overlapping build waits instead of thrashing the host; provision the lock in
+   the same breath as the wrapper):
 
    ```bash
    sudo install -o root -g root -m 0755 thingery-deploy.sh /usr/local/bin/thingery-deploy.sh
+   # Build-serialization lock (THI-3067): /run is root-owned tmpfs cleared at
+   # boot, so systemd-tmpfiles must (re)create it with fixed ownership —
+   # root:deploy 0664 — for the deploy user to flock(2) it. Idempotent.
+   sudo tee /usr/lib/tmpfiles.d/thingery-build.conf >/dev/null <<'CONF'
+# THI-3067: build-serialization lock shared by the on-box build engines
+# (/usr/local/bin/thingery-deploy.sh and the platform web build engine
+# /usr/local/bin/thingery-build-web.sh).
+f /run/thingery-build.lock 0664 root deploy -
+CONF
+   sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/thingery-build.conf
+   ls -l /run/thingery-build.lock   # expect: -rw-rw-r-- root deploy
    ```
 
    Contents — the same steps as the manual equivalent in §5, ending with a
@@ -659,7 +673,18 @@ Setup:
      psql -U thingery -d thingery -v ON_ERROR_STOP=1 < db/schema.sql
    export GIT_COMMIT=$(git rev-parse HEAD)
    export BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-3067: serialize the build behind the shared lock (same file the
+   # platform web build engine uses) so an overlapping train waits instead of
+   # two parallel builds thrashing a small host into swap — the THI-3049
+   # probe-outage mode. The degrade guard keeps an unprovisioned host working
+   # (lockless, with a loud warning) instead of failing every deploy.
+   build_lock=/run/thingery-build.lock
+   if [ ! -e "$build_lock" ]; then
+     echo "thingery-deploy: WARNING $build_lock missing (tmpfiles.d not provisioned? §5.0 step 2); builds run WITHOUT serialization (THI-3067)" >&2
+     build_lock=/dev/null
+   fi
+   flock -w 900 "$build_lock" \\
+     docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
    # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
    # overlay; if it did, run the documented restore immediately, then fail the run.
    caddy_label=$(docker inspect thingery-caddy-1 \
@@ -689,6 +714,21 @@ Setup:
    signature between deploys, and since THI-2305 its first-occurrence alerts and
    recovery notices also POST to the ops alert webhook (runbook in the private
    platform repo) instead of landing in the log only.
+
+   **Build serialization semantics (THI-3067).** `flock -w 900` waits up to **15 minutes** for a
+   concurrent build (a manual engine run or another deploy's build) to finish, then proceeds with
+   a warm(er) cache; if the lock is still held after that, `flock` exits non-zero and the deploy
+   fails visibly — nothing half-built, no lock left held; retry with a `workflow_dispatch` (or
+   re-push). Deploys that don't build (everything except the `up -d --build` step) are never
+   serialized — container lifecycle never queues behind the lock, keeping the blast radius at
+   build-step timing only. The same lock file is used by the platform repo's web build engine
+   (`/usr/local/bin/thingery-build-web.sh`, docs/deploy-web.md "Build serialization" in the
+   private repo), which also degrades to `/dev/null` with a warning if the file is missing.
+   Rollback: revert the wrapper's lock lines (the `build_lock=` guard and the `flock -w 900`
+   invocation) — the §5 restore path above is unchanged; the tmpfiles conf can stay (it only
+   maintains an empty file). Verify serialization live: start a long build, fire a second deploy
+   — its Actions log shows it waiting on the lock and proceeding (or failing red after 15 min)
+   instead of two builds interleaving.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
