@@ -144,7 +144,7 @@
         "open_dispute": "buyer disputes a delivered order within the window; payout held",
         "release_funds": "buyer waives the dispute window; seller payout released immediately",
         "send_order_message": "text the other party of one of your orders (buyer or seller side); 1-2000 chars; only while the order is unfinished; 30 messages per party per order, 20 per hour per account",
-        "list_order_messages": "the message thread of one of your orders (buyer or seller side), newest first, in any status; limit 1-50 (default 20), cursor from next_cursor"
+        "list_order_messages": "the message thread of one of your orders (buyer or seller side), newest first, in any status; limit 1-50 (default 20), cursor from next_cursor; reading the first page marks the thread read for your account unless mark_read=false, last_read is your own position"
       },
       "notification_tools": {
         "list_notifications": "the authenticated account's notification inbox (order events, payout and account notices), newest first, with unread_count; unread_only=true to see what changed; payloads are PII-free event facts; mark-read stays on the web app"
