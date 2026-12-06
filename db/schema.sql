@@ -1295,3 +1295,68 @@ CREATE TABLE IF NOT EXISTS availability_events (
 );
 CREATE INDEX IF NOT EXISTS availability_events_item_ts_idx ON availability_events (item_id, ts DESC);
 CREATE INDEX IF NOT EXISTS availability_events_seller_ts_idx ON availability_events (seller_id, ts DESC);
+-- Click-out tracking & attribution event store (spec THI-3117 v2 §3.3;
+-- rollout step 1 — dark table until the core-routes PR wires producers).
+-- One pseudonymous row per tracked event: query (a search via MCP tool or
+-- the web /browse; carries no item_id), impression (item-detail page
+-- render), click_out (successful /go/{itemId} redirect) and click_out_404
+-- (a /go click that failed closed). Privacy contract (docs/metrics.md):
+-- UUIDs, timestamps, counts and the fixed reason enum only — no IPs, no
+-- user agents, no query text, no free-form content (`details` is built from
+-- per-type fixed shapes in src/tracking-events.ts).
+-- Per-type state machine (explicit — illegal states rejected, not
+-- undefined; Security verdict THI-3146): query rows carry no item_id;
+-- impression and click_out rows must carry one; click_out_404 item_id is
+-- nullable — NULL for item_malformed_id/item_missing (the FK forces NULL:
+-- no items row exists or the input isn't a UUID), NOT NULL for
+-- item_not_live/no_external_url/external_url_invalid. A blanket
+-- `item_id IS NOT NULL` guard (spec v1) made the first two classes
+-- permanently unloggable. reason is the fixed enum on click_out_404 rows
+-- and NULL everywhere else (three-valued logic: `reason IN (...)` alone
+-- cannot reject NULL — NULL IN (...) is NULL and CHECK passes on NULL — so
+-- the 404-needs-reason side is an explicit IS NOT NULL guard; spec v2.1).
+-- query_id self-references the query row that produced the event (the
+-- emitter inserts the query row first and uses its id; read paths validate
+-- the type — a plain FK keeps the schema simple). The sync engine (P7)
+-- consumes click_out_404 via a documented watermark query (spec §3.5) to
+-- force availability re-checks; item_malformed_id/shop_not_onboarded are
+-- deliberately outside that contract (not availability signals).
+-- FK behavior (spec v2.1): item_id is ON DELETE CASCADE — event rows are
+-- attached data (repo convention: 'reviews are attached data, not
+-- archives'): a click/impression row for a hard-purged item has nothing
+-- left to attribute or re-check, CASCADE is the only behavior consistent
+-- with the impression/click_out NOT NULL guards (SET NULL fires the CHECK
+-- on the updated row → the DELETE itself fails) and with the existing
+-- sellers→items ON DELETE CASCADE (account deletion must not 500 on a
+-- RESTRICT), and it keeps the guards verbatim. Query rows and
+-- malformed/missing-id 404 rows carry no item_id and survive the purge.
+-- In product, items are never row-deleted except via that account-deletion
+-- cascade (moderation soft-deletes, src/routes.ts). seller_id keeps ON
+-- DELETE SET NULL (no guard touches it — seller rows unlink without
+-- losing their rows).
+CREATE TABLE IF NOT EXISTS tracking_events (
+  id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  type      TEXT NOT NULL CHECK (type IN ('query','impression','click_out','click_out_404')),
+  ts        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  item_id   UUID REFERENCES items(id) ON DELETE CASCADE,
+  seller_id UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  query_id  UUID REFERENCES tracking_events(id) ON DELETE SET NULL,
+  channel   TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web','mcp','api')),
+  reason    TEXT,                                -- click_out_404 only
+  details   JSONB NOT NULL DEFAULT '{}'::jsonb,
+  -- Note: `reason IN (...)` alone cannot reject NULL (three-valued logic —
+  -- NULL IN (...) is NULL and CHECK passes on NULL), so the 404-needs-reason
+  -- side is split into an explicit IS NOT NULL guard (spec v2.1).
+  CONSTRAINT tracking_events_reason_enum_check CHECK (type <> 'click_out_404' OR reason IN
+    ('item_malformed_id','item_missing','item_not_live',
+     'shop_not_onboarded','no_external_url','external_url_invalid')),
+  CONSTRAINT tracking_events_reason_required_check CHECK (type <> 'click_out_404' OR reason IS NOT NULL),
+  CONSTRAINT tracking_events_reason_null_check CHECK (type = 'click_out_404' OR reason IS NULL),
+  CONSTRAINT tracking_events_query_no_item_check CHECK (type <> 'query' OR item_id IS NULL),
+  CONSTRAINT tracking_events_click_item_check CHECK (type NOT IN ('impression','click_out') OR item_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS tracking_events_ts_idx        ON tracking_events (ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_type_ts_idx   ON tracking_events (type, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_seller_ts_idx ON tracking_events (seller_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_item_ts_idx   ON tracking_events (item_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_query_idx     ON tracking_events (query_id);
