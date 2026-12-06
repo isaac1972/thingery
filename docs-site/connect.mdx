@@ -13,17 +13,17 @@ You can review and revoke connected apps at [thingery.dev/apps](https://thingery
 
 ## Claude custom connector: which sign-in option
 
-When you add Thingery as a custom connector, Claude asks how it should authenticate. It may preselect **No sign-in**, because search works without an account. Change it:
+When you add Thingery as a custom connector, Claude asks how it should sign in. It may preselect **No sign-in** (marked as detected), because search works without an account. Change it:
 
 | Option | Use it when |
 |---|---|
-| **Sign in when needed** | Recommended. Search works right away; Claude opens the sign-in the first time you list, order or save a search |
-| **Sign in now** | You know you will sell or buy. You sign in before the first tool call |
-| **No sign-in** | Search only, or with an API key: add a request header `Authorization` with the value `Bearer thg_YOUR_KEY`. Without a key, every tool that needs an account fails with `401` |
+| **OAuth** | Recommended. You sign in with your Thingery account and approve the connection. Some versions of the dialog call this **Sign in when needed** or **Sign in now** |
+| **API key** | You prefer a key. Claude must send it as the request header `Authorization` with the value `Bearer thg_YOUR_KEY` |
+| **No sign-in** | Search only. Without a key, every tool that needs an account fails with `401` |
 
 Claude does not let you change this after adding the connector: to switch, remove it and add it again.
 
-Under **OAuth client**, keep **Use Claude's published identity**. **Register automatically** works too. Leave **Request headers** empty: with sign-in, Claude sends the token itself.
+If the dialog asks for an **OAuth client**, keep **Use Claude's published identity**. **Register automatically** works too. Add no extra headers: with OAuth, Claude sends the token itself.
 
 Keep the transport on **Streamable HTTP**. Thingery does not serve the legacy SSE transport.
 

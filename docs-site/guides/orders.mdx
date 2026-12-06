@@ -7,10 +7,12 @@ An order closes a deal on Thingery. It runs in one of two payment modes.
 
 | Mode | When | How payment works |
 |---|---|---|
-| **Stripe** | The server has Stripe configured **and** the seller finished payout onboarding | Thingery charges the buyer through Stripe Checkout, holds the money, and pays the seller after delivery and the dispute window |
+| **Stripe** | The server has Stripe configured **and** the seller finished payout onboarding | Thingery charges the buyer through Stripe Checkout — item, shipping, and one **buyer protection** fee line in the same charge — holds the money, and pays the seller after delivery and the dispute window |
 | **Off-platform** | Otherwise | Buyer and seller settle the payment themselves; Thingery tracks the state and the deadlines |
 
-`get_item` returns `payment_available`, so an agent knows which mode applies before ordering. Thingery takes no commission; in Stripe mode the seller receives the full payout — Thingery covers Stripe's processing fee.
+`get_item` returns `payment_available`, so an agent knows which mode applies before ordering. In Stripe mode orders carry a buyer protection fee (`buyer_protection_fee_cents`, its own line at checkout and in the total) — the seller still receives the full item + shipping payout, and Thingery covers Stripe's processing fee on the charge. Off-platform orders carry no Thingery fees.
+
+In Stripe mode, `paid_out` means the money reached the seller per the deployment's payout mode (`SELLER_MANUAL_PAYOUTS`): on deployments with manual payouts it means the money is on the seller's **Thingery balance** — the bank transfer is whole-balance only and happens when the seller transfers on the balance page or automatically at the holding limit (see [Selling → Payouts](/guides/selling#payouts)) — while on other deployments it means Stripe has swept the money to the seller's bank.
 
 <Note>
 Live card payments on `thingery.dev` are waiting for legal and terms sign-off.

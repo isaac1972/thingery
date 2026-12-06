@@ -112,8 +112,8 @@ describe.skipIf(!available)("admin session middleware (spec admin-dispute-ui PR-
     expect(html).toContain('<meta name="robots" content="noindex">');
     expect(login.headers.get("cache-control")).toBe("no-store");
     const root = await get("/admin");
-    expect(root.status).toBe(301);
-    expect(root.headers.get("location")).toBe("/admin/disputes");
+    expect(root.status).toBe(303);
+    expect(root.headers.get("location")).toBe("/admin/inbox");
   });
 
   it("wrong key → re-render + admin_login denied event; right key → cookie set with Secure/httpOnly/SameSite=Strict and admin_login ok", async () => {
@@ -125,7 +125,7 @@ describe.skipIf(!available)("admin session middleware (spec admin-dispute-ui PR-
 
     const ok = await postForm("/admin/login", { key: KEY });
     expect(ok.status).toBe(303);
-    expect(ok.headers.get("location")).toBe("/admin/disputes");
+    expect(ok.headers.get("location")).toBe("/admin/inbox");
     const setCookie = ok.headers.get("set-cookie") ?? "";
     expect(setCookie).toContain("admin_session=");
     expect(setCookie).toContain("HttpOnly");
@@ -144,7 +144,7 @@ describe.skipIf(!available)("admin session middleware (spec admin-dispute-ui PR-
     // a valid session on GET /admin/login bounces to the workspace.
     const authed = await get("/admin/login", `admin_session=${fresh.cookie}`);
     expect(authed.status).toBe(303);
-    expect(authed.headers.get("location")).toBe("/admin/disputes");
+    expect(authed.headers.get("location")).toBe("/admin/inbox");
 
     const forged = `${fresh.cookie.slice(0, -4)}AAAA`;
     expect(verifyAdminSession(forged)).toBeNull();
@@ -209,6 +209,8 @@ describe.skipIf(!available)("admin session middleware (spec admin-dispute-ui PR-
       expect((await get("/admin/login")).status).toBe(404);
       expect((await postForm("/admin/login", { key: "short" })).status).toBe(404);
       expect((await get("/admin")).status).toBe(404);
+      expect((await get("/admin/inbox")).status).toBe(404);
+      expect((await get("/admin/reports/00000000-0000-0000-0000-000000000000")).status).toBe(404);
       // The JSON endpoint keeps its own identical gate.
       const json = await fetch(`${base}/api/admin/orders/x/resolve-dispute`, {
         method: "POST",

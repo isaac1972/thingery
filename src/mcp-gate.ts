@@ -103,6 +103,10 @@ export const TOOL_NAMES: ReadonlySet<string> = new Set([
   "update_listing",
   "add_item_image",
   "get_payout_setup",
+  // THI-2294 SB-8 (seller-balance spec §S8): read-only balance snapshot.
+  // Flag-conditional — registered only on SELLER_MANUAL_PAYOUTS deployments
+ // (FLAG_CONDITIONAL_TOOLS in tools.ts); still funnel-logged when present.
+  "get_seller_balance",
   "create_order",
   "get_order",
   "share_shipping_address",

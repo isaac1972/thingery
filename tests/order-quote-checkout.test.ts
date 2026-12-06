@@ -260,17 +260,20 @@ describe.skipIf(!available)(
       expect(row.rows[0].amt).toBe("733");
       expect(row.rows[0].shipping_price_cents).toBe(0);
 
-      // Checkout: item + label lines only, metadata carries the split (§3).
+      // Checkout: item + label + buyer-protection fee lines, metadata carries
+      // the split (§3 + D3: fee base = item + label = 10733 → 255).
       const amounts = sessionParams!.line_items!.map(
         (l) => l.price_data!.unit_amount,
       );
-      expect(amounts).toEqual([10000, 733]);
+      expect(amounts).toEqual([10000, 733, 255]);
       expect(sessionParams!.line_items![1].price_data!.product_data!.name).toBe(
         "Shipping",
       );
+      expect(sessionParams!.line_items![2].price_data!.product_data!.name).toBe("Buyer protection");
       expect(sessionParams!.metadata).toEqual({
         order_id: order.id,
         label_quote_amount_cents: "733",
+        buyer_protection_fee_cents: "255",
       });
       expect(paymentUrl).toBe(`https://pay.test/q${n}`);
 
@@ -304,8 +307,8 @@ describe.skipIf(!available)(
       const amounts = sessionParams!.line_items!.map(
         (l) => l.price_data!.unit_amount,
       );
-      expect(amounts).toEqual([10000, 500]);
-      expect(sessionParams!.metadata).toEqual({ order_id: order.id }); // no label split
+      expect(amounts).toEqual([10000, 500, 250]); // D3: fee on the flat base
+      expect(sessionParams!.metadata).toEqual({ order_id: order.id, buyer_protection_fee_cents: "250" }); // no label split
       const ev = await db.query(
         "SELECT event_type, reason FROM order_events WHERE event_type LIKE 'label_quote%' AND order_id = $1",
         [order.id],
@@ -390,7 +393,9 @@ describe.skipIf(!available)(
         [order.id],
       );
       expect(ev.rows[0].c).toBe(0);
-      expect(sessionParams!.line_items).toHaveLength(1); // item line only
+      expect(sessionParams!.line_items).toHaveLength(2); // item + fee lines only (no shipping)
+      expect(sessionParams!.line_items![1].price_data!.product_data!.name).toBe("Buyer protection");
+      expect(sessionParams!.line_items![1].price_data!.unit_amount).toBe(240); // 2% × 10000 + 40
       expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
     });
 
@@ -433,11 +438,12 @@ describe.skipIf(!available)(
       // flat/0 and drop the label line from total_price_cents (Security B1).
       expect(orders[0].label_quote).toMatchObject({ amount_cents: 733 });
       expect(orders[0].shipping_price_cents).toBe(0);
+      expect(orders[0].buyer_protection_fee_cents).toBe(255); // D3 stored at mint
+      // Full buyer spend (§9 + D3): price + label + stored fee = total_price_cents.
       expect(
-        orders[0].price_cents +
-          orders[0].shipping_price_cents +
-          (orders[0].label_quote?.amount_cents ?? 0),
-      ).toBe(10733);
+        orders[0].price_cents + orders[0].shipping_price_cents +
+          (orders[0].label_quote?.amount_cents ?? 0) + orders[0].buyer_protection_fee_cents,
+      ).toBe(10988);
     });
 
     it("§6 cancel from sold, quote mode, no label bought: refund returns the full charge including the label line", async () => {
@@ -457,7 +463,7 @@ describe.skipIf(!available)(
       });
       const cancelled = await cancelOrder(order.id, buyerId, "changed mind");
       expect(cancelled.status).toBe("refunding"); // #7: stripe refund confirmed via webhook
-      expect(lastRefundAmount).toBe(10733); // 10000 + 733 — the deployment never spent
+      expect(lastRefundAmount).toBe(10988); // 10000 + 733 + 255 fee — the buyer gets the full charge back (the deployment never spent
     });
 
     it("§6 cancel from label_issued with a platform label: the buyer's label line stays out of the refund", async () => {
@@ -490,7 +496,7 @@ describe.skipIf(!available)(
       });
       const cancelled = await cancelOrder(order.id, buyerId, "changed mind");
       expect(cancelled.status).toBe("refunding"); // #7 from label_issued
-      expect(lastRefundAmount).toBe(10000); // 10733 − 733 — the label was procured with the buyer's money
+      expect(lastRefundAmount).toBe(10255); // 10988 − 733 — the label was procured with the buyer's money; fee + item come back
     });
   },
 );

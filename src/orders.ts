@@ -53,8 +53,9 @@ export type TransitionTrigger =
   | "carrier_update" // #10/#12
   | "carrier_failure" // #14/#14b — lost / return-to-sender
   | "stale_sale" // #9/#9b
+  | "stale_label" // #9c/#9d — sweep rule 2b, carrier-dead label_issued unwind (THI-2913)
   | "stuck_transit" // #14/#14b
-  | "confirm_receipt" // #6/#13
+  | "confirm_receipt" // #6/#6c/#13
   | "open_dispute" // #15
   | "chargeback" // #22 — stripe only
   | "dispute_won" // #22r — chargeback representment won, restore
@@ -152,6 +153,25 @@ export const TRANSITIONS: readonly TransitionSpec[] = [
   { id: "10", from: ["label_issued"], to: "in_transit", trigger: "carrier_update", actors: ["carrier"] },
   { id: "11", from: ["label_issued"], to: "refunding", trigger: "cancel_order", actors: BUYER_SELLER, mode: "stripe", itemStatus: "active" },
   { id: "11b", from: ["label_issued"], to: "cancelled", trigger: "cancel_order", actors: BUYER_SELLER, mode: "off_platform", itemStatus: "active" },
+  // #9c/#9d (THI-2913 F2, Security THI-2921 C3): sweep rule 2b — label_issued
+  // past LABEL_ISSUED_STALE_DAYS (default 21d; the candidate predicate keys on
+  // status_changed_at, which only #10 refreshes, so an old timestamp proves
+  // the carrier never picked up). Same unwind family as #9/#9b and #14c/#14d:
+  // stripe → refunding, off_platform → cancelled, item freed for relist both
+  // arms. NEVER fabricates delivery — the unwind has no payout arm (no
+  // handover evidence exists), and a buyer confirm (#6c) racing the sweep
+  // either wins the CAS or the sweep's refund-race orphan handling (C1a)
+  // records the refund against the delivered row. System actor, both modes.
+  { id: "9c", from: ["label_issued"], to: "refunding", trigger: "stale_label", actors: ["system"], mode: "stripe", itemStatus: "active" },
+  { id: "9d", from: ["label_issued"], to: "cancelled", trigger: "stale_label", actors: ["system"], mode: "off_platform", itemStatus: "active" },
+  // #6c (THI-2908 F1, Security THI-2921 C2): buyer early confirm from
+  // label_issued — the seller recorded tracking but the carrier has not
+  // reported transit/delivery yet (absent or late carrier automation must
+  // not strand the order). Mirror of #13: confirmReceipt opens the same 48h
+  // dispute window; its sold+shipping refusal (fulfillment_mismatch) still
+  // gates pickup. Both payment modes; a carrier_update (#10/#12) that races
+  // the confirm loses to the CAS like any other illegal transition.
+  { id: "6c", from: ["label_issued"], to: "delivered", trigger: "confirm_receipt", actors: ["buyer"] },
   { id: "12", from: ["in_transit"], to: "delivered", trigger: "carrier_update", actors: ["carrier"] },
   { id: "13", from: ["in_transit"], to: "delivered", trigger: "confirm_receipt", actors: ["buyer"] },
   { id: "14", from: ["in_transit"], to: "refunding", trigger: "carrier_failure", actors: ["carrier", "system"], mode: "stripe", itemStatus: "deleted" },
@@ -216,6 +236,11 @@ export interface OrderRow {
    *  exposed through any public surface; the §9 `shipping` block is its only
    *  public projection. */
   label_quote: LabelQuoteSnapshot | null;
+  /** D3 buyer-protection fee (docs/specs/buyer-protection-fee.md): the single
+   *  extra charge line for card-native Stripe orders — stored ONCE at creation
+   *  (src/fees.ts computes; 0 = no fee: off_platform and pre-fee orders). Every
+   *  downstream charge-total read uses this stored value, never a recompute. */
+  buyer_protection_fee_cents: number;
   /** Order-time address verification (docs/specs/order-address-verification.md):
    *  the advisory delivery-check outcome, stored once at creation and never
    *  transition-set. NULL = not_checked (no key, pickup, provider error or

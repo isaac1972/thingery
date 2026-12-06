@@ -147,16 +147,23 @@ describe("withToolResultLogging proxy", () => {
 
   it("drift check: every registered tool flows through the wrapper", () => {
     // Registration capture over the REAL registerTools — proves no tool can
-    // be added to tools.ts without gaining its tool_result line.
-    const names: string[] = [];
+    // be added to tools.ts without gaining its tool_result line. Dual-mode:
+    // the flag-conditional balance tool (THI-2294 SB-8) must gain its line
+    // on flag-on deployments too — no surface registers outside the wrapper.
+    const ctx = { seller: { id: "11111111-1111-4111-8111-111111111111", display_name: "Web User" }, credential: "session" as const };
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    let names: string[] = [];
     const target = {
       registerTool(name: string) {
         names.push(name);
       },
     };
-    // A login-session context registers every tool, the session-only ones included.
-    const ctx = { seller: { id: "11111111-1111-4111-8111-111111111111", display_name: "Web User" }, credential: "session" as const };
-    registerTools(withToolResultLogging(target, ctx), ctx);
-    expect(new Set(names)).toEqual(TOOL_NAMES);
+    try {
+      // A login-session context registers every tool, the session-only ones included.
+      registerTools(withToolResultLogging(target, ctx), ctx);
+      expect(new Set(names)).toEqual(TOOL_NAMES);
+    } finally {
+      delete process.env.SELLER_MANUAL_PAYOUTS;
+    }
   });
 });

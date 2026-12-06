@@ -535,6 +535,16 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address_shared_at TIMESTAMP
 -- unchanged. bought_at (ISO UTC) is the A2 daily-budget aggregation key.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_purchase JSONB;
 -- {shipment_id, rate_id, carrier, service, cost_cents, currency, bought_at}
+-- D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): the single extra line charged to
+-- buyers on card-native Stripe orders — round_to_cent(2% × (item + shipping))
+-- + €0.40, computed ONCE in src/fees.ts (the only place the constants live)
+-- and stored at order creation. 0 = no fee line: off_platform orders, and
+-- every order minted before the fee shipped (their real charges carry no fee
+-- line, so webhook amount checks and refunds stay exact). Downstream code
+-- reads the STORED value, never a recompute — an order's charge composition
+-- is frozen at mint time even if the constants later change.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_protection_fee_cents INTEGER NOT NULL DEFAULT 0
+  CHECK (buyer_protection_fee_cents >= 0);
 -- Order-time address verification (docs/specs/order-address-verification.md):
 -- the advisory EasyPost delivery-check outcome, stored once at creation (the
 -- createOrder INSERT) and never transition-set. NULL = not_checked: every
