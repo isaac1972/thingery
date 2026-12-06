@@ -38,6 +38,15 @@ export function safeJsonLd(value: unknown): string {
   return JSON.stringify(value).replaceAll("<", "\\u003c");
 }
 
+/** express 5 (@types/express 5) types params on a bare `Request` as
+ *  `string | string[]` (ParamsDictionary). Handlers here use plain `:name`
+ *  segments — never wildcard/repeat patterns — so the runtime value is always
+ *  a single string; take the first segment to narrow the type without
+ *  changing behavior. (dependabot express major bump, THI-2936) */
+export function paramStr(value: string | string[]): string {
+  return Array.isArray(value) ? value[0] : value;
+}
+
 /** Open Graph / Twitter Card meta for link unfurling (chat apps, social, launch posts).
  *  `canonical` also renders a <link rel="canonical"> tag — the absolute URL
  *  crawlers and scrapers should treat as the one true address of the page
@@ -216,7 +225,7 @@ export function rootRedirect(_req: Request, res: Response): void {
 }
 
 export async function itemPage(req: Request, res: Response): Promise<void> {
-  const item = await getItem(req.params.id).catch(() => null);
+  const item = await getItem(paramStr(req.params.id)).catch(() => null);
   // `suspended` (report-moderation spec PR 2) 404s like deleted — hidden from
   // every public surface; the seller sees the status in their own listings.
   if (!item || item.status === "deleted" || item.status === "suspended") {

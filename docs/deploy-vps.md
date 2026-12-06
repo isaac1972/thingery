@@ -640,10 +640,24 @@ Setup:
    ```
 
 2. **VPS: the deploy wrapper** (canonical deploy steps, root-owned so only the
-   operator can change them):
+   operator can change them) **and the build-serialization lock** (THI-3067 — the
+   wrapper and the platform web build engine share one `flock` file so an
+   overlapping build waits instead of thrashing the host; provision the lock in
+   the same breath as the wrapper):
 
    ```bash
    sudo install -o root -g root -m 0755 thingery-deploy.sh /usr/local/bin/thingery-deploy.sh
+   # Build-serialization lock (THI-3067): /run is root-owned tmpfs cleared at
+   # boot, so systemd-tmpfiles must (re)create it with fixed ownership —
+   # root:deploy 0664 — for the deploy user to flock(2) it. Idempotent.
+   sudo tee /usr/lib/tmpfiles.d/thingery-build.conf >/dev/null <<'CONF'
+# THI-3067: build-serialization lock shared by the on-box build engines
+# (/usr/local/bin/thingery-deploy.sh and the platform web build engine
+# /usr/local/bin/thingery-build-web.sh).
+f /run/thingery-build.lock 0664 root deploy -
+CONF
+   sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/thingery-build.conf
+   ls -l /run/thingery-build.lock   # expect: -rw-rw-r-- root deploy
    ```
 
    Contents — the same steps as the manual equivalent in §5, ending with a
@@ -659,7 +673,18 @@ Setup:
      psql -U thingery -d thingery -v ON_ERROR_STOP=1 < db/schema.sql
    export GIT_COMMIT=$(git rev-parse HEAD)
    export BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-3067: serialize the build behind the shared lock (same file the
+   # platform web build engine uses) so an overlapping train waits instead of
+   # two parallel builds thrashing a small host into swap — the THI-3049
+   # probe-outage mode. The degrade guard keeps an unprovisioned host working
+   # (lockless, with a loud warning) instead of failing every deploy.
+   build_lock=/run/thingery-build.lock
+   if [ ! -e "$build_lock" ]; then
+     echo "thingery-deploy: WARNING $build_lock missing (tmpfiles.d not provisioned? §5.0 step 2); builds run WITHOUT serialization (THI-3067)" >&2
+     build_lock=/dev/null
+   fi
+   flock -w 900 "$build_lock" \\
+     docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
    # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
    # overlay; if it did, run the documented restore immediately, then fail the run.
    caddy_label=$(docker inspect thingery-caddy-1 \
@@ -673,6 +698,10 @@ Setup:
      exit 1
    fi
    docker image prune -f
+   # §6d count-based retention: keep the 7 newest sha- pins, delete older ones.
+   # Safe even before the post-deploy smoke: in-use images are exempt and the
+   # keep set always covers the running release plus rollback depth.
+   /usr/local/bin/thingery-web-image-retention.sh 7
    echo "thingery-deploy: done at $GIT_COMMIT"
    ```
 
@@ -685,6 +714,21 @@ Setup:
    signature between deploys, and since THI-2305 its first-occurrence alerts and
    recovery notices also POST to the ops alert webhook (runbook in the private
    platform repo) instead of landing in the log only.
+
+   **Build serialization semantics (THI-3067).** `flock -w 900` waits up to **15 minutes** for a
+   concurrent build (a manual engine run or another deploy's build) to finish, then proceeds with
+   a warm(er) cache; if the lock is still held after that, `flock` exits non-zero and the deploy
+   fails visibly — nothing half-built, no lock left held; retry with a `workflow_dispatch` (or
+   re-push). Deploys that don't build (everything except the `up -d --build` step) are never
+   serialized — container lifecycle never queues behind the lock, keeping the blast radius at
+   build-step timing only. The same lock file is used by the platform repo's web build engine
+   (`/usr/local/bin/thingery-build-web.sh`, docs/deploy-web.md "Build serialization" in the
+   private repo), which also degrades to `/dev/null` with a warning if the file is missing.
+   Rollback: revert the wrapper's lock lines (the `build_lock=` guard and the `flock -w 900`
+   invocation) — the §5 restore path above is unchanged; the tmpfiles conf can stay (it only
+   maintains an empty file). Verify serialization live: start a long build, fire a second deploy
+   — its Actions log shows it waiting on the lock and proceeding (or failing red after 15 min)
+   instead of two builds interleaving.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
@@ -1698,19 +1742,21 @@ summary block + `metrics/week-*.json`), and for a previous full week
 stops; existing snapshots stay. Read-only like §6b: journal + DB reads, writes
 under `metrics/` only; no app/db/caddy service is touched.
 
-## 6c. Weekly docker builder prune
+## 6c. Daily docker builder prune
 
 Every image build (deploys rebuild the app image — §5) leaves daemon-global
 build cache behind, and it grows without bound: on a small VPS it can quietly
-eat gigabytes between `df -h` checks (§8). Bound it with a weekly prune of
-**build cache only**:
+eat gigabytes between `df -h` checks (§8). Bound it with a daily prune of
+**build cache only** (at several deploys a day the cache refills within a
+week; scale the cadence down to weekly `47 4 * * 0` if you deploy rarely):
 
 ```bash
 sudo tee /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
-# weekly build-cache prune (Sunday 04:47 UTC). docker builder prune touches
-# ONLY build-cache records — never images, containers, or volumes — and is a
-# no-op (Total: 0B, exit 0) when there is nothing to reclaim.
-47 4 * * 0 deploy docker builder prune -f >> /var/log/thingery-docker-prune.log 2>&1
+# daily build-cache prune (04:47 UTC). `builder prune -af` touches ONLY
+# build-cache records — never images, containers, or volumes — and is a
+# no-op (Total: 0B, exit 0) when there is nothing to reclaim. 04:47 sits
+# outside deploy windows; don't run -a while a build is in progress.
+47 4 * * * deploy docker builder prune -af >> /var/log/thingery-docker-prune.log 2>&1
 CRON
 sudo chmod 644 /etc/cron.d/thingery-docker-prune
 sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/log/thingery-docker-prune.log
@@ -1719,25 +1765,150 @@ sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/l
 (`deploy` is in the `docker` group — same posture as §6b. The build cache is
 daemon-global, so any docker-group user can prune it; no root needed.)
 
+Why `-af` and not plain `-f`: without `-a`, `docker builder prune` only removes
+**dangling** cache records, and with BuildKit effectively nothing dangles —
+the daemon keeps every record reachable until it is explicitly pruned as
+unused. The dangling-only pass lists the cache it found (`Total: 4.1GB`) but
+reclaims `0B`, run after run — observed daily against 4.675GB of reclaimable
+cache (ACTIVE=0, no builds running) before a single `builder prune -af` on the
+same box freed 4.6GB. `-a` means "all unused cache"; it still has exactly one
+target class: build-cache records. Named/tagged images, running containers, and
+volumes are untouched, so rollbacks and data survive every run.
+
 Why `docker builder prune` and not `docker system prune`: the latter also
 removes stopped containers, unused networks, and dangling images — including
 the previous release image you keep for rollback — and its `--volumes` variant
-goes further still. `builder prune` has exactly one target: build-cache
-records. Named/tagged images, running containers, and volumes are untouched, so
-rollbacks and data survive every run.
+goes further still.
 
 **Verify / drill** (any time; a manual run is safe and idempotent):
 
 ```bash
-docker builder df          # cache size before
-docker builder prune -f    # run 1: per-record lines + Total reclaimed
-docker builder prune -f    # run 2, immediately: Total: 0B, exit 0 — idempotent
+docker system df          # Build Cache row: SIZE / RECLAIMABLE before
+# (there is no `docker builder df`; buildx never grew one — use system df)
+docker builder prune -af   # run 1: per-record lines + Total reclaimed space
+docker builder prune -af   # run 2, immediately: Total: 0B, exit 0 — idempotent
 docker volume ls && docker images   # unchanged by the runs above
 df -h /                    # Avail grew by ~the reclaimed size
 ```
 
+A reclaim that reports a large `Total:` but `Total reclaimed space: 0B` is the
+dangling-only trap — if you ever see it, your prune lost its `-a`.
+
 **Rollback:** `sudo rm /etc/cron.d/thingery-docker-prune` — the prune stops and
 the next rebuild starts filling the cache again; nothing else depends on it.
+(If you also installed §6d, remove its lines/script separately — §6d lives in
+the same cron file plus its own script.)
+
+## 6d. Web image retention: count-based, rate-proof
+
+Every web deploy leaves the previous release image on the box for rollback.
+§5's `docker image prune -f` never touches it — a tagged previous release is
+not dangling — so the pins accumulate. The tempting fix, an age-based prune of
+unused images, keeps a rolling window:
+
+```bash
+docker image prune -a --filter "until=168h" -f   # keep unused images younger than 7d
+```
+
+A 7-day window is rate-proof in deploy **count** but not in deploy **rate**:
+its ceiling is deploys-per-day × image-size × window-days, so it silently
+re-breaks at the next deploy-rate increase. Observed on the flagship box:
+at the normal 2–4 deploys/day of a ~413MB image the window held ~6–11GB at
+steady state; during a burst of **9 distinct sha-pinned web images in 29h** it
+held ~3.7GB of unused pins on top of steady state and helped drive the disk to
+82% (3.5G free) — the same incident class that motivated §6c. Count-based
+retention bounds the ceiling regardless of rate:
+
+- the running deployed image (never deletable — in-use images are exempt from
+  every `docker image prune`),
+- the immediately-replaced image (the pin you would roll back to first),
+- the 5 newest sha-pinned web images,
+
+implemented as "**keep the 7 newest** `ghcr.io/thingery/platform-web:sha-*`
+images, delete older sha- pins" (the running image is always among the newest;
+the in-use exemption is a second, independent guard). Ceiling: 7 × 413MB plus
+the `:main` tag ≈ **3.3GB whatever the deploy rate**. The age filter above
+stays as a **backstop** for images the count-guard does not name (old app
+images etc.) — it just can no longer grow the web-pin set without bound.
+
+### Install (on the VPS, one-time)
+
+```bash
+sudo tee /usr/local/bin/thingery-web-image-retention.sh >/dev/null <<'SCRIPT'
+#!/bin/sh
+# thingery-web-image-retention.sh — count-based retention for sha-pinned web
+# images (docs/deploy-vps.md §6d). Keeps the KEEP_N newest sha- pins of the web
+# repo; older pins are removed. Containers (running or stopped) referencing an
+# image win: the in-use check runs even in apply mode. REPORT_ONLY=1 prints the
+# plan and deletes nothing. Re-running after an apply is a no-op (idempotent).
+set -eu
+KEEP_N="${1:-7}"
+REPO='ghcr.io/thingery/platform-web'
+DRY="${REPORT_ONLY:-0}"
+
+# newest-first list of sha-pinned images (CreatedAt sorts lexically; all rows
+# share the daemon's format). grep exits 1 on no match — keep that survivable.
+pins=$(docker images --format '{{.CreatedAt}}|{{.Repository}}:{{.Tag}}' "$REPO" \
+  | grep -E '\|'"$REPO"':sha-[0-9a-f]{40}$' | sort -r | cut -d'|' -f2 || true)
+if [ -z "$pins" ]; then echo "retention: no sha- pins; nothing to do"; exit 0; fi
+
+n_total=$(printf '%s\n' "$pins" | wc -l)
+if [ "$n_total" -le "$KEEP_N" ]; then
+  echo "retention: $n_total pins <= keep $KEEP_N; nothing to do"; exit 0
+fi
+
+echo "retention: $n_total pins, keep $KEEP_N, deleting oldest $((n_total - KEEP_N))"
+printf '%s\n' "$pins" | sed -n "$((KEEP_N + 1)),\$p" | while IFS= read -r img; do
+  if [ "$DRY" = "1" ]; then echo "retention: would rmi $img"; continue; fi
+  if docker ps -a --filter "ancestor=$img" --format '{{.ID}}' | grep -q .; then
+    echo "retention: SKIP in-use $img"; continue
+  fi
+  echo "retention: rmi $img"
+  docker rmi "$img" >/dev/null
+done
+SCRIPT
+sudo chown root:root /usr/local/bin/thingery-web-image-retention.sh
+sudo chmod 0755 /usr/local/bin/thingery-web-image-retention.sh
+```
+
+Wire it into the §6c cron file — **append** with `tee -a`; re-running §6c's
+full-file `tee` afterwards would drop this line:
+
+```bash
+sudo tee -a /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
+# count-based web image retention (§6d): keep the 7 newest sha- pins
+# (~3.3GB ceiling), delete older pins. The until=168h line above stays
+# as the backstop for images this guard does not name.
+37 5 * * * deploy /usr/local/bin/thingery-web-image-retention.sh 7 >> /var/log/thingery-docker-prune.log 2>&1
+CRON
+```
+
+**Post-deploy invocation (the burst fix):** a daily cron lets a deploy burst
+grow the pin set between runs — the 82% spike was 9 deploys in one day. Run
+the script right after the deploy completes (§5/§5.0 wrapper, next to
+`docker image prune -f`); peak web-image disk is then bounded at ceiling + 1
+in-flight image. It is safe even if the new release later fails its smoke:
+in-use images are exempt and the keep set covers rollback depth.
+
+### Verify / drill (any time; dry-run first)
+
+```bash
+REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # plan: would-rmi lines
+df -h / && docker system df                                     # before
+/usr/local/bin/thingery-web-image-retention.sh 7                # apply
+docker images ghcr.io/thingery/platform-web --format '{{.Repository}}:{{.Tag}}' | wc -l
+REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # "nothing to do" — idempotent
+docker ps --format '{{.Names}} {{.Image}}'                      # running set unchanged
+```
+
+The in-use check and the newest-first ordering make the apply safe to re-run at
+any time; a container exited but still referencing a pin (e.g. a staging stack)
+skips instead of deleting.
+
+**Rollback:** remove the cron line (`sudo sed -i '/thingery-web-image-retention/d' /etc/cron.d/thingery-docker-prune`)
+and the §5.0 wrapper line; the script without wiring is inert. Deleted pins are
+recoverable by re-pull from the registry (while the registry retains them —
+keep registry retention ≥ local keep depth) or rebuild from the git SHA.
 
 ## 7. Logs: Caddy access log + container output
 
@@ -1793,4 +1964,5 @@ method, path, status, and User-Agent as one JSON line.
 - Watch disk: `df -h` — item images are blobs stored in the app container's
   `/app/uploads` (nightly backup in section 4), so disk grows with uploads;
   the DB itself stays small. Build cache grows with every rebuild too — bound
-  it with the weekly prune cron (§6c).
+  it with the daily prune cron (§6c). Sha-pinned rollback images grow with
+  every deploy — bound them with the count-based retention (§6d).

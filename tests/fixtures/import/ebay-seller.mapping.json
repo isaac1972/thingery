@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "source": {
+    "delimiter": ",",
+    "header_row": 1,
+    "decimal_comma": "auto",
+    "skip_zero_quantity": true
+  },
+  "defaults": {
+    "currency": "USD",
+    "condition": "good",
+    "shipping_tier": "parcel",
+    "status": "active",
+    "category": "collectibles"
+  },
+  "columns": {
+    "title": {
+      "from": "Title"
+    },
+    "description": {
+      "from": "Description"
+    },
+    "condition": {
+      "from": "ConditionID",
+      "synonyms": {
+        "1000": "new",
+        "3000": "good",
+        "4000": "like_new",
+        "5000": "fair",
+        "6000": "fair"
+      }
+    },
+    "price_cents": {
+      "from": "Start Price",
+      "via": "money"
+    },
+    "external_sku": {
+      "from": "SKU"
+    },
+    "images": {
+      "from": "Image 1 URL",
+      "via": "images",
+      "also_from": [
+        "Image 2 URL"
+      ]
+    },
+    "quantity": {
+      "from": "Quantity",
+      "via": "quantity"
+    },
+    "category": {
+      "value": "collectibles"
+    },
+    "attributes": {
+      "ebay_category_id": {
+        "from": "Category ID",
+        "type": "string"
+      },
+      "ebay_format": {
+        "from": "Format",
+        "type": "string"
+      }
+    }
+  }
+}

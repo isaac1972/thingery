@@ -140,6 +140,7 @@ import {
   emailVerificationRateLimitedPage,
   page,
   escapeHtml,
+  paramStr,
 } from "./web-pages.js";
 import {
   createAccountSession,
@@ -157,6 +158,9 @@ import {
   PayoutBelowMinimumError,
   PayoutScheduleNotManualError,
   PayoutSetupEmailRequiredError,
+  PayoutSetupCountryRequiredError,
+  PayoutSetupCountryNotSupportedError,
+  payoutCountries,
   stripeConfigured,
 } from "./stripe.js";
 import { reverseTransferForOrder } from "./reversal.js";
@@ -480,6 +484,12 @@ async function payoutHoldUntil(sellerId: string): Promise<Date | null> {
   return rows[0]?.payout_hold_until ?? null;
 }
 
+/** Countries a seller may pick before their payout account exists. Public
+ *  deployment configuration, not tied to the payouts flag. */
+api.get("/payouts/countries", (_req: Request, res: Response) => {
+  res.json({ countries: payoutCountries() });
+});
+
 /** §S2 — POST /api/payouts/account-session
  *  Mints a Stripe v2 account session for the seller's connected account so
  *  the balance page can embed Connect components. Two fixed component sets
@@ -503,8 +513,9 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     res.status(429).json({ error: "Too many account-session mints — try again later.", code: "rate_limited" });
     return;
   }
-  const body = (req.body ?? {}) as { set?: unknown };
+  const body = (req.body ?? {}) as { set?: unknown; country?: unknown };
   const set = typeof body.set === "string" ? body.set : "activation";
+  const country = typeof body.country === "string" ? body.country : undefined;
   if (set !== "activation" && set !== "balance") {
     res.status(400).json({ error: 'set must be "activation" or "balance".', code: "invalid_set" });
     return;
@@ -523,7 +534,7 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
   }
   if (paymentsUnconfigured(res)) return;
   try {
-    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!);
+    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!, country);
     const session = await createAccountSession(accountId, set);
     res.json({ client_secret: session.clientSecret, stripe_account_id: session.stripeAccountId });
   } catch (e) {
@@ -531,6 +542,14 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     // connected account) — same machine code the MCP surface returns.
     if (e instanceof PayoutSetupEmailRequiredError) {
       res.status(409).json({ error: "Your account has no email address — set one and retry.", code: "email_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryRequiredError) {
+      res.status(409).json({ error: "Choose your country, then retry.", code: "country_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryNotSupportedError) {
+      res.status(400).json({ error: "Payments are not available in that country.", code: "country_not_supported" });
       return;
     }
     // §S2: schedule assertion failed — refuse the mint, never silently
@@ -1457,7 +1476,7 @@ api.post("/items/:id/images", imageUploadIpGate, imageUpload, asyncHandler(async
     res.status(400).json({ error: "Empty upload — send the image bytes as the request body." });
     return;
   }
-  const result = await addItemImage(seller.id, req.params.id, data, mediaType);
+  const result = await addItemImage(seller.id, paramStr(req.params.id), data, mediaType);
   if ("error" in result) {
     res.status(400).json({ error: result.error });
     return;
@@ -1507,7 +1526,7 @@ api.delete("/items/:id/images/:filename", asyncHandler(async (req: Request, res:
   // F4-secondary: an external-URL member is removable too — it is matched
   // exactly against images[] and never touches the filesystem. Anything else
   // is a stored filename and must pass the traversal gate first.
-  const raw = req.params.filename;
+  const raw = paramStr(req.params.filename);
   let member: string;
   if (/^https?:\/\//i.test(raw)) {
     member = raw;
@@ -1643,7 +1662,7 @@ api.post("/items/:id/report", asyncHandler(async (req: Request, res: Response) =
   }
   try {
     const report = await createItemReport({
-      itemId: req.params.id,
+      itemId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1730,7 +1749,7 @@ api.post("/orders/:id/review", asyncHandler(async (req: Request, res: Response) 
   }
   try {
     const { view } = await postReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1760,7 +1779,7 @@ api.patch("/orders/:id/review", asyncHandler(async (req: Request, res: Response)
   try {
     // Form semantics (spec): replaces both fields; text omitted ⇒ NULL.
     const { view } = await editReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1783,7 +1802,7 @@ api.get("/orders/:id/review", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const review = await getOrderReview({ orderId: req.params.id, callerId: seller.id });
+    const review = await getOrderReview({ orderId: paramStr(req.params.id), callerId: seller.id });
     res.json({
       review: review && {
         rating: review.rating,
@@ -1830,7 +1849,7 @@ api.get("/sellers/:id/reviews", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const body = await listSellerReviews({
-      sellerId: req.params.id,
+      sellerId: paramStr(req.params.id),
       limit: parsed.data.limit,
       before: parsed.data.before,
     });
@@ -1869,7 +1888,7 @@ api.post("/reviews/:id/report", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const report = await createReviewReport({
-      reviewId: req.params.id,
+      reviewId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1992,7 +2011,7 @@ api.put("/wanted/:id", asyncHandler(async (req: Request, res: Response) => {
   }
   const fields = { ...parsed.data };
   try {
-    const row = await updateWanted(req.params.id, seller.id, { fields });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { fields });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2009,7 +2028,7 @@ api.post("/wanted/:id/expire", asyncHandler(async (req: Request, res: Response) 
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { expire: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { expire: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2026,7 +2045,7 @@ api.post("/wanted/:id/renew", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { renew: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { renew: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
