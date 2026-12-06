@@ -1698,19 +1698,21 @@ summary block + `metrics/week-*.json`), and for a previous full week
 stops; existing snapshots stay. Read-only like §6b: journal + DB reads, writes
 under `metrics/` only; no app/db/caddy service is touched.
 
-## 6c. Weekly docker builder prune
+## 6c. Daily docker builder prune
 
 Every image build (deploys rebuild the app image — §5) leaves daemon-global
 build cache behind, and it grows without bound: on a small VPS it can quietly
-eat gigabytes between `df -h` checks (§8). Bound it with a weekly prune of
-**build cache only**:
+eat gigabytes between `df -h` checks (§8). Bound it with a daily prune of
+**build cache only** (at several deploys a day the cache refills within a
+week; scale the cadence down to weekly `47 4 * * 0` if you deploy rarely):
 
 ```bash
 sudo tee /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
-# weekly build-cache prune (Sunday 04:47 UTC). docker builder prune touches
-# ONLY build-cache records — never images, containers, or volumes — and is a
-# no-op (Total: 0B, exit 0) when there is nothing to reclaim.
-47 4 * * 0 deploy docker builder prune -f >> /var/log/thingery-docker-prune.log 2>&1
+# daily build-cache prune (04:47 UTC). `builder prune -af` touches ONLY
+# build-cache records — never images, containers, or volumes — and is a
+# no-op (Total: 0B, exit 0) when there is nothing to reclaim. 04:47 sits
+# outside deploy windows; don't run -a while a build is in progress.
+47 4 * * * deploy docker builder prune -af >> /var/log/thingery-docker-prune.log 2>&1
 CRON
 sudo chmod 644 /etc/cron.d/thingery-docker-prune
 sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/log/thingery-docker-prune.log
@@ -1719,22 +1721,34 @@ sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/l
 (`deploy` is in the `docker` group — same posture as §6b. The build cache is
 daemon-global, so any docker-group user can prune it; no root needed.)
 
+Why `-af` and not plain `-f`: without `-a`, `docker builder prune` only removes
+**dangling** cache records, and with BuildKit effectively nothing dangles —
+the daemon keeps every record reachable until it is explicitly pruned as
+unused. The dangling-only pass lists the cache it found (`Total: 4.1GB`) but
+reclaims `0B`, run after run — observed daily against 4.675GB of reclaimable
+cache (ACTIVE=0, no builds running) before a single `builder prune -af` on the
+same box freed 4.6GB. `-a` means "all unused cache"; it still has exactly one
+target class: build-cache records. Named/tagged images, running containers, and
+volumes are untouched, so rollbacks and data survive every run.
+
 Why `docker builder prune` and not `docker system prune`: the latter also
 removes stopped containers, unused networks, and dangling images — including
 the previous release image you keep for rollback — and its `--volumes` variant
-goes further still. `builder prune` has exactly one target: build-cache
-records. Named/tagged images, running containers, and volumes are untouched, so
-rollbacks and data survive every run.
+goes further still.
 
 **Verify / drill** (any time; a manual run is safe and idempotent):
 
 ```bash
-docker builder df          # cache size before
-docker builder prune -f    # run 1: per-record lines + Total reclaimed
-docker builder prune -f    # run 2, immediately: Total: 0B, exit 0 — idempotent
+docker system df          # Build Cache row: SIZE / RECLAIMABLE before
+# (there is no `docker builder df`; buildx never grew one — use system df)
+docker builder prune -af   # run 1: per-record lines + Total reclaimed space
+docker builder prune -af   # run 2, immediately: Total: 0B, exit 0 — idempotent
 docker volume ls && docker images   # unchanged by the runs above
 df -h /                    # Avail grew by ~the reclaimed size
 ```
+
+A reclaim that reports a large `Total:` but `Total reclaimed space: 0B` is the
+dangling-only trap — if you ever see it, your prune lost its `-a`.
 
 **Rollback:** `sudo rm /etc/cron.d/thingery-docker-prune` — the prune stops and
 the next rebuild starts filling the cache again; nothing else depends on it.
@@ -1793,4 +1807,4 @@ method, path, status, and User-Agent as one JSON line.
 - Watch disk: `df -h` — item images are blobs stored in the app container's
   `/app/uploads` (nightly backup in section 4), so disk grows with uploads;
   the DB itself stays small. Build cache grows with every rebuild too — bound
-  it with the weekly prune cron (§6c).
+  it with the daily prune cron (§6c).
