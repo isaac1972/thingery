@@ -531,6 +531,10 @@ export interface ItemUpdate {
   description?: string;
   condition?: string;
   attributes?: Attributes;
+  location?: string;
+  weight_grams?: number;
+  dimensions_mm?: string;
+  shipping_tier?: string;
 }
 
 /** Reads the item's current status for the ADR-0010 transition check. One
@@ -606,21 +610,33 @@ export async function updateItem(
   let fromStatus: string | null = null;
   if (update.status !== undefined) sets.push(`status = ${add(update.status)}`);
   if (update.price_cents !== undefined) sets.push(`price_cents = ${add(update.price_cents)}`);
-  if (update.shipping_price_cents !== undefined) {
-    // shipping_tier has no update path, so this read cannot go stale. A row
-    // that is missing or not owned falls through to the UPDATE's not-found.
-    const { rows: tierRows } = await pool.query<Pick<ItemRow, "shipping_tier">>(
-      "SELECT shipping_tier FROM items WHERE id = $1 AND seller_id = $2",
+  if (update.shipping_price_cents !== undefined || update.shipping_tier !== undefined) {
+    // The tier and the price are checked together, as they will be stored: a switch to
+    // pickup-only must not leave a shipping charge behind. A row that is missing or not
+    // owned falls through to the UPDATE's not-found.
+    const { rows: shippingRows } = await pool.query<Pick<ItemRow, "shipping_tier" | "shipping_price_cents">>(
+      "SELECT shipping_tier, shipping_price_cents FROM items WHERE id = $1 AND seller_id = $2",
       [id, sellerId],
     );
+    const stored = shippingRows[0];
     try {
-      assertValidShippingPrice(update.shipping_price_cents, tierRows[0]?.shipping_tier ?? "unknown");
+      assertValidShippingPrice(
+        update.shipping_price_cents ?? stored?.shipping_price_cents ?? 0,
+        update.shipping_tier ?? stored?.shipping_tier ?? "unknown",
+      );
     } catch (err) {
       logSecurityEvent({ type: "listing_write", action: writeAction(update.status), outcome: "rejected" }, { sellerId });
       throw err;
     }
-    sets.push(`shipping_price_cents = ${add(update.shipping_price_cents)}`);
+    if (update.shipping_price_cents !== undefined) {
+      sets.push(`shipping_price_cents = ${add(update.shipping_price_cents)}`);
+    }
   }
+  // The shipping_tier CHECK constraint is the backstop; callers validate against SHIPPING_TIERS first.
+  if (update.shipping_tier !== undefined) sets.push(`shipping_tier = ${add(update.shipping_tier)}`);
+  if (update.location !== undefined) sets.push(`location = ${add(update.location)}`);
+  if (update.weight_grams !== undefined) sets.push(`weight_grams = ${add(update.weight_grams)}`);
+  if (update.dimensions_mm !== undefined) sets.push(`dimensions_mm = ${add(update.dimensions_mm)}`);
   if (update.title !== undefined) sets.push(`title = ${add(update.title)}`);
   if (update.description !== undefined) sets.push(`description = ${add(update.description)}`);
   // The items.condition CHECK constraint is the backstop; both callers

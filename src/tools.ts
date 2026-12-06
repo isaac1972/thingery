@@ -385,6 +385,28 @@ async function cardOnlyPublishNotice(
   return `Card-only deployment: buyers cannot order this listing yet — ${detail}`;
 }
 
+/** What an active listing still lacks for buyer-paid shipping and a pickup place. The tools return
+ *  it so an agent asks the seller instead of publishing a listing that quietly ships for free. */
+function missingListingDetails(
+  item: Pick<ItemRow, "status" | "shipping_tier" | "location">,
+): { missing_details: string[]; details_note: string } | null {
+  if (item.status !== "active") return null;
+  const missing: string[] = [];
+  if (item.shipping_tier === "unknown") missing.push("shipping_tier");
+  if (!item.location?.trim()) missing.push("location");
+  if (missing.length === 0) return null;
+  const notes = [
+    ...(missing.includes("shipping_tier")
+      ? [
+          "No shipping_tier: buyers are not quoted a shipping cost at checkout, so shipping is free for them unless a flat shipping_price_cents is set. " +
+            "Ask the seller for the parcel size, then set shipping_tier (parcel or locker; weight_grams and dimensions_mm if known; bulky for furniture; local for pickup only).",
+        ]
+      : []),
+    ...(missing.includes("location") ? ["No location: ask the seller for the city."] : []),
+  ];
+  return { missing_details: missing, details_note: notes.join(" ") };
+}
+
 // quote_shipping rate limit (spec docs/specs/buyer-paid-shipping.md §9):
 // without it the tool is an auth-free oracle for carrier quotes — 20 calls
 // per account per sliding hour. In-memory and per process (v1 deploys are
@@ -829,6 +851,7 @@ export function registerTools(
           photo_required: item.photo_required,
           visible,
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
+          ...missingListingDetails(createdRow),
           listing_quota: await quotaAfterCreate(seller.id),
           next_steps: item.status === "stored"
             ? [
@@ -1468,7 +1491,9 @@ export function registerTools(
         "listing with a live order cannot be stored (typed errors: invalid_item_transition / item_in_order). " +
         "Operator-suspended listings cannot be changed by sellers — only the operators reinstate or remove them. " +
         "Changing shipping_price_cents only affects future orders; existing orders keep the price they " +
-        "snapshotted. Requires API key.",
+        "snapshotted. Also sets where the item is (location) and how it ships (shipping_tier, " +
+        "weight_grams, dimensions_mm); a pickup-only (local) listing cannot carry a shipping price. " +
+        "Requires API key.",
       inputSchema: {
         id: z.string().uuid(),
         status: z.enum(STATUSES).optional(),
@@ -1479,6 +1504,10 @@ export function registerTools(
         condition: z.enum(CONDITIONS).optional(),
         attributes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional()
           .describe("Replaces the whole attributes object (read-modify-write)"),
+        location: z.string().min(1).max(120).optional().describe("e.g. 'Milan, IT'"),
+        weight_grams: z.number().int().min(1).optional().describe("For shipping estimation"),
+        dimensions_mm: z.string().max(40).optional().describe("LxWxH, e.g. '380x300x180'"),
+        shipping_tier: z.enum(SHIPPING_TIERS).optional().describe("locker | parcel | bulky | local"),
       },
     },
     async (args) => {
@@ -1493,6 +1522,10 @@ export function registerTools(
           description: args.description,
           condition: args.condition,
           attributes: args.attributes,
+          location: args.location,
+          weight_grams: args.weight_grams,
+          dimensions_mm: args.dimensions_mm,
+          shipping_tier: args.shipping_tier,
         });
         if (!item) return err("Item not found or not owned by this seller", "not_found");
         // THI-1625 B-2: same publish-time warning for the stored→active flip
@@ -1509,6 +1542,7 @@ export function registerTools(
             payout ? { ...item, seller_payout_ready: payout.ready, seller_stripe_country: payout.country } : item,
           ),
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
+          ...missingListingDetails(item),
         });
       } catch (e) {
         // updateItem throws AttributeValidationError for attribute shape-cap
