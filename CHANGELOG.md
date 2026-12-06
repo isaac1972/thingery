@@ -12,6 +12,23 @@ may change without a major version bump.
 
 ### Added
 
+- **Imported listings carry city, parcel size and a what's-still-missing report**
+  (spec `docs/specs/import-shipping-details.md`). `create_listing` gains an
+  optional `location_source: "default_address"` input: when no explicit
+  `location` is given, the listing's city is filled from the seller's default
+  saved address (city + country only — street-level fields never reach the
+  listing; no default address → location stays unset and the new report names
+  `city`). `draft_listing` drafts gain an optional `parcel_size` estimate
+  (xs|s|m|l — a suggestion to confirm, never a fact; callers may store the
+  accepted value as the reserved `parcel_size_suggestion` attribute).
+  `create_listing`, `update_listing` and each `my_listings` item now carry
+  `missing_shipping_details` — a fixed machine token list (`city`,
+  `parcel_size`, `shipping_tier`) of what an active listing still misses for
+  buyer-paid shipping and a pickup place, so an import run can ask the seller
+  once instead of publishing listings that quietly ship for free. All additive:
+  existing callers are unaffected; `missing_details` (agent-facing prose) is
+  unchanged. No schema change.
+
 - **Provenance fields on referral listings.** For shops onboarded as referral
   sellers, `search_items` and `get_item` results now carry `seller_name`,
   `seller_url` (the shop's https origin), `seller_image_badge` (always present

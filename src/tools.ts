@@ -6,7 +6,7 @@ import { pool } from "./db.js";
 import { resolveShippingQuote, getSellerDefaultOrigin, listingParcel } from "./shipping-quotes.js";
 import { resolveCategory } from "./categories.js";
 import { aliasResolutionNote, describeCategoryNote } from "./categories.js";
-import { buyerShippingCents, categoryChildren, getCategory, getItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
+import { buyerShippingCents, categoryChildren, getCategory, getItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, missingShippingDetails, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { AttributeValidationError, attributeShapeErrors, attributeIssues, type AttributeIssue } from "./attributes.js";
 import { shopOriginOf } from "./go-redirect.js";
 import { saveIntent, listIntents, updateIntentMute, deleteIntent, listMatches, IntentLimitError, IntentValidationError, type IntentRow } from "./intents.js";
@@ -23,6 +23,7 @@ import {
   AddressLimitError,
   AddressNotFoundError,
   AddressValidationError,
+  defaultAddress,
   deleteAddress,
   getOwnedAddress,
   listAddresses,
@@ -445,6 +446,15 @@ function missingListingDetails(
   return { missing_details: missing, details_note: notes.join(" ") };
 }
 
+/** The machine-vocabulary twin of missingListingDetails (spec
+ *  import-shipping-details.md §4): the fixed city/parcel_size/shipping_tier
+ *  token set the import summary and the web ask-flow consume. Omitted when
+ *  empty, same convention as missing_details. */
+function missingShippingDetailsField(item: Parameters<typeof missingShippingDetails>[0]): { missing_shipping_details: string[] } | null {
+  const missing = missingShippingDetails(item);
+  return missing.length > 0 ? { missing_shipping_details: missing } : null;
+}
+
 // quote_shipping rate limit (spec docs/specs/buyer-paid-shipping.md §9):
 // without it the tool is an auth-free oracle for carrier quotes — 20 calls
 // per account per sliding hour. In-memory and per process (v1 deploys are
@@ -780,6 +790,9 @@ export function registerTools(
         shipping_price_cents: SHIPPING_PRICE_INPUT,
         currency: z.string().length(3).default("EUR").describe("ISO 4217 code"),
         location: z.string().max(120).optional().describe("e.g. 'Milan, IT'"),
+        location_source: z.enum(["default_address"]).optional().describe(
+          "Fill location from your default saved address (city, country) when `location` is not given — the import flow's ask-once city fill. Without a saved default address the location stays unset and missing_shipping_details names 'city'. Pass `location` or `location_source`, never both.",
+        ),
         weight_grams: z.number().int().min(1).optional().describe("For shipping estimation"),
         dimensions_mm: z.string().max(40).optional().describe("LxWxH, e.g. '320x220x120'"),
         shipping_tier: z.enum(SHIPPING_TIERS).default("unknown").describe("locker | parcel | bulky | local"),
@@ -841,6 +854,27 @@ export function registerTools(
           );
         }
 
+        // City fill (spec import-shipping-details.md §1): the only honest
+        // source for a listing city is the seller's own default saved address
+        // — a city cannot be deduced from photos, and inventing one is
+        // forbidden. Opt-in via location_source, so every existing caller
+        // keeps byte-identical behaviour; the fill never overrides an
+        // explicit location (the two together are an ambiguous request).
+        const createNotes: string[] = [];
+        let location = args.location ?? null;
+        if (args.location_source !== undefined) {
+          if (args.location !== undefined) {
+            return err("Pass `location` or `location_source`, not both — two sources named for one field.", "invalid_params");
+          }
+          const fallback = await defaultAddress(seller.id);
+          if (fallback) {
+            location = `${fallback.city}, ${fallback.country}`;
+            createNotes.push(`location filled from your default saved address (${fallback.city}, ${fallback.country}).`);
+          } else {
+            createNotes.push("No default saved address to fill the location from — the listing stays without a city until you add one (or pass location).");
+          }
+        }
+
         const createdRow = await createItem({
             seller_id: seller.id,
             title: args.title,
@@ -851,7 +885,7 @@ export function registerTools(
             price_cents: args.price_cents,
             shipping_price_cents: args.shipping_price_cents,
             currency: args.currency.toUpperCase(),
-            location: args.location ?? null,
+            location,
             weight_grams: args.weight_grams ?? null,
             dimensions_mm: args.dimensions_mm ?? null,
             shipping_tier: args.shipping_tier,
@@ -885,11 +919,19 @@ export function registerTools(
           created: true,
           seller: seller.display_name,
           item,
-          ...(resolved.viaAlias ? { note: aliasResolutionNote(rawCategory, category) } : {}),
+          ...(resolved.viaAlias || createNotes.length > 0
+            ? {
+                note: [
+                  ...(resolved.viaAlias ? [aliasResolutionNote(rawCategory, category)] : []),
+                  ...createNotes,
+                ].join(" "),
+              }
+            : {}),
           photo_required: item.photo_required,
           visible,
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
           ...missingListingDetails(createdRow),
+          ...(missingShippingDetailsField(createdRow) ?? {}),
           listing_quota: await quotaAfterCreate(seller.id),
           next_steps: item.status === "stored"
             ? [
@@ -1506,7 +1548,15 @@ export function registerTools(
         myItems(seller.id, args.status, args.limit),
         listingQuota(seller.id),
       ]);
-      return ok({ seller: seller.display_name, count: items.length, items: items.map(itemToPublic), listing_quota: quota });
+      return ok({
+        seller: seller.display_name,
+        count: items.length,
+        items: items.map((item) => ({
+          ...itemToPublic(item),
+          ...(missingShippingDetailsField(item) ?? {}),
+        })),
+        listing_quota: quota,
+      });
     },
   );
 
@@ -1581,6 +1631,7 @@ export function registerTools(
           ),
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
           ...missingListingDetails(item),
+          ...(missingShippingDetailsField(item) ?? {}),
         });
       } catch (e) {
         // updateItem throws AttributeValidationError for attribute shape-cap
@@ -1736,7 +1787,8 @@ export function registerTools(
       description:
         "Turn one photo and/or a one-line description of an item into a DRAFT listing proposal: " +
         "title, category, condition, brand, registry-validated attributes, per-field confidence, " +
-        "a fair-market-value range computed from real comparable active listings, and open questions " +
+        "a fair-market-value range computed from real comparable active listings, an optional " +
+        "parcel_size size estimate (xs|s|m|l — a suggestion to confirm, never a fact), and open questions " +
         "to confirm with the seller. Nothing is created and nothing is published — review the draft " +
         "with the seller, then call create_listing (with status 'stored' to keep it out of search " +
         "until confirmed, then update_listing to activate). Draft fields are suggestions derived from " +
