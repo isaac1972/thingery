@@ -12,6 +12,8 @@
 //
 // Exit codes (cron-friendly, consumed by the P2-3 scheduled-sync work):
 //   0 clean run   1 row/action failures   2 usage/config   3 auth/network
+//   4 run finished but the --report-json write failed (THI-3064 F2: never
+//     usage — rows/state may already be applied; fix the report path)
 
 import { readFile, writeFile, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -100,6 +102,11 @@ export const EXIT_OK = 0;
 export const EXIT_ROWS_FAILED = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_NETWORK = 3;
+/** THI-3064 F2: the run itself completed (dry run computed / rows applied,
+ *  state written) but the machine-readable report could not be written. A
+ *  bad report path is a runtime failure, not a usage error — the command
+ *  line was fine — and cron wrappers key on that distinction. */
+export const EXIT_REPORT = 4;
 
 // --- init -----------------------------------------------------------------------------
 
@@ -281,15 +288,19 @@ async function runReport(opts: CommonOptions, mapping: MappingFile, extra: Repor
   if (extra.apply) {
     const result = await execute(client as McpClient, plan, mapping, managedKeys, state, opts.quiet ? () => {} : log);
     await writeState(statePath, state);
-    if (opts.reportJsonPath) await writeReportJson(opts, table, plan, mapped, result);
-    return result.authFailed ? EXIT_NETWORK : result.failed > 0 ? EXIT_ROWS_FAILED : EXIT_OK;
+    // THI-3064 F2: a failed report write used to escape to main's catch and be
+    // classified EXIT_USAGE (2) — after the rows were already applied. Now it
+    // downgrades only a clean verdict to EXIT_REPORT; worse verdicts stand.
+    const verdict = result.authFailed ? EXIT_NETWORK : result.failed > 0 ? EXIT_ROWS_FAILED : EXIT_OK;
+    const reportWritten = await writeReportJsonSafe(opts, table, plan, mapped, result, log);
+    return verdict === EXIT_OK && !reportWritten ? EXIT_REPORT : verdict;
   }
 
-  if (opts.reportJsonPath) await writeReportJson(opts, table, plan, mapped, undefined);
+  const reportWritten = await writeReportJsonSafe(opts, table, plan, mapped, undefined, log);
   const problems = mapped.invalidRows.length;
   if (problems > 0) log(`${problems} row(s) have errors — fix the mapping or the data, then re-run. Nothing was written.`);
   else log("Dry run clean — nothing was written. Re-run `sync` with --apply to publish.");
-  return problems > 0 ? EXIT_ROWS_FAILED : EXIT_OK;
+  return problems > 0 ? EXIT_ROWS_FAILED : reportWritten ? EXIT_OK : EXIT_REPORT;
 }
 
 // --- server helpers ---------------------------------------------------------------------
@@ -570,7 +581,35 @@ async function writeReportJson(
       ? { applied: { created: execution.created, updated: execution.updated, delisted: execution.delisted, failed: execution.failed } }
       : {}),
   };
-  await writeFile(opts.reportJsonPath as string, JSON.stringify(report, null, 2) + "\n", "utf-8");
+  // Atomic swap (same contract as writeState): a killed cron process never
+  // leaves a half-written report for alerting to parse (THI-3064 F2).
+  const path = opts.reportJsonPath as string;
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, JSON.stringify(report, null, 2) + "\n", "utf-8");
+  await rename(tmp, path);
+}
+
+/** Write --report-json without letting a bad path hijack the run's verdict:
+ *  THI-3064 F2 — the write used to throw into main's catch and be reported
+ *  as EXIT_USAGE (2), misclassifying a completed run (dry-run computed, or
+ *  rows applied + state written) as a bad command line. Returns false when
+ *  the report could not be written; the caller decides the exit code. */
+async function writeReportJsonSafe(
+  opts: CommonOptions,
+  table: { meta: Record<string, unknown>; records: string[][] },
+  plan: SyncPlan,
+  mapped: MappedRows,
+  execution: ExecutionResult | undefined,
+  log: (s: string) => void,
+): Promise<boolean> {
+  if (!opts.reportJsonPath) return true;
+  try {
+    await writeReportJson(opts, table, plan, mapped, execution);
+    return true;
+  } catch (e) {
+    log(`--report-json ${opts.reportJsonPath} could not be written: ${(e as Error).message} — the run itself completed; fix the report path (exit code 4).`);
+    return false;
+  }
 }
 
 function diagnosticsFor(mapped: MappedRows, row: number): string[] {
