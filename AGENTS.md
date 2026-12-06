@@ -20,7 +20,9 @@ these rules.
    protection** — not informational: the merge will be refused, so run the update-merge first
    and re-verify at the refreshed head. The
    independent approver is `thingery-review-machine`,
-   operated by Security (ADR 0007). Deploys and their documented runbook steps (migrations,
+   operated by Security (ADR 0007); the retired identity `thingery-review-bot` counts only
+   for merges before 2026-12-04T20:10:14Z (historical-approval grandfather, ADR 0007
+   amendment, THI-2774) and never satisfies a live gate. Deploys and their documented runbook steps (migrations,
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside
    a documented runbook still require explicit human approval, and Security keeps its release
    veto.

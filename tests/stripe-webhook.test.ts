@@ -130,6 +130,10 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   let buyerId = "";
 
   async function seedOrder(mode: "stripe" | "off_platform" = "stripe"): Promise<OrderRow> {
+    // Stripe seeds go through createOrder, which now also stores the D3
+    // buyer-protection fee: round_to_cent(2% × (10000 + 500)) + €0.40 = 250 →
+    // the charge (and every session amount_total below) is 10750, not 10500.
+    // The seller-side payout base stays 10500 — the fee never touches it.
     n += 1;
     const s = `ws${n}`, b = `wb${n}`;
     await db.query(
@@ -255,7 +259,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_1", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_1", amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev));
     expect(r.status).toBe(200);
@@ -277,7 +281,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     expect(r1.json).toMatchObject({ rejected: expect.stringContaining("mismatch") });
     const processing = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "processing", payment_intent: "pi_3", amount_total: 10500, currency: "eur",
+      payment_status: "processing", payment_intent: "pi_3", amount_total: 10750, currency: "eur",
     });
     const r2 = await post(app, JSON.stringify(processing));
     expect(r2.status).toBe(200);
@@ -291,14 +295,16 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("quote-mode F5 (buyer-paid shipping §3): amount_total = price + label is accepted; price-only is a mismatch", async () => {
     const order = await seedOrder();
     // Turn the seeded order into a quote-mode row exactly as createOrder
-    // would have: label_quote set, flat amount stored 0.
+    // would have: label_quote set, flat amount stored 0 — and the fee
+    // re-based to the quote-mode mint (2% × (10000 + 733) + 40 = 255), since
+    // the fee is computed once on the item+shipping spend at creation.
     await db.query(
-      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0, buyer_protection_fee_cents = 255 WHERE id = $1",
       [order.id, JSON.stringify({ shipment_id: "shp_1", rate_id: "rate_1", carrier: "DPD", service: "Classic", amount_cents: 733, currency: "EUR", weight_grams: 2000, dimensions_mm: null, origin: { name: "S", line1: "1", city: "C", postal_code: "00", country: "IT" }, destination: { name: "B", line1: "1", city: "C", postal_code: "00", country: "IT" }, quoted_at: "2026-11-18T00:00:00Z" })],
     );
     const good = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_q", amount_total: 10733, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_q", amount_total: 10988, currency: "eur",
     });
     const r1 = await post(app, JSON.stringify(good));
     expect(r1.status).toBe(200);
@@ -310,12 +316,12 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("quote-mode F5: a session that omits the label line (price-only amount) is rejected", async () => {
     const order = await seedOrder();
     await db.query(
-      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0, buyer_protection_fee_cents = 255 WHERE id = $1",
       [order.id, JSON.stringify({ shipment_id: "shp_1", rate_id: "rate_1", carrier: "DPD", service: "Classic", amount_cents: 733, currency: "EUR", weight_grams: 2000, dimensions_mm: null, origin: { name: "S", line1: "1", city: "C", postal_code: "00", country: "IT" }, destination: { name: "B", line1: "1", city: "C", postal_code: "00", country: "IT" }, quoted_at: "2026-11-18T00:00:00Z" })],
     );
     const bad = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_q2", amount_total: 10000, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_q2", amount_total: 10733, currency: "eur",
     });
     const r1 = await post(app, JSON.stringify(bad));
     expect(r1.status).toBe(200);
@@ -328,7 +334,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_1", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_1", amount_total: 10750, currency: "eur",
     }, "evt_dup");
     await post(app, JSON.stringify(ev));
     const r2 = await post(app, JSON.stringify(ev));
@@ -343,7 +349,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     await applyTransition({ orderId: order.id, trigger: "cancel_order", actor: { type: "buyer", id: buyerId } });
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_late", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_late", amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev));
     expect(r.status).toBe(200);
@@ -714,7 +720,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: `pi_b1_${n}`, amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: `pi_b1_${n}`, amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev), { secret: SECRET });
     expect(r.status).toBe(200);
@@ -740,7 +746,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: `pi_b3_${n}`, amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: `pi_b3_${n}`, amount_total: 10750, currency: "eur",
     });
     const errLines: string[] = [];
     const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
@@ -892,7 +898,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     await seedOrder();
     const ev = event("checkout.session.completed", {
       id: "cs_pin", object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_pin", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_pin", amount_total: 10750, currency: "eur",
     });
     // Distinct secret value belonging to the v2 event-destination family only.
     // Real crypto: an HMAC under this key cannot verify under any v1 candidate,
@@ -909,7 +915,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("livemode mismatch is stored redacted and never processed (F5/§6.7)", async () => {
     const ev = event("checkout.session.completed", {
       id: "cs_live_x", object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_live", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_live", amount_total: 10750, currency: "eur",
     });
     const live = { ...ev, livemode: true } as Stripe.Event;
     const r = await post(app, JSON.stringify(live));
@@ -927,7 +933,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session", payment_status: "paid",
-      payment_intent: `pi_gate_${n}`, amount_total: 10500, currency: "eur",
+      payment_intent: `pi_gate_${n}`, amount_total: 10750, currency: "eur",
     });
     const live = { ...ev, livemode: true } as Stripe.Event; // configured mode is "test"
     const cfg = { stripePaymentsEnabled: true, stripeMode: "test" } as unknown as OrderFlowConfig;
@@ -947,7 +953,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_r", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_r", amount_total: 10750, currency: "eur",
       customer_details: { email: "buyer@example.com", address: { line1: "1 Privy St" } },
     });
     await post(app, JSON.stringify(ev));

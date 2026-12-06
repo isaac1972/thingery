@@ -26,8 +26,10 @@ import Stripe from "stripe";
 import { pool } from "./db.js";
 import type { ItemRow } from "./db.js";
 import { orderFlowConfig } from "./config.js";
+import { ISO3166_ALPHA2, normalizeCountryCode } from "./iso3166.js";
 import { planOperatorAlert } from "./notify/operator.js";
 import { RateLimiter } from "./rate-limit.js";
+import { BUYER_PROTECTION_LINE_NAME } from "./fees.js";
 
 /** Per-seller mint throttle for get_payout_setup (THI-875, residual finding
  *  from the THI-871 security review): every call mints a single-use Stripe
@@ -82,17 +84,27 @@ export function setStripeForTests(fake: Stripe | null): void {
   client = fake;
 }
 
-/** The buyer's charge total (spec buyer-paid-shipping §3) — what Stripe must
- *  have taken for this order: item + flat shipping (0 in quote mode, where the
- *  label line replaces it) + the label-quote line when one exists. One helper
- *  everywhere a charge total is asserted or taken (webhook F5 acceptance,
- *  refunds) so the three can never drift. Integer cents end-to-end. */
+/** The buyer's charge total (spec buyer-paid-shipping §3; D3 fee
+ *  docs/specs/buyer-protection-fee.md) — what Stripe must have taken for this
+ *  order: item + flat shipping (0 in quote mode, where the label line replaces
+ *  it) + the label-quote line when one exists + the stored buyer-protection fee
+ *  line (0 on off_platform and pre-fee orders). One helper everywhere a charge
+ *  total is asserted or taken (webhook F5 acceptance, payout presentment and
+ *  settlement checks, refunds) so all of them can never drift. Integer cents
+ *  end-to-end; the fee is the STORED row value (src/fees.ts computes it once,
+ *  at creation), never a recompute. */
 export function chargeTotalCents(order: {
   price_cents: number;
   shipping_price_cents: number;
   label_quote?: { amount_cents: number } | null;
+  buyer_protection_fee_cents?: number | null;
 }): number {
-  return order.price_cents + order.shipping_price_cents + (order.label_quote?.amount_cents ?? 0);
+  return (
+    order.price_cents +
+    order.shipping_price_cents +
+    (order.label_quote?.amount_cents ?? 0) +
+    (order.buyer_protection_fee_cents ?? 0)
+  );
 }
 
 /** The seller's payout base (§3/§4): item + flat shipping. The label line is
@@ -111,6 +123,12 @@ export interface CheckoutSessionInput {
   item: Pick<ItemRow, "title" | "currency" | "price_cents">;
   shippingPriceCents: number; // orders snapshot; 0 → no shipping line (flat)
   labelQuoteAmountCents?: number; // quote-mode label line (§3); 0/undefined → none
+  /** D3 buyer-protection fee line (docs/specs/buyer-protection-fee.md): the
+   *  caller computes it ONCE via src/fees.ts and persists the same value on
+   *  the order row — this session renders exactly the stored amount as ONE
+   *  extra line inside THIS charge (never a second charge). 0 → no fee line
+   *  (off_platform never reaches here; 0 keeps pre-fee replay byte-identical). */
+  buyerProtectionFeeCents: number;
   expiresAt: Date; // payment deadline
   baseUrl: string;
 }
@@ -154,12 +172,32 @@ export async function createCheckoutSession(
       },
     });
   }
+  // D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): ONE extra line inside this same
+  // charge — a second charge would add another Stripe fixed fee and read
+  // hostile at checkout. The line name renders from the single constants
+ // source (src/fees.ts); the amount is the value the caller persisted on
+  // the order row, so webhook validation (chargeTotalCents) and refunds
+  // derive from the same figure with no recomputation.
+  if (input.buyerProtectionFeeCents > 0) {
+    lineItems.push({
+      quantity: 1,
+      price_data: {
+        currency: input.item.currency.toLowerCase(),
+        unit_amount: input.buyerProtectionFeeCents,
+        product_data: { name: BUYER_PROTECTION_LINE_NAME },
+      },
+    });
+  }
   // Metadata (§3): the split is reconstructible from Stripe's side during
   // reconciliation — label_quote_amount_cents rides on both the Session and
   // the PaymentIntent (decimal string, Stripe metadata values are strings).
+  // Same pattern for the fee line (D3 reconciliation + drift auditing).
   const metadata: Record<string, string> = { order_id: input.orderId };
   if (input.labelQuoteAmountCents && input.labelQuoteAmountCents > 0) {
     metadata.label_quote_amount_cents = String(input.labelQuoteAmountCents);
+  }
+  if (input.buyerProtectionFeeCents > 0) {
+    metadata.buyer_protection_fee_cents = String(input.buyerProtectionFeeCents);
   }
   return stripe.checkout.sessions.create(
     {
@@ -212,6 +250,9 @@ export interface PayoutOrder {
   shipping_price_cents: number;
   currency: string;
   label_quote?: { amount_cents: number } | null;
+  /** D3 stored fee — present on full row callers; chargeTotalCents adds it to
+   *  the expected charge amount. The PAYOUT base (gross) never includes it. */
+  buyer_protection_fee_cents?: number | null;
 }
 
 /** Refund-settle shape: the label line and its two settlement states are
@@ -223,6 +264,9 @@ export interface RefundOrder {
   shipping_price_cents: number;
   label_quote?: { amount_cents: number; line_refund_id?: string } | null;
   label_purchase?: Record<string, unknown> | null;
+  /** D3 stored fee — the buyer gets it back on refunds (full-charge refund);
+   *  0/absent on off_platform and pre-fee orders. */
+  buyer_protection_fee_cents?: number | null;
 }
 
 /**
@@ -298,7 +342,8 @@ export async function sellerNetTransfer(order: PayoutOrder, stripe: Stripe): Pro
   const presentment = order.currency.toLowerCase();
   // A1 presentment exactness (spec THI-2467 §7 step 5): the charge must be
   // this order's currency for this order's full total (item + shipping + the
-  // quote-mode label line). A dashboard manipulation or partial capture would
+  // quote-mode label line + the stored D3 buyer-protection fee line). A
+  // dashboard manipulation or partial capture would
   // silently skew the derived FX amount, so it fails closed before any
   // settlement math. (This generalizes the THI-375 R1 invariant from the
   // balance transaction to the charge itself — the balance transaction check
@@ -663,9 +708,42 @@ export async function setManualPayoutSchedule(
   }
 }
 
+/** Thrown before an account is created for a seller with no saved address:
+ *  the account's country decides which identity and bank details Stripe asks
+ *  for, so it is never guessed. Surfaced as `country_required`. */
+export class PayoutSetupCountryRequiredError extends Error {
+  constructor() {
+    super("payout setup requires the seller's country (no saved address, none chosen)");
+    this.name = "PayoutSetupCountryRequiredError";
+  }
+}
+
+export class PayoutSetupCountryNotSupportedError extends Error {
+  constructor() {
+    super("chosen payout country is not supported on this deployment");
+    this.name = "PayoutSetupCountryNotSupportedError";
+  }
+}
+
+/** The countries a seller can pick for a payout account: the deployment's
+ *  SELLER_COUNTRY_ALLOWLIST, or every ISO code when none is set (Stripe then
+ *  has the last word). */
+export function payoutCountries(): string[] {
+  return [...(orderFlowConfig().sellerCountryAllowlist ?? ISO3166_ALPHA2)].sort();
+}
+
+/** A saved address wins over the seller's pick; a pick must be supported. */
+async function resolvePayoutCountry(sellerId: string, chosen: string | undefined): Promise<string | null> {
+  const saved = await payoutCountryFor(sellerId);
+  if (saved || !chosen) return saved;
+  const country = normalizeCountryCode(chosen);
+  if (!payoutCountries().includes(country)) throw new PayoutSetupCountryNotSupportedError();
+  return country;
+}
+
 /** The seller's payout country for account creation: their most relevant
- *  address country (default first, then most recently used), else the
- *  platform country (EE). Prefill only — Stripe's hosted onboarding collects
+ *  address country (default first, then most recently used), or null.
+ *  Prefill only — Stripe's hosted onboarding collects
  *  the authoritative identity; identity.country remains editable via
  *  accounts.update until onboarding completes (sandbox-verified).
  *  Caller supplies the seller's id; NULL when the seller has no address. */
@@ -685,10 +763,16 @@ async function payoutCountryFor(sellerId: string): Promise<string | null> {
  *  accounts, sandbox-verified). Only v2 accounts (v1-view `type: "none"`)
  *  are updated; legacy v1 accounts are left untouched, and any failure is
  *  swallowed — a stale prefill must never break link minting. */
-async function syncPayoutCountry(accountId: string, sellerId: string, stripe: Stripe): Promise<void> {
+async function syncPayoutCountry(
+  accountId: string,
+  sellerId: string,
+  stripe: Stripe,
+  chosen?: string,
+): Promise<void> {
+  // Outside the try: an unsupported pick is the caller's error, not a stale prefill.
+  const country = await resolvePayoutCountry(sellerId, chosen);
+  if (!country) return;
   try {
-    const country = await payoutCountryFor(sellerId);
-    if (!country) return;
     const acct = await stripe.accounts.retrieve(accountId);
     if (acct.type !== "none") return; // legacy v1 account — hands off
     const active = acct.capabilities?.transfers === "active";
@@ -710,11 +794,13 @@ async function syncPayoutCountry(accountId: string, sellerId: string, stripe: St
  * arbitration keeps exactly one stored — the loser account stays unused in
  * Stripe (harmless; cleaned up by the seller's own Stripe dashboard).
  * Throws PayoutSetupEmailRequiredError when the seller has no email (v2
- * requires contact_email).
+ * requires contact_email), PayoutSetupCountryRequiredError when neither a
+ * saved address nor `chosenCountry` names a country.
  */
 export async function getOrCreateStripeAccount(
   sellerId: string,
   stripe: Stripe = getStripe() ?? undefined!,
+  chosenCountry?: string,
 ): Promise<string> {
   const existing = await pool.query<{ stripe_account_id: string | null }>(
     "SELECT stripe_account_id FROM sellers WHERE id = $1",
@@ -722,7 +808,7 @@ export async function getOrCreateStripeAccount(
   );
   const current = existing.rows[0]?.stripe_account_id;
   if (current) {
-    await syncPayoutCountry(current, sellerId, stripe);
+    await syncPayoutCountry(current, sellerId, stripe, chosenCountry);
     return current;
   }
 
@@ -735,7 +821,7 @@ export async function getOrCreateStripeAccount(
 
   // THI-1678 (parent decision 2026-11-26): v2 account creation carries the
   // seller's country (v1 sent none and Stripe defaulted it to the platform's
-  // Estonia). include keeps identity + recipient state in the create response
+  // Estonia), and it is never defaulted. include keeps identity + recipient state in the create response
   // so the arbitration loser is fully described in logs.
   // THI-2294 SB-1 (seller-balance spec §S1/§S10): under the deployment flag
   // new accounts are `dashboard: "none"` — no Stripe login, ever; Thingery
@@ -745,7 +831,8 @@ export async function getOrCreateStripeAccount(
   // stripe_balance.stripe_transfers — the probe-accepted shape). Flag off ⇒
   // byte-identical params (O5: the code default never flips).
   const manualPayouts = orderFlowConfig().sellerManualPayouts;
-  const country = (await payoutCountryFor(sellerId)) ?? "EE";
+  const country = await resolvePayoutCountry(sellerId, chosenCountry);
+  if (!country) throw new PayoutSetupCountryRequiredError();
   const account = await stripe.v2.core.accounts.create({
     dashboard: manualPayouts ? "none" : "express",
     identity: { country },

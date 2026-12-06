@@ -536,3 +536,72 @@ sign-off recorded on THI-2214).
   residual risk is name-squat only. Historical records (drill narratives, attribution
   comments, this ADR's earlier amendments and its title) keep the old name
   intentionally; this amendment, not a rewrite, is the record of the change.
+
+### Amendment — reviewer-identity retirement + historical-approval grandfather (2026-12-04, THI-2774)
+
+The previous amendment's follow-up landed (#522, merged 2026-12-04T20:10:14Z): the
+`thingery-review-bot` login left the ACTIVE gate/freeze reviewer sets and
+`thingery-review-machine` is the sole mechanical reviewer. The account itself cannot be
+deleted (mailbox unrecoverable), so the retired identity lingers as an accessless shell.
+
+**Problem.** Two gaps surfaced once the login left the active sets:
+
+1. Retrospective falsification of history. The merged-PR reconstruction
+   (`scripts/check-merge-gate.mjs` scan, and any deploy-gate rerun on the platform) keys
+   validity on TODAY's active set. Without further handling, every pre-cutover merge
+   approved by `thingery-review-bot` — including #520, merged 2026-12-04T15:18:19Z the
+   same day — becomes a false zero-valid-approval violation on the next backfill.
+2. Silent fall-through on live gates. With the login absent from both the active and any
+   historical set, `approvalCounts` routes a retired-login approval down the HUMAN
+   commit_id rule. Observed live: `verify-pr` on #523 reports `PROVEN` on main via the
+   retired login's commit-pinned approval — a retired credential satisfying a live gate.
+
+**Decision (append-only):**
+
+1. **Retirement watermarks + merge-time scoping.** `scripts/check-merge-gate.mjs` gains
+   `RETIRED_REVIEWER_LOGINS = {"thingery-review-bot"}`, `RETIRED_SINCE =
+   "2026-12-04T20:10:14Z"` (the #522 merge instant), and
+   `isDecisionalReviewer(login, mergedMs)`: active logins are decisional always; a
+   retired login is decisional only for a PROVEN pre-as-of merge (unknown merge times
+   fail closed). Judged by the rule live at merge time — the HEAD_COVERAGE /
+   RULE_V2_SINCE watermark precedent: grandfathered reviews pass the SAME validity
+   chain (attachment, body pin per their own `submitted_at` vs
+   `HEAD_COVERAGE_EFFECTIVE_MS`, citations per `VERDICT_CITATION_EFFECTIVE_MS`,
+   supersede), never a relaxed one.
+2. **Grandfather is retrospective-only.** Pre-merge paths never grandfather:
+   `verifyPullRequest` (open PRs) and the platform merge driver evaluate with the
+   CURRENT time, so a retired identity never satisfies a live gate — after the cutover,
+   coverage must come from `thingery-review-machine`. On merges at/after RETIRED_SINCE a
+   retired-identity approval counts as nothing AND is itself an anomaly: it surfaces as
+   a citation-family finding (`kind: "retired-identity"`, naming the login) so a
+   post-as-of approval by the retired credential (or a name-squatter) can never be
+   silent.
+3. **Active sets stay byte-identical.** The gate/freeze active sets
+   (`[thingery-review-machine, thingery-review-bot[bot]]`) are untouched — the inert
+   `[bot]` App entry stays (THI-449 exact-match semantics); the retired set lives only
+   in `check-merge-gate.mjs`. The platform mirror (`approval-validity.mjs` +
+   `.github/scripts/deploy_gate_rule.py`, lockstep per THI-2318) applies the same
+   retirement/grandfather to the deploy gate.
+
+**Evidence.** #520-shaped dry run: pre-as-of (merged_at 15:18:19Z) → 1 valid approval,
+zero violations; the same review counterfactually merged at/after the cutover → 0 valid
++ `retired-identity` anomaly. Live `verify-pr` before/after on #523: `PROVEN` (hole) →
+`REFUSED` (correct). Regression tests cover both repos' gates and the byte-identical
+active-set invariant.
+
+**Rejected alternatives:**
+
+- **(i) Rewrite historical records to the new identity** (scrub/rename
+  `thingery-review-bot` across docs, drill narratives, this ADR). Falsifies the audit
+  trail and violates the append-only convention this amendment itself follows; the old
+  name in records is the honest history.
+- **(ii) Keep the retired login decisional for all history** (no retirement in the
+  reconstruction; grandfather everything). The retired credential would remain a valid
+  decisional path forever — precisely what retirement must end — and a name-squatter
+  approving under the lookalike login would count indefinitely, with no post-cutover
+  signal at all.
+- **(iii) Hard-retro: treat retired-identity approvals as never-counted, even pre-as-of**
+  (erase them from history). Falsifies the merge-time record in the other direction:
+  every pre-cutover `thingery-review-bot` merge, including #520's properly gated
+  approval, becomes a false zero-valid-approval incident — recreating the problem this
+  amendment exists to prevent.

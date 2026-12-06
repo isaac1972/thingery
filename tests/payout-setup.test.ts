@@ -11,6 +11,7 @@ import type Stripe from "stripe";
 import { afterEach, beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import {
   getOrCreateStripeAccount,
+  PayoutSetupCountryNotSupportedError,
   ensureTransferable,
   chargeTotalCents,
   payoutBaseCents,
@@ -154,6 +155,13 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     await client.end();
   });
 
+  const saveAddress = (accountId: string, country = "EE") =>
+    client.query(
+      `INSERT INTO account_addresses (account_id, label, name, line1, city, postal_code, country, is_default)
+       VALUES ($1, 'Home', 'Seller', 'Street 1', 'City', '10111', $2, true)`,
+      [accountId, country],
+    );
+
   const registered = new Map<string, { config: { description?: string }; handler: (a: Record<string, unknown>) => Promise<{ isError?: boolean; content?: { text?: string }[] }> }>();
   let sellerId = "";
 
@@ -162,6 +170,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
       "INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_p1', 'p1', 'p1@t.dev')",
     );
     sellerId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE email = 'p1@t.dev'")).rows[0].id;
+    await saveAddress(sellerId);
     registerTools(
       {
         registerTool(name: string, config: { description?: string }, handler: never) {
@@ -215,7 +224,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     expect(stored.rows[0].stripe_account_id).toBe("acct_1");
     // THI-1681: v2 recipient shape — transfers-only capability, Express
     // dashboard, platform collects fees AND bears losses, seller's country
-    // prefilled (p1 has no address → platform default EE), Stripe contact
+    // taken from p1's saved address, Stripe contact
     // email from the account.
     const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
     expect(create.arg).toMatchObject({
@@ -252,6 +261,56 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
     expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
   });
 
+  it("seller with no saved address → country_required, no account created or guessed", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_nocountry', 'nocountry', 'nocountry@t.dev')");
+    const noCountryId = (
+      await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_nocountry'")
+    ).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    const tools = new Map<string, { handler: (a: Record<string, unknown>) => Promise<{ isError?: boolean; content?: { text?: string }[] }> }>();
+    registerTools(
+      { registerTool: (name: string, _c: unknown, handler: never) => tools.set(name, { handler }) } as never,
+      { seller: { id: noCountryId, display_name: "nocountry" } } as never,
+    );
+    const r = await tools.get("get_payout_setup")!.handler({});
+    expect(r.isError).toBe(true);
+    const body = JSON.parse(r.content![0].text!);
+    expect(body.code).toBe("country_required");
+    expect(body.error).toMatch(/with country/);
+    expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
+    const stored = await client.query<{ stripe_account_id: string | null }>(
+      "SELECT stripe_account_id FROM sellers WHERE id = $1", [noCountryId],
+    );
+    expect(stored.rows[0].stripe_account_id).toBeNull();
+  });
+
+  it("chosen country creates the account when no address is saved; unsupported pick creates nothing", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_pick', 'pick', 'pick@t.dev')");
+    const pickId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_pick'")).rows[0].id;
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    await expect(getOrCreateStripeAccount(pickId, fake.client, "ZZ")).rejects.toThrow(PayoutSetupCountryNotSupportedError);
+    expect(fake.calls.filter((c) => c.method === "v2.core.accounts.create")).toHaveLength(0);
+    await getOrCreateStripeAccount(pickId, fake.client, " it ");
+    const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
+    expect((create.arg as { identity: { country: string } }).identity.country).toBe("IT");
+  });
+
+  it("a saved address wins over the chosen country", async () => {
+    await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_both', 'both', 'both@t.dev')");
+    const bothId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_both'")).rows[0].id;
+    await saveAddress(bothId, "DE");
+    process.env.STRIPE_SECRET_KEY = "sk_test_k1";
+    const fake = fakeStripe();
+    setStripeForTests(fake.client);
+    await getOrCreateStripeAccount(bothId, fake.client, "IT");
+    const create = fake.calls.find((c) => c.method === "v2.core.accounts.create")!;
+    expect((create.arg as { identity: { country: string } }).identity.country).toBe("DE");
+  });
+
   it("THI-1681: seller's address country prefills the v2 account (default address first)", async () => {
     await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_de', 'de', 'de@t.dev')");
     const deId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_de'")).rows[0].id;
@@ -274,6 +333,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
   it("SB-1 flag off (default): creation byte-identical — express dashboard, NO balance_settings call", async () => {
     await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1off', 'sb1off', 'sb1off@t.dev')");
     const offId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1off'")).rows[0].id;
+    await saveAddress(offId);
     process.env.STRIPE_SECRET_KEY = "sk_test_k1";
     const fake = fakeStripe();
     setStripeForTests(fake.client);
@@ -286,6 +346,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
   it("SB-1 flag on: creates dashboard:none with the probe-accepted v2 shape and sets the manual payout schedule", async () => {
     await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1on', 'sb1on', 'sb1on@t.dev')");
     const onId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1on'")).rows[0].id;
+    await saveAddress(onId);
     process.env.STRIPE_SECRET_KEY = "sk_test_k1";
     process.env.SELLER_MANUAL_PAYOUTS = "1";
     const fake = fakeStripe();
@@ -315,6 +376,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
   it("SB-1 flag on: balance_settings failure → PayoutScheduleNotManualError (fail closed); id stored, retry reuses it", async () => {
     await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1fail', 'sb1fail', 'sb1fail@t.dev')");
     const failId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1fail'")).rows[0].id;
+    await saveAddress(failId);
     process.env.STRIPE_SECRET_KEY = "sk_test_k1";
     process.env.SELLER_MANUAL_PAYOUTS = "1";
     const fake = fakeStripe();
@@ -338,6 +400,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
   it("SB-1 flag on: an accepted-but-unapplied schedule response (interval not manual) refuses too", async () => {
     await client.query("INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_sb1drift', 'sb1drift', 'sb1drift@t.dev')");
     const driftId = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE api_key_hash = 'thg_sb1drift'")).rows[0].id;
+    await saveAddress(driftId);
     process.env.STRIPE_SECRET_KEY = "sk_test_k1";
     process.env.SELLER_MANUAL_PAYOUTS = "1";
     const fake = fakeStripe();
@@ -433,6 +496,7 @@ describe.skipIf(!available)("get_payout_setup (DB)", () => {
           "INSERT INTO sellers (api_key_hash, display_name, email) VALUES ('thg_p2', 'p2', 'p2@t.dev')",
         );
         const p2Id = (await client.query<{ id: string }>("SELECT id FROM sellers WHERE email = 'p2@t.dev'")).rows[0].id;
+        await saveAddress(p2Id);
         const second = new Map<string, { handler: (a: Record<string, unknown>) => Promise<{ isError?: boolean; content?: { text?: string }[] }> }>();
         registerTools(
           { registerTool: (name: string, _c: unknown, handler: never) => second.set(name, { handler }) } as never,

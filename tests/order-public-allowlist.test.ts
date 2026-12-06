@@ -37,6 +37,9 @@ const orderRow = {
   payment_mode: "stripe",
   price_cents: 12500,
   shipping_price_cents: 500,
+  // D3 stored fee (docs/specs/buyer-protection-fee.md): quote-mode mint base
+  // 12500 + 733 → round_to_cent(2% × 13233) + €0.40 = 265 + 40 = 305.
+  buyer_protection_fee_cents: 305,
   currency: "EUR",
   fulfillment: "shipping",
   shipping_address: { name: "Buyer", line1: "Via Test 1", city: "Milan", postal_code: "20121", country: "IT" },
@@ -76,6 +79,7 @@ const PRIVATE_FIELDS = [
 
 const ROW_FIELDS = [
   "id", "item_id", "status", "payment_mode", "price_cents", "shipping_price_cents",
+  "buyer_protection_fee_cents",
   "total_price_cents", "shipping", "currency", "fulfillment", "carrier", "tracking_code", "label_url",
   "payment_deadline", "dispute_deadline", "status_changed_at", "created_at", "updated_at",
 ];
@@ -84,13 +88,13 @@ const VIEW_FIELDS = [...ROW_FIELDS, "item_title", "payment_url"];
 type ToolResult = { content: { text: string }[] };
 type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>;
 
-function toolHandlers(): Map<string, ToolHandler> {
+function toolHandlers(viewerId: string = orderRow.buyer_id): Map<string, ToolHandler> {
   const handlers = new Map<string, ToolHandler>();
   const fakeServer = {
     registerTool: (name: string, _config: unknown, handler: ToolHandler) => handlers.set(name, handler),
   };
   // Only the id is read by these handlers; the rest of SellerRow is irrelevant here.
-  registerTools(fakeServer as never, { seller: { id: orderRow.buyer_id } as never });
+  registerTools(fakeServer as never, { seller: { id: viewerId } as never });
   return handlers;
 }
 
@@ -145,7 +149,8 @@ describe("order tools expose an explicit allowlist of fields", () => {
       payment_mode: "stripe",
       price_cents: 12500,
       shipping_price_cents: 500,
-      total_price_cents: 13733, // price + flat + label (fixture carries both to prove the math)
+      buyer_protection_fee_cents: 305,
+      total_price_cents: 14038, // price 12500 + flat 500 + label 733 + stored fee 305 (fixture carries all to prove the math)
       currency: "EUR",
       fulfillment: "shipping",
       carrier: "DHL",
@@ -165,6 +170,28 @@ describe("order tools expose an explicit allowlist of fields", () => {
         service: "Classic",
       },
     });
+  });
+
+  it("shows the seller what a paid label will be bought with, and nobody else", async () => {
+    expect(await orderReturnedBy("get_order")).not.toHaveProperty("label_basis");
+
+    const asSeller = async () => {
+      const handler = toolHandlers(orderRow.seller_id).get("get_order")!;
+      const result = await handler({ order_id: ORDER_ID });
+      return (JSON.parse(result.content[0].text) as { order: Record<string, unknown> }).order;
+    };
+    vi.mocked(getOrderView).mockResolvedValue({
+      ...orderView,
+      label_quote: { ...orderRow.label_quote, origin: { ...orderRow.label_quote.origin, email: "seller@x.dev" } },
+    } as never);
+    expect((await asSeller()).label_basis).toEqual({
+      from_address: { name: "Seller", line1: "Via Orig 1", city: "Turin", postal_code: "10121", country: "IT" },
+      weight_grams: 2000,
+      dimensions_mm: null,
+    });
+
+    vi.mocked(getOrderView).mockResolvedValue({ ...orderView, status: "label_issued" } as never);
+    expect(await asSeller()).not.toHaveProperty("label_basis");
   });
 
   it("keeps a null payment_url as null on get_order", async () => {
