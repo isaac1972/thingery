@@ -26,6 +26,7 @@ import Stripe from "stripe";
 import { pool } from "./db.js";
 import type { ItemRow } from "./db.js";
 import { orderFlowConfig } from "./config.js";
+import { ISO3166_ALPHA2, normalizeCountryCode } from "./iso3166.js";
 import { planOperatorAlert } from "./notify/operator.js";
 import { RateLimiter } from "./rate-limit.js";
 import { BUYER_PROTECTION_LINE_NAME } from "./fees.js";
@@ -707,9 +708,42 @@ export async function setManualPayoutSchedule(
   }
 }
 
+/** Thrown before an account is created for a seller with no saved address:
+ *  the account's country decides which identity and bank details Stripe asks
+ *  for, so it is never guessed. Surfaced as `country_required`. */
+export class PayoutSetupCountryRequiredError extends Error {
+  constructor() {
+    super("payout setup requires the seller's country (no saved address, none chosen)");
+    this.name = "PayoutSetupCountryRequiredError";
+  }
+}
+
+export class PayoutSetupCountryNotSupportedError extends Error {
+  constructor() {
+    super("chosen payout country is not supported on this deployment");
+    this.name = "PayoutSetupCountryNotSupportedError";
+  }
+}
+
+/** The countries a seller can pick for a payout account: the deployment's
+ *  SELLER_COUNTRY_ALLOWLIST, or every ISO code when none is set (Stripe then
+ *  has the last word). */
+export function payoutCountries(): string[] {
+  return [...(orderFlowConfig().sellerCountryAllowlist ?? ISO3166_ALPHA2)].sort();
+}
+
+/** A saved address wins over the seller's pick; a pick must be supported. */
+async function resolvePayoutCountry(sellerId: string, chosen: string | undefined): Promise<string | null> {
+  const saved = await payoutCountryFor(sellerId);
+  if (saved || !chosen) return saved;
+  const country = normalizeCountryCode(chosen);
+  if (!payoutCountries().includes(country)) throw new PayoutSetupCountryNotSupportedError();
+  return country;
+}
+
 /** The seller's payout country for account creation: their most relevant
- *  address country (default first, then most recently used), else the
- *  platform country (EE). Prefill only — Stripe's hosted onboarding collects
+ *  address country (default first, then most recently used), or null.
+ *  Prefill only — Stripe's hosted onboarding collects
  *  the authoritative identity; identity.country remains editable via
  *  accounts.update until onboarding completes (sandbox-verified).
  *  Caller supplies the seller's id; NULL when the seller has no address. */
@@ -729,10 +763,16 @@ async function payoutCountryFor(sellerId: string): Promise<string | null> {
  *  accounts, sandbox-verified). Only v2 accounts (v1-view `type: "none"`)
  *  are updated; legacy v1 accounts are left untouched, and any failure is
  *  swallowed — a stale prefill must never break link minting. */
-async function syncPayoutCountry(accountId: string, sellerId: string, stripe: Stripe): Promise<void> {
+async function syncPayoutCountry(
+  accountId: string,
+  sellerId: string,
+  stripe: Stripe,
+  chosen?: string,
+): Promise<void> {
+  // Outside the try: an unsupported pick is the caller's error, not a stale prefill.
+  const country = await resolvePayoutCountry(sellerId, chosen);
+  if (!country) return;
   try {
-    const country = await payoutCountryFor(sellerId);
-    if (!country) return;
     const acct = await stripe.accounts.retrieve(accountId);
     if (acct.type !== "none") return; // legacy v1 account — hands off
     const active = acct.capabilities?.transfers === "active";
@@ -754,11 +794,13 @@ async function syncPayoutCountry(accountId: string, sellerId: string, stripe: St
  * arbitration keeps exactly one stored — the loser account stays unused in
  * Stripe (harmless; cleaned up by the seller's own Stripe dashboard).
  * Throws PayoutSetupEmailRequiredError when the seller has no email (v2
- * requires contact_email).
+ * requires contact_email), PayoutSetupCountryRequiredError when neither a
+ * saved address nor `chosenCountry` names a country.
  */
 export async function getOrCreateStripeAccount(
   sellerId: string,
   stripe: Stripe = getStripe() ?? undefined!,
+  chosenCountry?: string,
 ): Promise<string> {
   const existing = await pool.query<{ stripe_account_id: string | null }>(
     "SELECT stripe_account_id FROM sellers WHERE id = $1",
@@ -766,7 +808,7 @@ export async function getOrCreateStripeAccount(
   );
   const current = existing.rows[0]?.stripe_account_id;
   if (current) {
-    await syncPayoutCountry(current, sellerId, stripe);
+    await syncPayoutCountry(current, sellerId, stripe, chosenCountry);
     return current;
   }
 
@@ -779,7 +821,7 @@ export async function getOrCreateStripeAccount(
 
   // THI-1678 (parent decision 2026-11-26): v2 account creation carries the
   // seller's country (v1 sent none and Stripe defaulted it to the platform's
-  // Estonia). include keeps identity + recipient state in the create response
+  // Estonia), and it is never defaulted. include keeps identity + recipient state in the create response
   // so the arbitration loser is fully described in logs.
   // THI-2294 SB-1 (seller-balance spec §S1/§S10): under the deployment flag
   // new accounts are `dashboard: "none"` — no Stripe login, ever; Thingery
@@ -789,7 +831,8 @@ export async function getOrCreateStripeAccount(
   // stripe_balance.stripe_transfers — the probe-accepted shape). Flag off ⇒
   // byte-identical params (O5: the code default never flips).
   const manualPayouts = orderFlowConfig().sellerManualPayouts;
-  const country = (await payoutCountryFor(sellerId)) ?? "EE";
+  const country = await resolvePayoutCountry(sellerId, chosenCountry);
+  if (!country) throw new PayoutSetupCountryRequiredError();
   const account = await stripe.v2.core.accounts.create({
     dashboard: manualPayouts ? "none" : "express",
     identity: { country },

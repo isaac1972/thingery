@@ -157,6 +157,9 @@ import {
   PayoutBelowMinimumError,
   PayoutScheduleNotManualError,
   PayoutSetupEmailRequiredError,
+  PayoutSetupCountryRequiredError,
+  PayoutSetupCountryNotSupportedError,
+  payoutCountries,
   stripeConfigured,
 } from "./stripe.js";
 import { reverseTransferForOrder } from "./reversal.js";
@@ -480,6 +483,12 @@ async function payoutHoldUntil(sellerId: string): Promise<Date | null> {
   return rows[0]?.payout_hold_until ?? null;
 }
 
+/** Countries a seller may pick before their payout account exists. Public
+ *  deployment configuration, not tied to the payouts flag. */
+api.get("/payouts/countries", (_req: Request, res: Response) => {
+  res.json({ countries: payoutCountries() });
+});
+
 /** §S2 — POST /api/payouts/account-session
  *  Mints a Stripe v2 account session for the seller's connected account so
  *  the balance page can embed Connect components. Two fixed component sets
@@ -503,8 +512,9 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     res.status(429).json({ error: "Too many account-session mints — try again later.", code: "rate_limited" });
     return;
   }
-  const body = (req.body ?? {}) as { set?: unknown };
+  const body = (req.body ?? {}) as { set?: unknown; country?: unknown };
   const set = typeof body.set === "string" ? body.set : "activation";
+  const country = typeof body.country === "string" ? body.country : undefined;
   if (set !== "activation" && set !== "balance") {
     res.status(400).json({ error: 'set must be "activation" or "balance".', code: "invalid_set" });
     return;
@@ -523,7 +533,7 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
   }
   if (paymentsUnconfigured(res)) return;
   try {
-    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!);
+    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!, country);
     const session = await createAccountSession(accountId, set);
     res.json({ client_secret: session.clientSecret, stripe_account_id: session.stripeAccountId });
   } catch (e) {
@@ -531,6 +541,14 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     // connected account) — same machine code the MCP surface returns.
     if (e instanceof PayoutSetupEmailRequiredError) {
       res.status(409).json({ error: "Your account has no email address — set one and retry.", code: "email_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryRequiredError) {
+      res.status(409).json({ error: "Choose your country, then retry.", code: "country_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryNotSupportedError) {
+      res.status(400).json({ error: "Payments are not available in that country.", code: "country_not_supported" });
       return;
     }
     // §S2: schedule assertion failed — refuse the mint, never silently
