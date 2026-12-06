@@ -8,6 +8,7 @@ import { resolveCategory } from "./categories.js";
 import { aliasResolutionNote, describeCategoryNote } from "./categories.js";
 import { buyerShippingCents, categoryChildren, getCategory, getItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { AttributeValidationError, attributeShapeErrors, attributeIssues, type AttributeIssue } from "./attributes.js";
+import { shopOriginOf } from "./go-redirect.js";
 import { saveIntent, listIntents, updateIntentMute, deleteIntent, listMatches, IntentLimitError, IntentValidationError, type IntentRow } from "./intents.js";
 import { listNotificationsForAccount } from "./notify/queries.js";
 import { addItemImageBase64 } from "./images.js";
@@ -300,17 +301,24 @@ export function itemToPublic(item: ItemRow & { score?: number }) {
   // on first-party rows ⇒ payload byte-for-byte today's shape; existing
   // agents see zero change. title is NOT suffixed here: agents compose
   // provenance from seller_name (API evolution: extend, never mutate).
-  // seller_image_badge is explicit on every referral item — true unless the
-  // shop opted out (profile.shop.badge === false, raw-text alias).
+  // seller_image_badge is explicit on every referral item — strict boolean
+  // rule per THI-3210 amendment A: shop_badge_raw === false ⇒ false (shop
+  // opted out); null/undefined/true ⇒ true. Never string-compared: the
+  // SQL alias decodes a real JSONB boolean (src/items.ts PROVENANCE_SELECT).
+  // seller_url is re-validated at emit time through the one shared parser
+  // (THI-3210 R1, same gate /go uses): a stored value that fails the
+  // origin contract drops the field — fail-closed, never emits a malformed
+  // origin even if a direct-DB write bypassed the ops script.
   // availability fields appear only when the engine (P7) has actually
   // checked — freshness is never fabricated; the checked timestamp is
   // dropped rather than emitted unparseable.
   const checkedAt = availability_checked_at ? new Date(availability_checked_at) : null;
-  const provenance = shop_url
+  const validatedOrigin = shop_url ? shopOriginOf(shop_url) : null;
+  const provenance = validatedOrigin
     ? {
         ...(shop_name ? { seller_name: shop_name } : {}),
-        seller_url: shop_url,
-        seller_image_badge: shop_badge_raw !== "false",
+        seller_url: validatedOrigin,
+        seller_image_badge: shop_badge_raw !== false,
         ...(availability_status ? { availability_status } : {}),
         ...(checkedAt && !Number.isNaN(checkedAt.getTime())
           ? { availability_last_checked: checkedAt.toISOString() }

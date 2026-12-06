@@ -40,6 +40,41 @@ async function dbAvailable(): Promise<boolean> {
 
 const available = await dbAvailable();
 
+// THI-3210 R2: frozen allowlist of every key a first-party itemToPublic
+// payload may carry — the pre-THI-3120 contract. Both the no-DB unit test
+// and the DB-backed integration assert against it, so any future query
+// alias that escapes the destructure strip fails CI on both layers.
+const PAYLOAD_KEY_ALLOWLIST = [
+  "id",
+  "seller_id",
+  "description",
+  "category",
+  "condition",
+  "brand",
+  "location",
+  "weight_grams",
+  "dimensions_mm",
+  "shipping_tier",
+  "shipping_price_cents",
+  "images",
+  "attributes",
+  "status",
+  "photo_required",
+  "created_at",
+  "updated_at",
+  "title",
+  "price",
+  "total_price_cents",
+  "orderable",
+  "needs_photo",
+  "url",
+].sort();
+
+// Search/get rows are fetched with the payout join, so itemToPublic adds the
+// pre-existing `payment_available` (§11.2) and searchItems rows carry `score`
+// — both part of today's contract, both in the R2 allowlist for that surface.
+const SEARCH_PAYLOAD_KEY_ALLOWLIST = [...PAYLOAD_KEY_ALLOWLIST, "payment_available", "score"].sort();
+
 // --- itemToPublic mapping (no DB) -------------------------------------------
 
 function row(over: Partial<Record<keyof ItemRow | "shop_name" | "shop_url" | "shop_badge_raw" | "availability_status" | "availability_checked_at", unknown>> = {}): ItemRow {
@@ -63,6 +98,7 @@ function row(over: Partial<Record<keyof ItemRow | "shop_name" | "shop_url" | "sh
     status: "active",
     photo_required: false,
     created_at: new Date("2026-12-01T00:00:00Z"),
+    updated_at: new Date("2026-12-01T00:00:00Z"),
     embedding: null,
     ...over,
   } as ItemRow;
@@ -86,17 +122,40 @@ describe("itemToPublic provenance fields (THI-3120 spec §3.2)", () => {
     expect(out.availability_last_checked).toBe("2026-12-06T10:00:00.000Z");
   });
 
-  it("badge opt-out: raw 'false' becomes seller_image_badge false; 'true'/absent stay true", () => {
+  // THI-3210 amendment A: the SQL alias decodes a real JSONB boolean, so the
+  // emit rule is strict `shop_badge_raw === false ⇒ false`; absent (null)
+  // and true both mean the shop allows the badge. A text comparison can never
+  // appear here — a naive truthy check on a text "false" would re-badge an
+  // opted-out shop.
+  it("badge opt-out: raw false ⇒ seller_image_badge false; true/absent stay true", () => {
     const optedOut = itemToPublic(
-      row({ shop_url: "https://shop.example", shop_badge_raw: "false" }),
+      row({ shop_url: "https://shop.example", shop_badge_raw: false }),
     ) as Record<string, unknown>;
     expect(optedOut.seller_image_badge).toBe(false);
     const optedIn = itemToPublic(
-      row({ shop_url: "https://shop.example", shop_badge_raw: "true" }),
+      row({ shop_url: "https://shop.example", shop_badge_raw: true }),
     ) as Record<string, unknown>;
     expect(optedIn.seller_image_badge).toBe(true);
     const unset = itemToPublic(row({ shop_url: "https://shop.example" })) as Record<string, unknown>;
     expect(unset.seller_image_badge).toBe(true);
+  });
+
+  // THI-3210 R1: emit-time re-validation through the one shared origin
+  // parser (shopOriginOf) — a stored value that fails the origin contract
+  // drops seller_url (and the whole referral block) instead of emitting a
+  // malformed origin. Fail-closed, mirroring the /go click-time gate.
+  it("malformed stored shop_url ⇒ no provenance block at all (fail-closed)", () => {
+    for (const bad of ["not a url", "http://insecure.example", "https://shop.example/path?q=1", "javascript:alert(1)"]) {
+      const out = itemToPublic(row({ shop_name: "Shop", shop_url: bad })) as Record<string, unknown>;
+      expect(out).not.toHaveProperty("seller_name", "Shop");
+      expect(out).not.toHaveProperty("seller_url");
+      expect(out).not.toHaveProperty("seller_image_badge");
+    }
+  });
+
+  it("origin-only https url is normalized to its origin in seller_url", () => {
+    const out = itemToPublic(row({ shop_url: "https://shop.example:8443" })) as Record<string, unknown>;
+    expect(out.seller_url).toBe("https://shop.example:8443");
   });
 
   it("leak containment: raw shop_* aliases never appear in the payload", () => {
@@ -104,7 +163,7 @@ describe("itemToPublic provenance fields (THI-3120 spec §3.2)", () => {
       row({
         shop_name: "Shop Example",
         shop_url: "https://shop.example",
-        shop_badge_raw: "false",
+        shop_badge_raw: false,
         availability_status: "verify",
         availability_checked_at: new Date("2026-12-06T10:00:00Z"),
       }),
@@ -133,32 +192,7 @@ describe("itemToPublic provenance fields (THI-3120 spec §3.2)", () => {
     }
     // The pre-THI-3120 key set is unchanged: every key the payload carried
     // before is still the only set carried now.
-    expect(Object.keys(out).sort()).toEqual(
-      [
-        "id",
-        "seller_id",
-        "description",
-        "category",
-        "condition",
-        "brand",
-        "location",
-        "weight_grams",
-        "dimensions_mm",
-        "shipping_tier",
-        "shipping_price_cents",
-        "images",
-        "attributes",
-        "status",
-        "photo_required",
-        "created_at",
-        "title",
-        "price",
-        "total_price_cents",
-        "orderable",
-        "needs_photo",
-        "url",
-      ].sort(),
-    );
+    expect(Object.keys(out).sort()).toEqual(PAYLOAD_KEY_ALLOWLIST);
   });
 
   it("availability freshness is never fabricated: absent/garbage checked_at omit the field", () => {
@@ -263,7 +297,7 @@ describe.skipIf(!available)("provenance SQL aliases (THI-3120 spec §3.1/§7)", 
     expect(ref.shop_badge_raw).toBeNull(); // unset badge = allowed
     expect(ref.availability_status).toBeNull(); // no engine rows yet
     expect(optOut.shop_name).toBe("Opted Shop");
-    expect(optOut.shop_badge_raw).toBe("false");
+    expect(optOut.shop_badge_raw).toBe(false);
     expect(first.shop_name).toBeNull();
     expect(first.shop_url).toBeNull();
 
@@ -283,6 +317,11 @@ describe.skipIf(!available)("provenance SQL aliases (THI-3120 spec §3.1/§7)", 
     expect(firstPub).not.toHaveProperty("seller_name");
     expect(firstPub).not.toHaveProperty("seller_url");
     expect(firstPub).not.toHaveProperty("seller_image_badge");
+    // THI-3210 R2 (class-level leak guard): the DB-backed first-party payload
+    // key set must equal the frozen search-surface allowlist — ANY future
+    // alias added to a query without extending the destructure strip fails
+    // right here.
+    expect(Object.keys(firstPub).sort()).toEqual(SEARCH_PAYLOAD_KEY_ALLOWLIST);
   });
 
   it("getItem: same contract; item_availability row adds status + ISO timestamp", async () => {
