@@ -110,6 +110,14 @@ The daily snapshot files store aggregate counts only (no identifiers).
 Retention of snapshots: manual/undefined — they are a handful of KB per day;
 clean up when stale.
 
+Availability-sync stores (THI-3122): `item_availability`, `shop_sync_state`,
+`sync_runs`, `availability_events` carry shop/item UUIDs, timestamps, tier
+numbers and HTTP/parse outcomes (counts, truncated fetch results) only —
+no buyer data, no IPs, no request content, no credential-bearing URLs
+(query strings are redacted at the source before anything is stored).
+`sync_runs.details` is fixed-shape engine bookkeeping capped at 4 KB;
+`availability_events.signal_detail` fixed-shape capped at 1 KB.
+
 ## Weekly MCP tool-call counter (KPI §11, THI-2043)
 
 The digest KPI "weekly MCP tool calls" — how many tool calls the deployed MCP
