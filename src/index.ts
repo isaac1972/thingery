@@ -11,6 +11,7 @@ import { startOauthSweepTimer } from "./oauth-sweep.js";
 import { startIntentSweepTimer } from "./intent-sweep.js";
 import { startWantedSweepTimer } from "./wanted-sweep.js";
 import { startBalanceSweepTimer } from "./balance-sweep.js";
+import { startSyncScheduler } from "./sync/scheduler.js";
 import { RateLimiter } from "./rate-limit.js";
 import { pool } from "./db.js";
 import { mountApiRoutes } from "./routes.js";
@@ -238,6 +239,10 @@ function runHttp(): void {
     // F5 boot validation passed, and Stripe is configured (O5 — flag-off
     // deployments keep byte-identical behavior).
     startBalanceSweepTimer();
+    // Inventory sync + auto-delist engine (THI-3122 §3.3): enrollment + due
+    // shop runs + verify-TTL sweep + click-404 hook, every SYNC_TICK_MINUTES
+    // (5 default), unref'd. Dark unless SYNC_ENABLED=true (spec §6 rollout).
+    startSyncScheduler();
     console.log(`Thingery MCP server listening on http://localhost:${PORT}`);
     console.log(`  MCP endpoint:     http://localhost:${PORT}/mcp`);
     console.log(`  Health check:     http://localhost:${PORT}/healthz`);
