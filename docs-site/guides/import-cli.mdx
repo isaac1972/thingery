@@ -1,0 +1,96 @@
+---
+title: "Bulk import from your shop's export"
+description: "Push an existing inventory file (CSV/XLSX) into Thingery listings with the thingery-import CLI."
+---
+
+Shops and repair shops already keep their inventory somewhere: an Excel sheet, an eBay File Exchange export, a WooCommerce dump. `thingery-import` turns that file into Thingery listings — no storefront code, no scraping, just your own data and your own API key.
+
+```
+npm install -g thingery      # ships the thingery-import binary (Node 20+)
+```
+
+Sourcing policy: **consented feeds only.** Import files you own or are allowed to use. The tool never fetches listings from third-party marketplaces — they forbid it and it poisons data quality.
+
+<Steps>
+  <Step title="Export your inventory">
+    Any delimited export works: `.csv`, `.tsv`, `.txt` or `.xlsx`. Messy is fine — semicolons, banner rows ("Il mio negozio SRL"), `€ 1.234,56` prices, windows-1252 accents, CRLF, quoted cells with embedded newlines and UTF-8/UTF-16 BOMs are all handled.
+  </Step>
+  <Step title="Write a mapping template">
+    ```bash
+    thingery-import init export.csv
+    ```
+    This reads the headers and writes `thingery-import.mapping.json` with best-guess Italian/English auto-mapping (`Titolo` → title, `Prezzo (IVA incl.)` → price, `Cod. Art.` → SKU…). If your file starts with banner rows, point at the real header with `--header-row 4` (the 1-based row number, counting non-empty rows).
+  </Step>
+  <Step title="Check the mapping">
+    Open the JSON and fix the entries that need judgment: pin constants (`value`), map shop-specific condition words under `synonyms`, add free-form columns under `attributes`. Two slots matter most:
+
+    - `title` and `price_cents` (with `via: "money"`) are required.
+    - `external_sku` is the re-sync key. Without it every sync re-creates rows instead of updating them.
+  </Step>
+  <Step title="Dry-run">
+    ```bash
+    thingery-import dry-run export.csv --mapping thingery-import.mapping.json
+    ```
+    Prints the exact plan (creates/updates/skips) plus per-row diagnostics: unreadable prices, unrecognized conditions, dropped image URLs. **Nothing is written.** Iterate until the report is clean.
+  </Step>
+  <Step title="Publish">
+    ```bash
+    thingery-import sync export.csv --mapping thingery-import.mapping.json --apply --key thg_...
+    ```
+    Uses your seller API key (from thingery.dev → settings). Without `--apply`, `sync` behaves like a dry-run with all checks on. For scripts and scheduled runs, keep the key out of the command line — see [scheduled runs](#scheduled-runs-cron) below.
+  </Step>
+</Steps>
+
+## Idempotent re-sync
+
+Re-running `sync --apply` on the same export is safe and cheap: rows keyed on `external_sku` that did not change make **zero API calls** (a content hash is compared first), changed rows become updates, and listings marked sold on the server are never resurrected. A nightly cron over the same file touches only what moved.
+
+```bash
+THINGERY_API_KEY=thg_... thingery-import sync export.csv --mapping thingery-import.mapping.json --apply --quiet --report-json report.json
+```
+
+- `--delist-missing` also sets `status: deleted` for SKUs that left the export (it asks for confirmation unless `--yes`).
+- The re-sync state lives in `thingery-import.state.json` next to the mapping; keep both together.
+- `--report-json` writes a machine-readable report for alerting.
+- Exit codes: `0` ok · `1` row/action failures · `2` usage/config · `3` auth/network.
+
+### Scheduled runs (cron)
+
+Never put the key on the command line in scheduled or shared environments: `--key thg_...` lands in `ps` output, shell history and process monitors. Keep it in the environment instead — `THINGERY_API_KEY` sourced from a root-only env file — or point `--key-file` at a `chmod 600` file whose first line is the key:
+
+```bash
+# /etc/thingery/import.env (chmod 600, owned by the job's user)
+THINGERY_API_KEY=thg_...
+
+# crontab — the key never appears in the command line
+0 3 * * * . /etc/thingery/import.env && thingery-import sync /srv/exports/inventory.csv --mapping /srv/exports/thingery-import.mapping.json --apply --quiet --report-json /srv/exports/report.json
+```
+
+Or with a key file:
+
+```bash
+# /etc/thingery/key (chmod 600) — first line is the key
+0 3 * * * thingery-import sync /srv/exports/inventory.csv --mapping /srv/exports/thingery-import.mapping.json --apply --key-file /etc/thingery/key --quiet --report-json /srv/exports/report.json
+```
+
+<Note>
+Listing rows with no usable image URL import as **pending** — hidden from buyers until the first photo (server photo rule). Add image URL columns to the mapping when your source system has them, or upload photos afterwards.
+</Note>
+
+## What the mapping can express
+
+| Slot | Reads | Notes |
+|---|---|---|
+| `title`, `description`, `brand`, `location` | `from` / `value` | plain text columns |
+| `price_cents`, `shipping_price_cents` | `via: "money"` | `€ 1.234,56`, `$1,234.56`, `(120)`-style cells |
+| `quantity` | `via: "quantity"` | zero-stock rows are skipped, not failed |
+| `weight_grams` | `via: "weight_kg"` | `"2,5"` kg → 2500 g |
+| `images` | `via: "images"` | splits multi-URL cells; `also_from` appends extra columns (eBay's `Image 2 URL`) |
+| `condition` | `synonyms` | `{"usato buone condizioni": "good"}`; canonical values: new, like_new, good, fair, poor |
+| `attributes` | `type: auto/string/number/boolean` | validated against the category's declared fields before anything is written |
+
+Categories must exist in the Thingery taxonomy (`describe_category` lists them); a row with an unknown category is reported in the dry-run instead of failing mid-sync.
+
+<Note>
+The CLI talks to the same MCP endpoint your agents use (`--server`, default the hosted one). Self-hosting the server? Point `--server` at your own `/mcp` URL with a key from your deployment.
+</Note>
