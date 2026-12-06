@@ -21,6 +21,8 @@ import {
   RETIRED_REVIEWER_LOGINS,
   RETIRED_SINCE,
   RETIRED_SINCE_MS,
+  RULE_V2_SINCE,
+  RULE_V2_SINCE_MS,
   headCoverageViolation,
   isDecisionalReviewer,
   latestDecisional,
@@ -193,5 +195,56 @@ describe("gate+freeze active reviewer sets stay byte-identical (THI-2774 invaria
     expect(readSet("./check-merge-gate.mjs")).not.toContain('"thingery-review-bot"');
     // head-coverage watermark untouched by this change
     expect(HEAD_COVERAGE_EFFECTIVE_MS).toBe(Date.parse("2026-11-29T00:00:00Z"));
+  });
+});
+
+// ------------------------------------------------------------ rule v2 activation boundary (THI-3078)
+
+describe("RULE_V2_SINCE — production-default boundary (THI-3078 activation; trigger incident THI-3057, public #556)", () => {
+  const V2_PR_HEAD = "036f0299fd12560adcee799687716c951b532686";
+  const V2_PR = { number: 556, user: { login: "fedealconada" }, head: { sha: V2_PR_HEAD }, base: { ref: "main" } };
+  const CHECK_RUNS = [
+    { name: "ci", head_sha: V2_PR_HEAD, created_at: "2026-12-06T10:00:00Z" },
+  ];
+  // Fresh, commit_id-pinned human approval — v1-valid AND v2-valid.
+  const freshHuman = {
+    state: "APPROVED",
+    user: { login: "isaacrallo-dev" },
+    submitted_at: "2026-12-06T11:00:00Z",
+    commit_id: V2_PR_HEAD,
+    body: "LGTM",
+    id: 11,
+  };
+  // Pre-push approval with GitHub-repainted commit_id — v1-valid, v2-REFUSED
+  // (the THI-3057 incident class: v1 alone cannot see it).
+  const repainted = {
+    state: "APPROVED",
+    user: { login: "isaacrallo-dev" },
+    submitted_at: "2026-12-06T09:00:00Z",
+    commit_id: V2_PR_HEAD,
+    body: "LGTM",
+    id: 12,
+  };
+
+  test("the watermark is the declared activation instant (same instant as platform THI-3071; gated flip, never unilateral)", () => {
+    expect(RULE_V2_SINCE).toBe("2026-12-06T12:00:00Z");
+    expect(RULE_V2_SINCE_MS).toBe(Date.parse("2026-12-06T12:00:00Z"));
+  });
+
+  test("pre-watermark merges keep the v1 verdict under the production default — the repaint blind spot stays as it was at merge time (no retro-judging)", () => {
+    const merged = Date.parse("2026-12-06T09:30:00Z");
+    const valid = validApprovals(V2_PR, merged, [repainted], CHECK_RUNS);
+    expect(valid).toHaveLength(1); // v1 counts it: commit_id == head
+  });
+
+  test("at the watermark (inclusive >=) the production default judges v2 — the repainted pre-push approval refuses", () => {
+    const valid = validApprovals(V2_PR, RULE_V2_SINCE_MS, [repainted], CHECK_RUNS);
+    expect(valid).toHaveLength(0); // S1 stale: 09:00 < 10:00 earliest run
+  });
+
+  test("post-watermark merges require v2 under the production default — fresh approvals count, stale ones refuse", () => {
+    const merged = Date.parse("2026-12-06T12:30:00Z");
+    expect(validApprovals(V2_PR, merged, [freshHuman], CHECK_RUNS)).toHaveLength(1);
+    expect(validApprovals(V2_PR, merged, [repainted], CHECK_RUNS)).toHaveLength(0);
   });
 });

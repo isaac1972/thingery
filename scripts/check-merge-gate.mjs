@@ -66,11 +66,14 @@
  *      (S0-equivalent, mirrors the platform exit-7 guard as a detector
  *      finding, marker `gate-desync pr=<n>`) flags merges whose merge
  *      commit's second parent differs from the PR's recorded head.sha — the
- *      pull-ref staleness signature. Until RULE_V2_SINCE is set this control
- *      judges every merge by the v1 rules above; the flip happens in the
- *      same gated change as platform's activation (THI-2318 step 4: drills →
- *      desync-runbook → watermark → CEO activation sign-off). Never flip
- *      unilaterally.
+ *      pull-ref staleness signature. ACTIVATED (THI-3078 gated flip,
+ *      2026-12-06; trigger incident THI-3057, public #556): merges AT/AFTER
+ *      RULE_V2_SINCE (2026-12-06T12:00:00Z — the same declared instant as
+ *      platform's activation, THI-3071) are judged by the v2 rules; merges
+ *      BEFORE it keep the v1 verdict they ran under (retro-flagging them
+ *      would be false positives). The flip was gated: Security review +
+ *      CEO sign-off recorded on the change PR, per the THI-2318 step-4
+ *      sequence and ADR 0007's activation amendment.
  *   8. `--verify-pr <n>` (THI-2394): single-PR pre-merge coverage verdict —
  *      the mechanical pre-merge step of the public raw-merge SOP (ADR 0007;
  *      THI-2385 scope ruling: on the public repo the sanctioned path is
@@ -79,8 +82,9 @@
  *      PR head ref (exit 7 otherwise — the THI-2318 stale-pull-ref
  *      signature; never merge through a stale sha). Coverage at the live
  *      branch tip is proven when at least one reviewer's latest decisional
- *      approval satisfies the validity rules — v2 (after the flip, or
- *      pre-flip drills via `--rule-v2-since`): S1 freshness plus a body pin
+ *      approval satisfies the validity rules — v2 (ACTIVATED 2026-12-06,
+ *      THI-3078: the production default; `--rule-v2-since` may only move
+ *      the boundary EARLIER, for drills): S1 freshness plus a body pin
  *      at the tip (bots: pin mandatory — commit_id is never consulted on
  *      the bot path) or, for human approvals, commit_id == tip ("approval
  *      postdating the last push with commit_id == live head", the THI-2385
@@ -200,17 +204,25 @@ export function isDecisionalReviewer(login, mergedMs = null) {
 export const HEAD_COVERAGE_EFFECTIVE_MS = Date.parse("2026-11-29T00:00:00Z");
 
 // Rule v2 activation boundary (THI-2394, mirrored from platform
-// scripts/approval-validity.mjs): null = rule v2 NOT active — every merge is
-// judged by the v1 rules above and this file changes no verdict before the
-// gated flip. Activation = setting this constant in the same gated change
-// that flips platform's RULE_V2_SINCE (THI-2318 step 4: rewrite drills →
-// desync runbook → watermark → CEO activation sign-off recorded on
-// THI-2318). Never flip unilaterally. Merges before the instant keep the v1
-// verdict (they were gated by v1; retro-flagging them would be false
-// positives). The retrospective detector reads ONLY this constant — there is
-// deliberately no env/CLI override here, so a drill can never retro-flag
-// history (--verify-pr takes --rule-v2-since for pre-flip drills instead).
-export const RULE_V2_SINCE = null;
+// scripts/approval-validity.mjs). ACTIVATED (THI-3078 gated flip,
+// 2026-12-06; trigger incident THI-3057 — public #556, 2026-12-06Z: a
+// commit-id repaint accepted under v1 by the platform driver, where S2
+// alone would have refused; outcome benign). RULE_V2_SINCE is the DECLARED
+// instant 2026-12-06T12:00:00Z — the same instant the platform flip
+// (THI-3071, platform PR #448) declared, fixed at this flip PR's authoring
+// time: shortly after its planned merge and before the instant itself, so
+// no v1-run merge is retro-judged (the exact merge instant is unknowable
+// pre-merge and a branch-push instant would retro-flag v1-run merges in
+// the sign-off window — both rejected). Merges were held while this gated
+// PR was open (gated-PR-first merge order, ADR 0007), so no merge can land
+// between the instant and this flip. One activation instant across both
+// repos — already Security-reviewed and CEO-signed on the platform change.
+// Merges before the instant keep the v1 verdict they ran under (retro-
+// flagging them would be false positives). The retrospective detector
+// reads ONLY this constant — no env override, so a drill can never
+// retro-flag history (--verify-pr takes --rule-v2-since for drills; it is
+// clamped strengthen-only in main()).
+export const RULE_V2_SINCE = "2026-12-06T12:00:00Z";
 export const RULE_V2_SINCE_MS = RULE_V2_SINCE === null ? null : Date.parse(RULE_V2_SINCE);
 
 // THI-1989 B1 pin extraction. Canonical form first: the review helper emits
@@ -532,7 +544,7 @@ export function earliestCheckRunAt(checkRuns, tip) {
  *   which is corroborating only (repaintable, the incident).
  * Every failure names the failed check and the observed values; callers
  * print `failures` verbatim per reviewer. */
-export function v2ApprovalVerdict(review, { tip, checkRuns = null }) {
+export function v2ApprovalVerdict(review, { tip, checkRuns = null, mergedMs = null }) {
   const failures = [];
   const login = review?.user?.login ?? "(none)";
   const submitted = review?.submitted_at ?? "(none)";
@@ -558,12 +570,19 @@ export function v2ApprovalVerdict(review, { tip, checkRuns = null }) {
     }
   }
 
-  // THI-2774 note: the S2 bot-pin path below keys on the ACTIVE set only.
-  // Rule v2 is not activated (RULE_V2_SINCE null), so no verdict reads this
-  // today; when the CEO-gated v2 flip lands it must also scope this path by
-  // merge time for the retired identity (pre-as-of = bot pin path), in the
-  // same gated change as platform's activation mirror.
-  const isBot = BOT_REVIEWER_LOGINS.has(login);
+  // Retired identities (THI-2774, scoped by merge time at the THI-3078
+  // activation — the flip note recorded below-activation, now satisfied):
+  // at/after RETIRED_SINCE (inclusive) — or with no merge time at all, the
+  // open-PR posture (verify-pr) — a retired identity counts as NOTHING and
+  // must never fall through to the human commit_id path. Proven pre-as-of
+  // merges (retrospective scan, pre-watermark drill) take the bot pin path.
+  if (RETIRED_REVIEWER_LOGINS.has(login) && !isDecisionalReviewer(login, mergedMs)) {
+    failures.push(
+      `retired identity: ${login} approvals count as nothing at/after RETIRED_SINCE (THI-2774) — coverage must come from the active reviewer set`,
+    );
+    return { ok: false, failures };
+  }
+  const isBot = isDecisionalReviewer(login, mergedMs);
   if (isBot) {
     // S2 — bot body pin (repaint-proof; commit_id never decides the bot path).
     if (!bodyPinsHead(review?.body, tip)) {
@@ -762,9 +781,10 @@ function driftEntries(protection) {
  * header). S0 first (always on — a live guard, active before the rule-v2
  * flip exactly like the platform driver's), then coverage at the live
  * branch tip under the validity rules. `v2SinceMs` defaults to the module
- * watermark; `--rule-v2-since` overrides it for pre-flip drills (drills
- * only — it can strengthen, never weaken, and it never touches the
- * retrospective detector). Exit codes: 0 coverage proven, 3 no valid
+ * watermark — ACTIVATED (THI-3078), so the default verdict is rule v2;
+ * `--rule-v2-since` is the drill override, clamped to never postdate the
+ * production watermark (strengthen-only), and it never touches the
+ * retrospective detector. Exit codes: 0 coverage proven, 3 no valid
  * coverage, 5 PR not open / not to main, 7 S0 desync, 2 usage/API error. */
 export async function verifyPullRequest(number, { verbose = false, v2SinceMs = RULE_V2_SINCE_MS } = {}) {
   const prRes = await api(`/repos/${REPO}/pulls/${number}`);
@@ -820,7 +840,9 @@ export async function verifyPullRequest(number, { verbose = false, v2SinceMs = R
   }
   const verdicts = candidates.map((r) => {
     if (v2Active) {
-      const verdict = v2ApprovalVerdict(r, { tip, checkRuns });
+      // mergedMs: null — open-PR paths never grandfather (THI-2774): a
+      // retired identity refuses here regardless of the retirement instant.
+      const verdict = v2ApprovalVerdict(r, { tip, checkRuns, mergedMs: null });
       return { login: r.user?.login ?? "(none)", submitted: r.submitted_at, ok: verdict.ok, failures: verdict.failures };
     }
     const ok = approvalCounts(r, pr, nowMs);
@@ -840,7 +862,7 @@ export async function verifyPullRequest(number, { verbose = false, v2SinceMs = R
       login: r.user?.login ?? "(none)",
       submitted: r.submitted_at,
       ok,
-      failures: ok ? [] : [`${reason} — request fresh review (rule v2 pre-flip drills: re-run with --rule-v2-since <ISO>)`],
+      failures: ok ? [] : [`${reason} — request fresh review (drills: re-run with --rule-v2-since <ISO> to move the boundary earlier)`],
     };
   });
   for (const v of verdicts) {
@@ -1186,7 +1208,13 @@ export async function main(argv = process.argv.slice(2)) {
     try {
       return await verifyPullRequest(args.verifyPr, {
         verbose: args.verbose,
-        v2SinceMs: args.ruleV2Since === null ? RULE_V2_SINCE_MS : Date.parse(args.ruleV2Since),
+        // Drill override (THI-2394), strengthen-only: a drill watermark may
+        // move EARLIER than the production constant, never later (??
+        // Infinity keeps the clamp a no-op if a gated rollback re-nulls it).
+        v2SinceMs:
+          args.ruleV2Since === null
+            ? RULE_V2_SINCE_MS
+            : Math.min(Date.parse(args.ruleV2Since), RULE_V2_SINCE_MS ?? Infinity),
       });
     } catch (err) {
       console.error(`gate-integrity: operational error: ${err.message}`);
