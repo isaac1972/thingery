@@ -328,6 +328,25 @@ export async function getCategory(name: string): Promise<CategoryRow | null> {
  *  direct URLs render pending items and owners see their own. */
 const FEED_VISIBLE = `(NOT i.photo_required OR cardinality(i.images) > 0)`;
 
+/** THI-3122 PR 4 (spec §3.1): availability fence for every public/agent read.
+ *  One failed signal flips item_availability to 'verify' — the item leaves ALL
+ *  public/agent surfaces immediately (fail-closed); a second signal or the 72 h
+ *  TTL makes it 'delisted'; an OK or reappearance relists and the item returns.
+ *  No availability row = never synced = visible, so the fence is a no-op until
+ *  the first sync run writes a row (spec §6 step 3: "gates activate, but are
+ *  no-ops until the first availability row exists"). ERRORs never touch the
+ *  table (SIGNAL vs ERROR split): an outage at a shop never mass-hides its
+ *  catalog. `alias` is the SQL alias of the items row being fenced (sellers.ts
+ *  composes it into the seller-summary aggregates under `i2` — drift here
+ *  would let a hidden item resurface on a seller page while search hides it).
+ *  Internal reads (getItem/myItems) stay unfiltered: owners manage their own
+ *  hidden listings; the public single-item read is getPublicItem. */
+export function availabilityVisibleSql(alias = "i"): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM item_availability a
+     WHERE a.item_id = ${alias}.id AND a.status IN ('verify','delisted'))`;
+}
+
 /** JS twin of FEED_VISIBLE (THI-308 PR 2): the same derived predicate,
  *  applied to a row. create_listing reports it at create time (status is
  *  always 'active' on insert, so it reduces to the photo gate) and
@@ -342,6 +361,7 @@ export async function listCategories(): Promise<Array<Pick<CategoryRow, "name" |
     `SELECT c.name, c.description, c.parent, COUNT(i.id)::int AS listing_count
      FROM categories c
      LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+       AND ${availabilityVisibleSql()}
      GROUP BY c.name, c.description, c.parent
      ORDER BY listing_count DESC, c.name ASC`,
   );
@@ -358,6 +378,7 @@ export async function categoryChildren(
     `SELECT c.name, c.description, COUNT(i.id)::int AS listing_count
      FROM categories c
      LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+       AND ${availabilityVisibleSql()}
      WHERE c.parent = $1
      GROUP BY c.name, c.description
      ORDER BY listing_count DESC, c.name ASC`,
@@ -402,7 +423,11 @@ const SEARCH_RANK_WINDOW = SEARCH_MAX_OFFSET + SEARCH_MAX_LIMIT + 1;
 export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow & { score: number }>> {
   // THI-308: searchItems is the single feed choke point (browse grid + MCP
   // search_items) — pending zero-photo items are excluded here.
-  const where: string[] = [`i.status = 'active'`, FEED_VISIBLE];
+  // THI-3122 PR 4: availability-hidden (verify/delisted) items are excluded
+  // too — the fence applies identically to all three query shapes below
+  // (embedding rank, keyword fallback, no-q browse) because they share this
+  // `where` array, so result counts and category counts can never disagree.
+  const where: string[] = [`i.status = 'active'`, FEED_VISIBLE, availabilityVisibleSql()];
   const params: unknown[] = [];
   const add = (value: unknown): string => {
     params.push(value);
@@ -496,6 +521,24 @@ export async function getItem(id: string): Promise<ItemRow | null> {
     `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
       s.stripe_account_country AS seller_stripe_country
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id WHERE i.id = $1`,
+    [id],
+  );
+  return rows[0] ?? null;
+}
+
+/** THI-3122 PR 4 (spec §3.1): the public/agent single-item read — exactly
+ *  getItem's row shape, but availability-hidden (verify/delisted) items come
+ *  back null so every caller maps them to the standard not_found (same
+ *  treatment as deleted/suspended — no reason leak). Owner flows (update
+ *  gates, destructive-update cards, seller summaries for the owner's own
+ *  management) keep using getItem; the MCP get_item handler and its chat twin
+ *  use THIS. */
+export async function getPublicItem(id: string): Promise<ItemRow | null> {
+  const { rows } = await pool.query<ItemRow>(
+    `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+      s.stripe_account_country AS seller_stripe_country
+     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     WHERE i.id = $1 AND ${availabilityVisibleSql()}`,
     [id],
   );
   return rows[0] ?? null;

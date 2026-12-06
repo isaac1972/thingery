@@ -61,12 +61,17 @@ describe.skipIf(!available)("sync scheduler — engine (THI-3122 §3.3/§3.5)", 
   let db: pg.Pool;
   const runTag = crypto.randomBytes(4).toString("hex");
   const now = new Date("2026-12-06T12:00:00Z");
+  // 1 ms steps: every sync run gets a strictly increasing started_at/ts.
+  // A fixed now() ties all runs of a test on started_at (and their
+  // availability events on ts), making runsOf/eventsOf ORDER BY
+  // plan-dependent — the exact order of [signal, signal, ok] runs flapped.
+  let nowTick = 0;
   const sdeps = (script: (item: SyncItemRef, call: number) => CheckResult): SchedulerDeps => {
     let calls = 0;
     return {
       syncDeps: defaultSchedulerDeps().syncDeps,
       check: async (item) => script(item, ++calls),
-      now: () => now,
+      now: () => new Date(now.getTime() + nowTick++),
     };
   };
 

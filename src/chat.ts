@@ -5,7 +5,7 @@
 
 import { CONDITIONS, type SellerRow } from "./db.js";
 import { resolveCategory, aliasResolutionNote, describeCategoryNote } from "./categories.js";
-import { getCategory, getItem, createItem, listCategories, categoryChildren, MAX_SHIPPING_PRICE_CENTS, myItems, searchItems, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
+import { getCategory, getItem, getPublicItem, createItem, listCategories, categoryChildren, MAX_SHIPPING_PRICE_CENTS, myItems, searchItems, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { validateAttributes, type Attributes } from "./attributes.js";
 import { CONTENT_PROVENANCE_NOTE } from "./tools.js";
 import { isIsoCountryCode } from "./countries.js";
@@ -896,7 +896,10 @@ export async function executeTool(
         }),
       };
     case "get_item": {
-      const item = await getItem(args.id as string);
+      // THI-3122 PR 4 (spec §3.1): availability fence — same mediation as the
+      // MCP get_item (this op is its full read twin): availability-hidden
+      // (verify/delisted) listings fall through to the not-found branch below.
+      const item = await getPublicItem(args.id as string);
       // ADR 0010: stored is owner-private inventory — same rule as the MCP
       // get_item: not found for everyone except the authenticated owner.
       // Report-moderation spec (THI-1932 F1): 'suspended' is moderator-hidden
@@ -1852,9 +1855,13 @@ export async function orderWriteGate(
 
   if (name === "create_order") {
     // The card describes the purchase: read the item for title and total.
+    // THI-3122 PR 4: the availability fence applies here too (THI-1942 F5
+    // discipline — the card never renders content the buyer cannot read):
+    // a verify/delisted listing reads as not found at the card gate, and
+    // createOrder's own fail-closed check refuses the reservation below.
     let item: Awaited<ReturnType<typeof getItem>>;
     try {
-      item = await getItem(args.item_id as string);
+      item = await getPublicItem(args.item_id as string);
     } catch {
       return { outcome: "error", error: "create_order: the item could not be read right now, so nothing was ordered. Tell the user to try again in a moment." };
     }
