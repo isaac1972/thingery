@@ -134,6 +134,47 @@ export function buyerShippingCents(item: Pick<ItemRow, "shipping_price_cents" | 
   return item.shipping_tier === "local" ? 0 : item.shipping_price_cents;
 }
 
+// --- parcel sizes + the end-of-import missing report (spec
+// --- import-shipping-details.md, THI-3166) ----------------------------------
+
+/** The standard parcel sizes a listing's size suggestion can name. xs–m
+ *  follow Vinted Go's parcel sizes, l is ours; the packed dimensions live in
+ *  the extraction prompt (src/extraction.ts) and the web's delivery picker
+ *  maps them to concrete weight/dimensions on acceptance. A stored
+ *  `parcel_size_suggestion` attribute outside this set is treated as absent. */
+export const PARCEL_SIZES = ["xs", "s", "m", "l"] as const;
+
+/** Machine report of what an active listing still misses for buyer-paid
+ *  shipping and a pickup place — the stable vocabulary the import summary and
+ *  the web ask-flow consume (create_listing/update_listing responses and each
+ *  my_listings item). Distinct from missing_details (PR #563): that one is
+ *  agent-facing prose guidance; this one is a fixed token set for machines.
+ *
+ *  - city: no location stored.
+ *  - shipping_tier: still the `unknown` default.
+ *  - parcel_size: the tier needs a box (unknown or parcel) and neither
+ *    explicit dimensions nor an accepted-shape `parcel_size_suggestion`
+ *    attribute names one. Locker/pickup/bulky listings need no box.
+ *
+ *  Non-active listings report nothing (not shippable yet), mirroring
+ *  missingListingDetails' posture. */
+export function missingShippingDetails(
+  item: Pick<ItemRow, "status" | "shipping_tier" | "location" | "dimensions_mm" | "attributes">,
+): string[] {
+  if (item.status !== "active") return [];
+  const missing: string[] = [];
+  if (!item.location?.trim()) missing.push("city");
+  if (item.shipping_tier === "unknown") missing.push("shipping_tier");
+  const suggestion = item.attributes?.parcel_size_suggestion;
+  const hasSize =
+    Boolean(item.dimensions_mm?.trim()) ||
+    (typeof suggestion === "string" && (PARCEL_SIZES as readonly string[]).includes(suggestion));
+  if (!hasSize && (item.shipping_tier === "unknown" || item.shipping_tier === "parcel")) {
+    missing.push("parcel_size");
+  }
+  return missing;
+}
+
 /** THI-112: listing_write event action — a status update to 'deleted' is the
  * delete path (listings are never row-deleted); everything else is an update. */
 function writeAction(status: string | undefined): "update" | "delete" {
