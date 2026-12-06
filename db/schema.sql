@@ -1183,3 +1183,180 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS chat_messages_seller_id_idx
   ON chat_messages (seller_id, id DESC);
+
+-- Inventory sync & auto-delist engine (THI-3122 spec §4; rollout PR 1 — dark:
+-- nothing reads or writes these tables until the engine PRs land behind
+-- SYNC_ENABLED=false and ops onboards the first shop). Expand-only: `items` is
+-- never ALTERed — availability is a side table with its own fail-closed state
+-- machine (live → verify → delisted → relisted), so the marketplace `status`
+-- enum and every MCP payload shape stay untouched. All guards are local-column
+-- and FK-consistent (the THI-3146 defect class — CHECKs contradicting FK
+-- reality — is regression-tested in tests/availability-schema.test.ts).
+
+-- Per-item availability state. Signal reasons: out_of_stock | qty_zero
+-- (tier 1), deleted_feed | sitemap_missing (tier 2), http_404 | http_410 |
+-- sold_out_marker | schema_oos (tier 3). One SIGNAL hides the item from all
+-- public/agent reads (verify); a second signal or the 72 h staleness TTL
+-- (verify_since) makes it delisted; an OK or reappearance relists. Rows only
+-- exist after the first check — no row means "never synced", not hidden.
+-- ERRORs (network/5xx/robots/blocked) never touch this table: a shop outage
+-- must not mass-delist a catalog (SIGNAL vs ERROR split, spec §3.1).
+CREATE TABLE IF NOT EXISTS item_availability (
+  item_id         UUID PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  status          TEXT NOT NULL DEFAULT 'live'
+                  CHECK (status IN ('live','verify','delisted')),
+  last_checked_at TIMESTAMPTZ,
+  verify_since    TIMESTAMPTZ,
+  signal_count    INT  NOT NULL DEFAULT 0 CHECK (signal_count BETWEEN 0 AND 2),
+  last_signal     TEXT CHECK (last_signal IN ('out_of_stock','qty_zero','deleted_feed',
+                    'sitemap_missing','http_404','http_410','sold_out_marker','schema_oos')),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Explicit state machine; illegal transitions are unrepresentable.
+  CHECK (status <> 'verify' OR verify_since IS NOT NULL),
+  CHECK (status <> 'verify' OR signal_count >= 1),
+  CHECK (status = 'live' OR signal_count >= 1),
+  CHECK (status <> 'delisted' OR signal_count = 2 OR last_signal IS NOT NULL), -- TTL path keeps its one signal
+  CHECK (signal_count = 0 OR last_signal IS NOT NULL)
+);
+-- TTL sweep scan: verify rows past their staleness deadline (spec §3.3 tick 1).
+CREATE INDEX IF NOT EXISTS item_availability_verify_ttl_idx
+  ON item_availability (verify_since) WHERE status = 'verify';
+
+-- Per-shop sync runtime state (due-queue + health). The tier/cadence/URL
+-- *config* stays in sellers.profile.shop.sync (JSONB, ops-written at
+-- onboarding — never seller-writable); this table is engine-owned scheduling
+-- state plus the config snapshot the health endpoint reads. jitter_bps is the
+-- per-shop stable ±20 % cadence offset drawn at row creation (randomized
+-- offsets without per-run clumping, spec §3.3). 'suspended' after
+-- SYNC_SUSPEND_AFTER_ERRORS consecutive errored runs (health-visible, no item
+-- state change); 'disabled' is ops' off switch.
+CREATE TABLE IF NOT EXISTS shop_sync_state (
+  seller_id          UUID PRIMARY KEY REFERENCES sellers(id) ON DELETE CASCADE,
+  tier               INT NOT NULL CHECK (tier IN (1,2,3)),
+  cadence_minutes    INT NOT NULL CHECK (cadence_minutes BETWEEN 30 AND 1440),
+  jitter_bps         INT NOT NULL DEFAULT 0 CHECK (jitter_bps BETWEEN -2000 AND 2000),
+  next_check_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  status             TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active','suspended','disabled')),
+  consecutive_errors INT NOT NULL DEFAULT 0,
+  last_success_at    TIMESTAMPTZ,
+  last_run_at        TIMESTAMPTZ,
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS shop_sync_state_due_idx
+  ON shop_sync_state (next_check_at) WHERE status = 'active';
+
+-- One row per shop run: the SLA + run-history record (per-shop ≤6 h tier 1 /
+-- ≤24 h tiers 2–3 targets; GET /api/admin/sync/health and the P2 report read
+-- these). outcome stays NULL while a run is in flight. details is fixed-shape
+-- engine bookkeeping (counts, truncated fetch outcomes) capped at 4 KB — never
+-- request data, never credential-bearing URLs (redacted at the source).
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seller_id     UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  tier          INT CHECK (tier IN (1,2,3)),
+  trigger       TEXT NOT NULL CHECK (trigger IN ('scheduled','click_404','manual')),
+  started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at   TIMESTAMPTZ,
+  outcome       TEXT CHECK (outcome IN ('ok','partial','error')),  -- NULL while running
+  items_checked INT NOT NULL DEFAULT 0,
+  signals       INT NOT NULL DEFAULT 0,
+  transitions   INT NOT NULL DEFAULT 0,
+  errors        INT NOT NULL DEFAULT 0,
+  details       JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS sync_runs_seller_started_idx
+  ON sync_runs (seller_id, started_at DESC);
+
+-- Transition audit log ("all transitions logged", spec done-when): one row per
+-- real transition (from ≠ to; OK no-ops and ERRORs are not transitions). The
+-- CHECKs encode the machine: delist must pass through verify (one signal hides,
+-- a second confirms), delisted can only return to live via reappearance or the
+-- admin manual_reset rollback, and reappearance/ttl/manual_reset cannot mint a
+-- verify row. ON DELETE SET NULL keeps history readable after an item, shop or
+-- run row is deleted (audit outlives the referenced row).
+CREATE TABLE IF NOT EXISTS availability_events (
+  id            BIGSERIAL PRIMARY KEY,
+  item_id       UUID REFERENCES items(id) ON DELETE SET NULL,
+  seller_id     UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  run_id        UUID REFERENCES sync_runs(id) ON DELETE SET NULL,
+  from_status   TEXT NOT NULL CHECK (from_status IN ('live','verify','delisted')),
+  to_status     TEXT NOT NULL CHECK (to_status IN ('live','verify','delisted')),
+  reason        TEXT NOT NULL CHECK (reason IN ('out_of_stock','qty_zero','deleted_feed',
+                  'sitemap_missing','http_404','http_410','sold_out_marker','schema_oos',
+                  'ttl_expired','reappearance','manual_reset')),
+  signal_detail JSONB NOT NULL DEFAULT '{}'::jsonb,  -- fixed shape (http status, feed name), ≤1 KB
+  ts            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (from_status <> to_status),
+  CHECK (to_status <> 'live'    OR reason IN ('reappearance','manual_reset')),
+  CHECK (to_status <> 'verify'  OR reason NOT IN ('reappearance','ttl_expired','manual_reset')),
+  CHECK (to_status <> 'delisted' OR reason <> 'reappearance'),
+  CHECK (from_status <> 'live' OR to_status <> 'delisted')  -- delist must pass through verify
+);
+CREATE INDEX IF NOT EXISTS availability_events_item_ts_idx ON availability_events (item_id, ts DESC);
+CREATE INDEX IF NOT EXISTS availability_events_seller_ts_idx ON availability_events (seller_id, ts DESC);
+-- Click-out tracking & attribution event store (spec THI-3117 v2 §3.3;
+-- rollout step 1 — dark table until the core-routes PR wires producers).
+-- One pseudonymous row per tracked event: query (a search via MCP tool or
+-- the web /browse; carries no item_id), impression (item-detail page
+-- render), click_out (successful /go/{itemId} redirect) and click_out_404
+-- (a /go click that failed closed). Privacy contract (docs/metrics.md):
+-- UUIDs, timestamps, counts and the fixed reason enum only — no IPs, no
+-- user agents, no query text, no free-form content (`details` is built from
+-- per-type fixed shapes in src/tracking-events.ts).
+-- Per-type state machine (explicit — illegal states rejected, not
+-- undefined; Security verdict THI-3146): query rows carry no item_id;
+-- impression and click_out rows must carry one; click_out_404 item_id is
+-- nullable — NULL for item_malformed_id/item_missing (the FK forces NULL:
+-- no items row exists or the input isn't a UUID), NOT NULL for
+-- item_not_live/no_external_url/external_url_invalid. A blanket
+-- `item_id IS NOT NULL` guard (spec v1) made the first two classes
+-- permanently unloggable. reason is the fixed enum on click_out_404 rows
+-- and NULL everywhere else (three-valued logic: `reason IN (...)` alone
+-- cannot reject NULL — NULL IN (...) is NULL and CHECK passes on NULL — so
+-- the 404-needs-reason side is an explicit IS NOT NULL guard; spec v2.1).
+-- query_id self-references the query row that produced the event (the
+-- emitter inserts the query row first and uses its id; read paths validate
+-- the type — a plain FK keeps the schema simple). The sync engine (P7)
+-- consumes click_out_404 via a documented watermark query (spec §3.5) to
+-- force availability re-checks; item_malformed_id/shop_not_onboarded are
+-- deliberately outside that contract (not availability signals).
+-- FK behavior (spec v2.1): item_id is ON DELETE CASCADE — event rows are
+-- attached data (repo convention: 'reviews are attached data, not
+-- archives'): a click/impression row for a hard-purged item has nothing
+-- left to attribute or re-check, CASCADE is the only behavior consistent
+-- with the impression/click_out NOT NULL guards (SET NULL fires the CHECK
+-- on the updated row → the DELETE itself fails) and with the existing
+-- sellers→items ON DELETE CASCADE (account deletion must not 500 on a
+-- RESTRICT), and it keeps the guards verbatim. Query rows and
+-- malformed/missing-id 404 rows carry no item_id and survive the purge.
+-- In product, items are never row-deleted except via that account-deletion
+-- cascade (moderation soft-deletes, src/routes.ts). seller_id keeps ON
+-- DELETE SET NULL (no guard touches it — seller rows unlink without
+-- losing their rows).
+CREATE TABLE IF NOT EXISTS tracking_events (
+  id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  type      TEXT NOT NULL CHECK (type IN ('query','impression','click_out','click_out_404')),
+  ts        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  item_id   UUID REFERENCES items(id) ON DELETE CASCADE,
+  seller_id UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  query_id  UUID REFERENCES tracking_events(id) ON DELETE SET NULL,
+  channel   TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web','mcp','api')),
+  reason    TEXT,                                -- click_out_404 only
+  details   JSONB NOT NULL DEFAULT '{}'::jsonb,
+  -- Note: `reason IN (...)` alone cannot reject NULL (three-valued logic —
+  -- NULL IN (...) is NULL and CHECK passes on NULL), so the 404-needs-reason
+  -- side is split into an explicit IS NOT NULL guard (spec v2.1).
+  CONSTRAINT tracking_events_reason_enum_check CHECK (type <> 'click_out_404' OR reason IN
+    ('item_malformed_id','item_missing','item_not_live',
+     'shop_not_onboarded','no_external_url','external_url_invalid')),
+  CONSTRAINT tracking_events_reason_required_check CHECK (type <> 'click_out_404' OR reason IS NOT NULL),
+  CONSTRAINT tracking_events_reason_null_check CHECK (type = 'click_out_404' OR reason IS NULL),
+  CONSTRAINT tracking_events_query_no_item_check CHECK (type <> 'query' OR item_id IS NULL),
+  CONSTRAINT tracking_events_click_item_check CHECK (type NOT IN ('impression','click_out') OR item_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS tracking_events_ts_idx        ON tracking_events (ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_type_ts_idx   ON tracking_events (type, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_seller_ts_idx ON tracking_events (seller_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_item_ts_idx   ON tracking_events (item_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_query_idx     ON tracking_events (query_id);

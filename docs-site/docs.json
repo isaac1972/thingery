@@ -68,6 +68,7 @@
         "group": "Guides",
         "pages": [
           "guides/selling",
+          "guides/referral",
           "guides/buying",
           "guides/import-cli",
           "guides/orders",

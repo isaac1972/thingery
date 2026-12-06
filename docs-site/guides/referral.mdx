@@ -1,0 +1,36 @@
+---
+title: "Referral deep links"
+description: "How shops send buyers from Thingery listings to their own product pages, and what the tracking records."
+---
+
+Thingery is the open item database and MCP server for AI agents to list, find, and trade second-hand goods. Shops that already run their own storefront can use Thingery listings as a discovery surface and keep the transaction on their own site: every listing can carry a **deep link** to the product page on the shop's domain, and `https://thingery.dev/go/{itemId}` redirects buyers to it.
+
+## How a listing becomes a referral
+
+1. **Onboarding (P1: ops-set).** Referral shops are onboarded by the Thingery ops team — there is no self-serve flow yet. Ops registers your shop origin with `npm run ops:onboard-shop -- <sellerId> https://shop.example "Shop Example"`. The url must be an **https origin only** (`https://host[:port]`, no path, no query). Presence of the shop profile is the opt-in; ask ops to remove it to opt out.
+2. **Per-item deep link.** Each listing carries its product-page url in the `external_url` attribute (set it via `create_listing`/`update_listing` attributes, or let the [import CLI](/guides/import-cli) map a `url` / `product url` / `link` feed column onto it automatically).
+3. **Click-out.** When a buyer opens `https://thingery.dev/go/{itemId}`, the server checks the item is live, resolves the deep link, and **302-redirects only if the link's parsed origin exactly equals your registered shop origin** (both parsed with the WHATWG URL parser — IDN/case tricks fail closed). Otherwise the click 404s and nothing is sent anywhere.
+
+<Note>
+Thingery never fetches your product page — `/go` only redirects. If the destination page is down, that is between the buyer and your shop.
+</Note>
+
+## Attribution parameters
+
+The redirect appends these query parameters to your product url (they win over same-named parameters already in the url; all other parameters are preserved):
+
+| Parameter | Value |
+|---|---|
+| `utm_source` | `thingery.dev` |
+| `utm_medium` | `referral` |
+| `utm_campaign` | your seller id (UUID) |
+| `item_id` | the Thingery listing id (UUID) |
+| `query_id` | the search/impression that surfaced the listing, when known (UUID) |
+
+`query_id` ties a click back to the search that produced it: browse searches and item-page impressions on thingery.dev create event rows and stamp the id onto links. Reads/writes of your analytics can join on it if you mirror the parameter.
+
+## What Thingery records
+
+Click-outs and failed clicks (with one of a few fixed failure reasons), search and impression events (counts and item UUIDs only). **No IPs, no user agents, no query text, no buyer identities** — see the [metrics notes](https://github.com/thingery/thingery/blob/main/docs/metrics.md) for the exact contract. Event volume is tiny and retention is long; seller-level referral reports are planned later.
+
+**Accepted residual:** if your own site exposes an open redirect, a crafted deep link could bounce through it — that url space belongs to the shop, and the origin check at Thingery's edge still held. This is the industry-standard affiliate posture.

@@ -8,6 +8,7 @@ import { resolveCategory } from "./categories.js";
 import { aliasResolutionNote, describeCategoryNote } from "./categories.js";
 import { buyerShippingCents, categoryChildren, getCategory, getItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, missingShippingDetails, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { AttributeValidationError, attributeShapeErrors, attributeIssues, type AttributeIssue } from "./attributes.js";
+import { shopOriginOf } from "./go-redirect.js";
 import { saveIntent, listIntents, updateIntentMute, deleteIntent, listMatches, IntentLimitError, IntentValidationError, type IntentRow } from "./intents.js";
 import { listNotificationsForAccount } from "./notify/queries.js";
 import { addItemImageBase64 } from "./images.js";
@@ -288,7 +289,43 @@ export function itemToPublic(item: ItemRow & { score?: number }) {
   // (get_item, search_items, my_listings, get_seller_summary listings,
   // my_matches) — the card-only predicate below fail-closes on a missing
   // country and would mislabel in-allowlist sellers on that surface.
-  const { id, title, price_cents, currency, seller_payout_ready, seller_stripe_country, embedding: _embedding, ...rest } = item;
+  const { id, title, price_cents, currency, seller_payout_ready, seller_stripe_country, embedding: _embedding,
+          // THI-3120: raw provenance aliases are destructured OUT of the rest
+          // spread — the sellers.profile JSONB itself (shop.sync config, and
+          // anything beyond name/url/badge) must never ride a payload; these
+          // three keys plus the availability pair are re-emitted canonically
+          // below, referral items only (spec §3.2 leak containment).
+          shop_name, shop_url, shop_badge_raw, availability_status, availability_checked_at,
+          ...rest } = item;
+  // THI-3120: provenance fields for referral items (ops-set profile.shop —
+  // shop_url is the required key, the same gate /go clicks through). Absent
+  // on first-party rows ⇒ payload byte-for-byte today's shape; existing
+  // agents see zero change. title is NOT suffixed here: agents compose
+  // provenance from seller_name (API evolution: extend, never mutate).
+  // seller_image_badge is explicit on every referral item — strict boolean
+  // rule per THI-3210 amendment A: shop_badge_raw === false ⇒ false (shop
+  // opted out); null/undefined/true ⇒ true. Never string-compared: the
+  // SQL alias decodes a real JSONB boolean (src/items.ts PROVENANCE_SELECT).
+  // seller_url is re-validated at emit time through the one shared parser
+  // (THI-3210 R1, same gate /go uses): a stored value that fails the
+  // origin contract drops the field — fail-closed, never emits a malformed
+  // origin even if a direct-DB write bypassed the ops script.
+  // availability fields appear only when the engine (P7) has actually
+  // checked — freshness is never fabricated; the checked timestamp is
+  // dropped rather than emitted unparseable.
+  const checkedAt = availability_checked_at ? new Date(availability_checked_at) : null;
+  const validatedOrigin = shop_url ? shopOriginOf(shop_url) : null;
+  const provenance = validatedOrigin
+    ? {
+        ...(shop_name ? { seller_name: shop_name } : {}),
+        seller_url: validatedOrigin,
+        seller_image_badge: shop_badge_raw !== false,
+        ...(availability_status ? { availability_status } : {}),
+        ...(checkedAt && !Number.isNaN(checkedAt.getTime())
+          ? { availability_last_checked: checkedAt.toISOString() }
+          : {}),
+      }
+    : {};
   const base = {
     ...rest,
     id,
@@ -300,6 +337,7 @@ export function itemToPublic(item: ItemRow & { score?: number }) {
     },
     // What create_order will charge: price plus shipping (0 for pickup).
     total_price_cents: price_cents + buyerShippingCents(item),
+    ...provenance,
   };
   // THI-1625 B-2 (card-only mode, thi1611 spec §B2): when the flag is on and
   // the row carries payout data, the orderability flags are driven by the

@@ -85,9 +85,16 @@ What is collected per tool call — and nothing else:
 dispatch line: timestamp, tool name (registered names only), credential kind,
 seller UUID-or-null. result line: timestamp, tool name, seller UUID-or-null,
 ok boolean, duration ms, plus at most one results count (search) or two
-booleans (created/visible). **Never collected:** tool arguments, search query
-text, item ids/titles/attributes, user content, IPs, tokens, error messages.
-`src/analytics.ts` reads payload fields by fixed name only and clamps them.
+booleans (created/visible). **Never collected in stdout:** tool arguments,
+search query text, item titles/attributes, user content, IPs, tokens, error
+messages. `src/analytics.ts` reads payload fields by fixed name only and
+clamps them.
+
+**One durable exception since THI-3117 (click-out tracking):** a successful
+`search_items` also writes a `query` event row to the durable
+`tracking_events` table (next section) storing the results count and up to
+50 matched item UUIDs (`matched_item_ids`). Stdout lines still never carry
+item ids; the durable event store is where matched item ids now persist.
 
 page_view line (THI-396): timestamp, public listing UUID, owner boolean,
 origin (`direct`/`internal`/`external`), optional external referrer **host
@@ -109,6 +116,32 @@ thingery-app`; entries survive recreations and the journal vacuums itself at
 The daily snapshot files store aggregate counts only (no identifiers).
 Retention of snapshots: manual/undefined — they are a handful of KB per day;
 clean up when stale.
+
+Availability-sync stores (THI-3122): `item_availability`, `shop_sync_state`,
+`sync_runs`, `availability_events` carry shop/item UUIDs, timestamps, tier
+numbers and HTTP/parse outcomes (counts, truncated fetch results) only —
+no buyer data, no IPs, no request content, no credential-bearing URLs
+(query strings are redacted at the source before anything is stored).
+`sync_runs.details` is fixed-shape engine bookkeeping capped at 4 KB;
+`availability_events.signal_detail` fixed-shape capped at 1 KB.
+### Durable event store: `tracking_events` (THI-3117)
+
+Pseudonymous event rows for the referral/attribution surface: `query` (a
+search via the MCP tool or the web /browse), `impression` (item-detail page
+render), `click_out` (successful `/go/{itemId}` redirect to the shop's
+product page) and `click_out_404` (a `/go` click that failed closed). Stored
+per event: UUIDs (event, item, seller, query), timestamps, the channel
+(`web`/`mcp`/`api`), small fixed-shape counts (`results`,
+`matched_item_ids` ≤ 50 on query events) and — for `click_out_404` only —
+one of six fixed reason values. **Never stored:** IPs, user agents, query
+text, item titles/attributes, request-supplied URLs, or any free-form
+content — `details` is built only from per-type fixed shapes in
+`src/tracking-events.ts` and schema CHECK guards make everything else
+unrepresentable. This table is the one durable store of matched item ids;
+the stdout privacy contract above is unchanged. Retention: kept indefinitely
+at P1 (volume tiny); revisit retention/partitioning when P2 seller reports
+need it. The sync engine (P7) consumes `click_out_404` rows via a documented
+watermark query to force availability re-checks (spec §3.5).
 
 ## Weekly MCP tool-call counter (KPI §11, THI-2043)
 
