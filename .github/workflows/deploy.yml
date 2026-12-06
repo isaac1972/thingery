@@ -36,7 +36,7 @@ jobs:
           # persisted in .git/config for any injected/lifecycle code to read.
           persist-credentials: false
       - name: Deploy over SSH
-        uses: appleboy/ssh-action@823bd89e131d8d508129f9443cad5855e9ba96f0 # v1.2.4, SHA-pinned (THI-224 F2)
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.4, SHA-pinned (THI-224 F2)
         with:
           host: ${{ vars.DEPLOY_HOST }}
           username: ${{ vars.DEPLOY_USER }}
