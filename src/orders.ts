@@ -236,6 +236,11 @@ export interface OrderRow {
    *  exposed through any public surface; the §9 `shipping` block is its only
    *  public projection. */
   label_quote: LabelQuoteSnapshot | null;
+  /** D3 buyer-protection fee (docs/specs/buyer-protection-fee.md): the single
+   *  extra charge line for card-native Stripe orders — stored ONCE at creation
+   *  (src/fees.ts computes; 0 = no fee: off_platform and pre-fee orders). Every
+   *  downstream charge-total read uses this stored value, never a recompute. */
+  buyer_protection_fee_cents: number;
   /** Order-time address verification (docs/specs/order-address-verification.md):
    *  the advisory delivery-check outcome, stored once at creation and never
    *  transition-set. NULL = not_checked (no key, pickup, provider error or

@@ -12,10 +12,18 @@ may change without a major version bump.
 
 ### Added
 
-- **Order messages have a private read position.** `list_order_messages`
-  returns `last_read` and takes `mark_read` (default `true`): reading the
-  first page marks the thread read for the caller's account. The other party
-  never sees it. The tool is no longer annotated read-only.
+- **Buyer protection fee on card orders.** Stripe
+  orders now charge buyers one extra "Buyer protection" line inside the same
+  Checkout charge: 2% × (item + shipping) + €0.40, rounded to the cent. It
+  funds the platform-borne Stripe costs (dispute fees, unreturned refund
+  processing fees) so the marketplace can keep covering the seller's
+  processing fees and full buyer refunds. Order payloads (`create_order`,
+  `get_order`, `my_orders`, chat) gain an additive
+  `buyer_protection_fee_cents` field, and `total_price_cents` now includes it
+  (it remains exactly "what the buyer pays"). The seller's payout is
+  unchanged — item + shipping, never touched by the fee. Off-platform orders
+  carry no fee. The constants live in one module (`src/fees.ts`); self-hosted
+  deployments without Stripe configured are unaffected.
 
 ### Fixed
 
