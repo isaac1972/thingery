@@ -1,9 +1,8 @@
 {
-  "active": false,
-  "until": null,
-  "reason": null,
-  "gatedPr": null,
-  "openedBy": null,
-  "openedAt": null,
-  "note": "Authorized merge-freeze window state (THI-2651; docs/merge-freeze.md). To OPEN an authorized window: set active=true with until (ISO 8601 UTC), reason, gatedPr (the PR allowed to land), openedBy, openedAt, then push directly to this unprotected state branch. To CLOSE: set active=false. The check reads this file read-only; an unparsable file fails checks fail-closed."
+  "active": true,
+  "until": "2026-12-06T06:45:00Z",
+  "reason": "landing PR #557 under the merge gate (docs: §6c -af + §6d retention, THI-3065); prevents a main-side merge racing the fresh review at head 5109c5a",
+  "gatedPr": 557,
+  "openedBy": "devops",
+  "openedAt": "2026-12-06T04:52:30Z"
 }
