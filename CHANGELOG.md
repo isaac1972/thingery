@@ -12,6 +12,16 @@ may change without a major version bump.
 
 ### Added
 
+- **Provenance fields on referral listings.** For shops onboarded as referral
+  sellers, `search_items` and `get_item` results now carry `seller_name`,
+  `seller_url` (the shop's https origin), `seller_image_badge` (always present
+  on referral listings; `false` when the shop opted out of image badges),
+  `availability_status` and `availability_last_checked` (present only after the
+  availability checker has actually looked — never fabricated). First-party
+  listings carry none of these fields; payloads are otherwise unchanged.
+  Shops are onboarded and can opt out of image badges via ops
+  (`onboard-shop [--no-badge]`).
+
 - **Referral deep links (`/go/{itemId}`).** Listings can carry an
   `external_url` attribute pointing at the seller's own product page; for
   onboarded shops, Thingery now serves `GET /go/{itemId}?query_id=…`, a
