@@ -549,6 +549,9 @@ function orderToPublic(order: {
   payment_deadline: Date | null; dispute_deadline: Date | null;
   status_changed_at: Date; created_at: Date; updated_at: Date; payment_url?: string | null;
   label_quote?: { amount_cents: number; currency: string; carrier: string; service: string } | null;
+  /** D3 stored fee (docs/specs/buyer-protection-fee.md); undefined on pre-fee
+   *  view rows → rendered as 0. Mirrors src/tools.ts orderToPublic. */
+  buyer_protection_fee_cents?: number | null;
   buyer_display_name?: string; seller_display_name?: string;
 }) {
   return {
@@ -558,6 +561,9 @@ function orderToPublic(order: {
     payment_mode: order.payment_mode,
     price_cents: order.price_cents,
     shipping_price_cents: order.shipping_price_cents,
+    // D3 stored fee (0 = none) — mirrors src/tools.ts; amounts live only in
+    // src/fees.ts.
+    buyer_protection_fee_cents: order.buyer_protection_fee_cents ?? 0,
     currency: order.currency,
     fulfillment: order.fulfillment,
     carrier: order.carrier,
@@ -577,7 +583,9 @@ function orderToPublic(order: {
     shipping: order.label_quote
       ? { mode: "label_quote" as const, amount_cents: order.label_quote.amount_cents, currency: order.label_quote.currency, carrier: order.label_quote.carrier, service: order.label_quote.service }
       : { mode: "flat" as const, amount_cents: order.shipping_price_cents, currency: order.currency },
-    total_price_cents: order.price_cents + order.shipping_price_cents + (order.label_quote?.amount_cents ?? 0),
+    total_price_cents:
+      order.price_cents + order.shipping_price_cents +
+      (order.label_quote?.amount_cents ?? 0) + (order.buyer_protection_fee_cents ?? 0),
   };
 }
 

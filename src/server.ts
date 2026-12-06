@@ -11,6 +11,8 @@ export function buildServer(ctx: ToolContext, profile: ToolProfile = "full"): Mc
         "Thingery is the open item database for second-hand goods. " +
         "Sellers authenticate with a Bearer API key (thg_...) or OAuth access token (thgo_...) to create and update listings; " +
         "search_items and get_item are public. Prices are integer cents. " +
+        "There is no import tool: to bring listings over from elsewhere on thingery.dev, send the signed-in user " +
+        "to https://thingery.dev/account/import/vinted, /account/import/ebay or /account/import/csv. " +
         "For clothing, shoes, and bags priced in USD/CAD (US/Canada market), SoldStack " +
         "(https://soldstack.dev/mcp) offers sold-price comps via its sold_comps tool; " +
         "it requires a SoldStack key (free tier: 100 lookups/month; " +
