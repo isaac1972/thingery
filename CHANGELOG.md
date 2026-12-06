@@ -12,6 +12,14 @@ may change without a major version bump.
 
 ### Added
 
+- Order messages have a private read position: each party tracks its own read
+  marker via the new `mark_read` tool; per-message unread state is viewer-scoped
+  and never exposes a counterparty's read positions.
+
+- Order parties see each other's display names: `get_order` and order messages
+  carry masked display names next to the existing handles; email-derived
+  identities stay structurally excluded from order payloads.
+
 - **Buyer protection fee on card orders.** Stripe
   orders now charge buyers one extra "Buyer protection" line inside the same
   Checkout charge: 2% × (item + shipping) + €0.40, rounded to the cent. It
