@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "source": {
+    "header_row": 4,
+    "decimal_comma": "auto",
+    "skip_zero_quantity": true
+  },
+  "defaults": {
+    "currency": "EUR",
+    "condition": "good",
+    "shipping_tier": "parcel",
+    "status": "active",
+    "category": "other"
+  },
+  "columns": {
+    "title": {
+      "from": "Titolo"
+    },
+    "description": {
+      "from": "Descrizione"
+    },
+    "category": {
+      "from": "Categoria"
+    },
+    "condition": {
+      "from": "Condizione",
+      "synonyms": {
+        "usato buone condizioni": "good"
+      }
+    },
+    "brand": {
+      "from": "Marca"
+    },
+    "price_cents": {
+      "from": "Prezzo (IVA incl.)",
+      "via": "money"
+    },
+    "weight_grams": {
+      "from": "Peso (kg)",
+      "via": "weight_kg"
+    },
+    "external_sku": {
+      "from": "Cod. Art."
+    },
+    "images": {
+      "from": "Foto",
+      "via": "images"
+    },
+    "quantity": {
+      "from": "Quantità",
+      "via": "quantity"
+    },
+    "attributes": {
+      "model": {
+        "from": "Cod. Art.",
+        "type": "string"
+      }
+    }
+  }
+}
