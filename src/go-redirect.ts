@@ -73,9 +73,12 @@ export function goRateLimit(req: Request, res: Response, next: NextFunction): vo
 }
 
 /** Parse and validate the shop's registered origin. `profile.shop.url` is
- *  ORIGIN-ONLY by contract (write-time validated at PR 4); click-time stays
- *  the real gate, so a malformed registered origin fails closed here. */
-function shopOriginOf(shopUrl: string): string | null {
+ *  ORIGIN-ONLY by contract; this is BOTH the write-time validator used by the
+ *  ops onboarding tooling (scripts/onboard-shop.ts) and the click-time gate
+ *  here — one shape, one parser, fail-closed on both ends. Click-time
+ *  validation stays the real gate: a malformed registered origin fails
+ *  closed here. Returns the WHATWG-normalized origin, or null. */
+export function shopOriginOf(shopUrl: string): string | null {
   if (typeof shopUrl !== "string" || shopUrl.length === 0 || shopUrl.length > 2048) return null;
   try {
     const parsed = new URL(shopUrl);

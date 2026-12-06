@@ -26,6 +26,7 @@ Sourcing policy: **consented feeds only.** Import files you own or are allowed t
 
     - `title` and `price_cents` (with `via: "money"`) are required.
     - `external_sku` is the re-sync key. Without it every sync re-creates rows instead of updating them.
+    - Columns named `url` / `product url` / `link` auto-map to `attributes.external_url` — the referral deep link to your product page (see [referral deep links](/guides/referral)). Non-https values are warned in the dry-run; the server only redirects to https links on your registered shop origin.
   </Step>
   <Step title="Dry-run">
     ```bash
