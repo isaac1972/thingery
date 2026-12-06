@@ -21,6 +21,7 @@
 
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { cmdInit, cmdDryRun, cmdSync, loadMappingFile, DEFAULT_SERVER, EXIT_OK, EXIT_USAGE, syncOptionsFromFlags } from "./run.js";
 import type { MappingFile } from "./mapping.js";
 
@@ -66,7 +67,8 @@ Sourcing policy: consented feeds only. Ingest files you own or are allowed
 to use; never scrape third-party marketplaces (they forbid it and it poisons
 data quality).
 
-Exit codes: 0 ok · 1 row/action failures · 2 usage/config · 3 auth/network.`;
+Exit codes: 0 ok · 1 row/action failures · 2 usage/config · 3 auth/network ·
+  4 run finished but --report-json could not be written (fix the path).`;
 
 function version(): string {
   // The CLI lives one directory deeper than the server bin (src/import-cli/,
@@ -136,8 +138,8 @@ function flagNumber(flags: Map<string, string | boolean>, name: string): number 
   return n;
 }
 
-async function main(): Promise<number> {
-  const parsed = parseArgs(process.argv.slice(2));
+export async function runMain(argv: string[]): Promise<number> {
+  const parsed = parseArgs(argv);
   if (parsed === undefined) {
     console.error("Bad arguments — see `thingery-import --help`.");
     return EXIT_USAGE;
@@ -193,22 +195,24 @@ async function main(): Promise<number> {
         console.error("sync --apply needs a seller API key: pass --key thg_..., --key-file <path> or set THINGERY_API_KEY.");
         return EXIT_USAGE;
       }
-      const delayMs = flagNumber(parsed.flags, "delay-ms");
-      const limit = flagNumber(parsed.flags, "limit");
-      const quiet = parsed.flags.get("quiet") === true;
+      // THI-3064 F1: dry-run goes through the SAME syncOptionsFromFlags
+      // builder as sync — this inline object was the last surviving
+      // parsed-but-unwired flag site: it dropped reportJsonPath while --help
+      // documented it, so `dry-run --report-json p` silently wrote nothing
+      // (same defect class PR #556 fixed for sync). One builder, both
+      // branches; new shared flags belong in the builder, never inline.
+      const options = syncOptionsFromFlags(parsed.flags, file, serverUrl, mappingPath, apiKey);
       if (command === "dry-run") {
-        return await cmdDryRun({ file, mappingPath, serverUrl, apiKey, limit, quiet, delayMs }, loaded.mapping);
+        return await cmdDryRun(options, loaded.mapping);
       }
-      const apply = parsed.flags.get("apply") === true;
-      const delistMissing = parsed.flags.get("delist-missing") === true;
-      if (apply && delistMissing && parsed.flags.get("yes") !== true && process.stdin.isTTY) {
+      if (options.apply && options.delistMissing && !options.yes && process.stdin.isTTY) {
         console.error(
           "--delist-missing will set status=deleted for every known SKU that is not in this export.\n" +
             "Re-run with --yes if that is intended (or preview first without --apply).",
         );
         return EXIT_USAGE;
       }
-      return await cmdSync(syncOptionsFromFlags(parsed.flags, file, serverUrl, mappingPath, apiKey), loaded.mapping);
+      return await cmdSync(options, loaded.mapping);
     }
 
     console.error(`Unknown command '${command}' — see --help.`);
@@ -219,5 +223,10 @@ async function main(): Promise<number> {
   }
 }
 
-const code = await main();
-process.exit(code);
+// Execute only when invoked as the bin (tsx src/import-cli/main.ts or the
+// compiled dist/import-cli/main.js); importing the module (tests call
+// runMain directly) must not run the CLI or process.exit the host.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const code = await runMain(process.argv.slice(2));
+  process.exit(code);
+}
