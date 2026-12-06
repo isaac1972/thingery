@@ -33,6 +33,7 @@ import type { Request } from "express";
 import type { z } from "zod";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { ParsedToolArgs, ToolContext, ToolRegistrar, ToolRegistrationConfig } from "./tools.js";
+import { buildQueryDetails, trackEvent } from "./tracking-events.js";
 
 /** Minimal shape of a tool-handler result (the `ok`/`err` helpers in tools.ts). */
 export interface ToolHandlerResult {
@@ -140,10 +141,42 @@ export function withToolResultLogging(server: RegisterToolTarget, ctx: ToolConte
           // `result` stays undefined on throw → ok:false. finally (not catch):
           // the rejection propagates unchanged to the SDK's own error path.
           logToolResult(name, ctx.seller?.id ?? null, result, Date.now() - startedAt);
+          // THI-3117 (spec §3.4): successful search_items calls also emit one
+          // durable `query` row in tracking_events (channel 'mcp') — the P1
+          // query-attribution foundation. Fire-and-forget and self-contained:
+          // never awaited here (zero added tool latency; the emitter races a
+          // 1 s insert timeout internally), and a failure must not disturb the
+          // tool result. Privacy: only the results COUNT and matched item
+          // UUIDs are stored — never the query text (docs/metrics.md,
+          // amended in THI-3117 PR 1). The stdout tool_result contract above
+          // is unchanged; the durable event rides the new table only.
+          if (name === "search_items" && result !== undefined && result.isError !== true) {
+            emitQueryEventFromSearchPayload(result);
+          }
         }
       });
     },
   };
+}
+
+/** THI-3117 §3.4: derive one fixed-shape query event from a successful
+ *  search_items payload. Fixed-name reads (`count`, `results[].id`), clamped
+ *  by the emitter (≤ MAX_MATCHED_IDS UUIDs). Never logs args or query text. */
+function emitQueryEventFromSearchPayload(result: ToolHandlerResult): void {
+  try {
+    const payload = payloadOf(result);
+    if (!payload) return;
+    const rawIds = Array.isArray(payload.results)
+      ? (payload.results as Array<Record<string, unknown>>).map((r) => r?.id)
+      : [];
+    void trackEvent({
+      type: "query",
+      channel: "mcp",
+      details: buildQueryDetails(metricNumber(payload.count) ?? rawIds.length, rawIds),
+    });
+  } catch {
+    // Swallow: best-effort by design (same discipline as logToolResult).
+  }
 }
 
 // ---------------------------------------------------------------------------
