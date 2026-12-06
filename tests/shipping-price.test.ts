@@ -554,7 +554,8 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
       checkout: { sessions: { create: async (p: Stripe.Checkout.SessionCreateParams) => { session = p; return { id: "cs_ship", url: "https://pay.test/ship" }; } } },
       paymentIntents: {
         retrieve: async () => ({
-          latest_charge: { id: "ch_1", status: "succeeded", amount: 12700, currency: "eur", balance_transaction: { amount: 12700, currency: "eur", fee: 216 } },
+          // The mint now presents item + shipping + stored fee (2% × 12700 + 40 = 294).
+          latest_charge: { id: "ch_1", status: "succeeded", amount: 12994, currency: "eur", balance_transaction: { amount: 12994, currency: "eur", fee: 216 } },
         }),
       },
       transfers: { create: async (p: { amount: number }) => { transferred = p.amount; return { id: "tr_ship" }; } },
@@ -565,8 +566,8 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
     const item = await list();
     const ordered = await callTool(buyerTools, "create_order", { item_id: item.id, shipping_address: address });
     expect(ordered.body.payment_url).toBe("https://pay.test/ship");
-    expect(ordered.body.order).toMatchObject({ payment_mode: "stripe", shipping_price_cents: 700, total_price_cents: 12700 });
-    expect(session!.line_items!.map((line) => line.price_data!.unit_amount)).toEqual([12000, 700]);
+    expect(ordered.body.order).toMatchObject({ payment_mode: "stripe", shipping_price_cents: 700, buyer_protection_fee_cents: 294, total_price_cents: 12994 });
+    expect(session!.line_items!.map((line) => line.price_data!.unit_amount)).toEqual([12000, 700, 294]);
 
     // The seller raises shipping after the buyer ordered: money still follows the snapshot.
     await callTool(sellerTools, "update_listing", { id: item.id, shipping_price_cents: 1500 });
@@ -576,10 +577,10 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
 
     const snapshot = (await db.query("SELECT * FROM orders WHERE id = $1", [orderId])).rows[0];
     await createTransferForOrder(snapshot, "acct_x", client);
-    expect(transferred).toBe(12700); // full gross — the platform covers the fee (THI-2130)
+    expect(transferred).toBe(12700); // full gross — R1: the fee never touches seller net (THI-2130)
 
     await cancelOrder(orderId, buyerId, "changed mind");
-    expect(refunded).toBe(12700);
+    expect(refunded).toBe(12994); // full charge back — fee line included
   });
 
   it("B1 regression (THI-1013): free item + bought label — cancel settles the zero remainder without a Stripe refund", async () => {
@@ -606,12 +607,16 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
     // Free listing in the quote-mode shape: price 0, flat shipping stored 0 —
     // the buyer's charge is the label line only (snapshot the label purchase
     // onto the row below, as the §5 flow leaves it after buying the label).
+    // The row keeps buyer_protection_fee_cents = 0 (explicit here): post-D3 a
+    // minted zero-base order would carry the €0.40 floor, so the zero-
+    // remainder branch this regression guards is exactly the pre-fee
+    // population — label line == whole charge → remainder 0 → no refund call.
     const item = await list({ price_cents: 0, shipping_price_cents: 0 });
     const ordered = await callTool(buyerTools, "create_order", { item_id: item.id, shipping_address: address });
     expect(ordered.body.order).toMatchObject({ payment_mode: "stripe" });
     const orderId = ordered.body.order.id as string;
     await db.query(
-      `UPDATE orders SET status = 'sold', payment_intent_id = 'pi_b1', status_changed_at = now(),
+      `UPDATE orders SET status = 'sold', payment_intent_id = 'pi_b1', status_changed_at = now(), buyer_protection_fee_cents = 0,
          label_quote = '{"amount_cents":733}', label_purchase = '{"shipment_id":"shp_1"}' WHERE id = $1`,
       [orderId],
     );

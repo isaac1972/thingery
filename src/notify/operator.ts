@@ -50,6 +50,12 @@ export type OperatorAlertKind =
   | "holding_override"
   | "sweep_payout_error"
   | "balance_sweep_backlog"
+  // THI-2913 C1a (Security THI-2921): a sweep refund (rules 2/3/2b) that
+  // succeeded but lost the transition CAS to a delivered/in_transit winner —
+  // the buyer is already refunded while the order can still reach payout;
+  // the refund_id was persisted and the payout guard (C1b) holds. Operator
+  // reconciles the raced order (refund + undeliverable-order resolution).
+  | "refund_race_orphan"
   // THI-2294 seller-balance SB-2 (spec rev 6 §S1): account.updated-derived
   // payout-security alerts. Refs (→ dedupe_key `opalert:{ref}`):
   //   payout_requirements        requirements:{account_id}:{deadline-or-items-hash}
