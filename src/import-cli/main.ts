@@ -21,7 +21,7 @@
 
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { cmdInit, cmdDryRun, cmdSync, loadMappingFile, DEFAULT_SERVER, EXIT_OK, EXIT_USAGE } from "./run.js";
+import { cmdInit, cmdDryRun, cmdSync, loadMappingFile, DEFAULT_SERVER, EXIT_OK, EXIT_USAGE, syncOptionsFromFlags } from "./run.js";
 import type { MappingFile } from "./mapping.js";
 
 const HELP = `thingery-import — push a shop's existing inventory (CSV/XLSX) into Thingery listings.
@@ -208,23 +208,7 @@ async function main(): Promise<number> {
         );
         return EXIT_USAGE;
       }
-      return await cmdSync(
-        {
-          file,
-          mappingPath,
-          serverUrl,
-          apiKey,
-          limit,
-          quiet,
-          delayMs,
-          apply,
-          yes: parsed.flags.get("yes") === true,
-          requireSku: parsed.flags.get("require-sku") === true,
-          delistMissing,
-          statePath: flagString(parsed.flags, "state"),
-        },
-        loaded.mapping,
-      );
+      return await cmdSync(syncOptionsFromFlags(parsed.flags, file, serverUrl, mappingPath, apiKey), loaded.mapping);
     }
 
     console.error(`Unknown command '${command}' — see --help.`);
