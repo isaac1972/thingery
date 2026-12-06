@@ -12,6 +12,20 @@ may change without a major version bump.
 
 ### Added
 
+- **Referral deep links (`/go/{itemId}`).** Listings can carry an
+  `external_url` attribute pointing at the seller's own product page; for
+  onboarded shops, Thingery now serves `GET /go/{itemId}?query_id=…`, a
+  302 to that page with attribution parameters appended
+  (`utm_source=thingery.dev`, `utm_medium=referral`, `utm_campaign`,
+  `item_id`, `query_id`). Redirects are fail-closed: the item must be live,
+  the shop must be onboarded (ops-set in P1), and the link's parsed origin
+  must exactly equal the shop's registered https origin. The import CLI
+  auto-maps `url` / `product url` / `link` feed columns onto
+  `attributes.external_url` and warns on non-https values. Attribution data
+  is referral-quality only; every event respects the privacy contract
+  (UUIDs, counts, fixed reasons — never IPs, user agents or query text).
+  See the [referral guide](https://docs.thingery.dev/guides/referral).
+
 - Order messages have a private read position: each party tracks its own read
   marker via the new `mark_read` tool; per-message unread state is viewer-scoped
   and never exposes a counterparty's read positions.
