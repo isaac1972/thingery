@@ -16,6 +16,8 @@ import {
   orderMessageLimiter,
   sendOrderMessage,
 } from "../src/order-messages.js";
+import { MASKED_DISPLAY_NAME } from "../src/display-names.js";
+import { getOrderView } from "../src/order-flow.js";
 import { TERMINAL_STATUSES } from "../src/orders.js";
 import { RateLimiter } from "../src/rate-limit.js";
 
@@ -361,6 +363,42 @@ describe.skipIf(!available)("order messages (DB)", () => {
 
       await expect(read(orderId, ids.outsiderId)).rejects.toMatchObject({ code: "not_found" });
       expect(await markers(orderId)).toEqual([]);
+    });
+  });
+
+  describe("sender names", () => {
+    it("carries a chosen name on send and list, and no email", async () => {
+      const orderId = await seedOrder();
+      await db.query("UPDATE sellers SET display_name = 'Marta' WHERE id = $1", [ids.sellerId]);
+      const sent = await sendOrderMessage({ orderId, senderAccountId: ids.sellerId, body: "hi" }, unlimited());
+      const { messages } = await listOrderMessages({ orderId, viewerAccountId: ids.buyerId });
+
+      for (const message of [sent, messages[0]]) {
+        expect(message.sender_display_name).toBe("Marta");
+        expect(Object.keys(message).sort()).toEqual(
+          ["body", "created_at", "id", "sender_display_name", "sender_id", "sender_role"],
+        );
+      }
+    });
+
+    it("masks a name that signup derived from the email, for both parties and their messages", async () => {
+      // The seeded accounts are named after their email local part.
+      const orderId = await seedOrder();
+      const sent = await sendOrderMessage({ orderId, senderAccountId: ids.buyerId, body: "hi" }, unlimited());
+      const { messages } = await listOrderMessages({ orderId, viewerAccountId: ids.sellerId });
+      const view = await getOrderView(orderId, ids.sellerId);
+
+      expect(sent.sender_display_name).toBe(MASKED_DISPLAY_NAME);
+      expect(messages[0].sender_display_name).toBe(MASKED_DISPLAY_NAME);
+      expect(view).toMatchObject({ buyer_display_name: MASKED_DISPLAY_NAME, seller_display_name: MASKED_DISPLAY_NAME });
+      expect(Object.keys(view!).filter((key) => /email|_name$/.test(key) && !/display_name$/.test(key))).toEqual([]);
+    });
+
+    it("passes a chosen name through on the order view", async () => {
+      const orderId = await seedOrder();
+      await db.query("UPDATE sellers SET display_name = 'Marta' WHERE id = $1", [ids.sellerId]);
+
+      expect((await getOrderView(orderId, ids.buyerId))?.seller_display_name).toBe("Marta");
     });
   });
 });

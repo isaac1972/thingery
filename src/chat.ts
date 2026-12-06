@@ -552,6 +552,7 @@ function orderToPublic(order: {
   /** D3 stored fee (docs/specs/buyer-protection-fee.md); undefined on pre-fee
    *  view rows → rendered as 0. Mirrors src/tools.ts orderToPublic. */
   buyer_protection_fee_cents?: number | null;
+  buyer_display_name?: string; seller_display_name?: string;
 }) {
   return {
     id: order.id,
@@ -575,6 +576,8 @@ function orderToPublic(order: {
     updated_at: order.updated_at,
     item_title: order.item_title,
     payment_url: order.payment_url,
+    buyer_display_name: order.buyer_display_name,
+    seller_display_name: order.seller_display_name,
     // §9: the label quote's only public projection — mode + amount, never
     // the snapshot's origin/destination addresses (party PII).
     shipping: order.label_quote

@@ -415,6 +415,7 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
   /** D3 stored fee (docs/specs/buyer-protection-fee.md); undefined on chat/
    *  get_order view rows that predate it → rendered as 0. */
   buyer_protection_fee_cents?: number | null;
+  buyer_display_name?: string; seller_display_name?: string;
 }) {
   // Explicit allowlist: a new orders column stays private until it is added
   // here on purpose. item_title and payment_url exist only on OrderView rows;
@@ -446,6 +447,8 @@ function orderToPublic(order: Parameters<typeof getOrderView>[0] extends never ?
     updated_at: order.updated_at,
     item_title: order.item_title,
     payment_url: order.payment_url,
+    buyer_display_name: order.buyer_display_name,
+    seller_display_name: order.seller_display_name,
     shipping: order.label_quote
       ? {
           mode: "label_quote" as const,
@@ -2090,6 +2093,7 @@ export function registerTools(
       },
       description: "Fetch one of your buy/sell orders (as buyer or seller): status, price breakdown, " +
         "tracking, deadlines. Requires authentication; only order parties can see it. " +
+        "Includes buyer_display_name and seller_display_name: names only, never contact details. " +
         "The seller of a shipped order also gets shipping_address while the order is sold or " +
         "label_issued, and on off_platform orders only after the buyer agreed through " +
         "share_shipping_address; it is omitted for buyers and in every other state. While a sold order " +
