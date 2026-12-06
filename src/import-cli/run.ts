@@ -50,6 +50,52 @@ export interface SyncOptions extends CommonOptions {
   statePath?: string;
 }
 
+/**
+ * argv flags → the sync/dry-run options object. One builder so the flag
+ * wiring is unit-testable: THI-822 live-fire found `--report-json` parsed
+ * in main.ts but never passed to cmdSync — the machine-readable report the
+ * cron contract (docs-site import-cli guide) promises was silently never
+ * written, and scheduled-run runners lost their scoping input. Keep new
+ * sync flags in THIS builder, not in main's inline object.
+ */
+export function syncOptionsFromFlags(
+  flags: Map<string, string | boolean>,
+  file: string,
+  serverUrl: string,
+  mappingPath?: string,
+  apiKey?: string,
+): SyncOptions {
+  const num = (name: string): number | undefined => {
+    const raw = flags.get(name);
+    if (raw === undefined || typeof raw === "boolean") return undefined;
+    const n = Number.parseInt(raw, 10);
+    // main's try/catch turns this into the EXIT_USAGE path (same contract as
+    // the former inline flagNumber call: bad values fail loudly, not silently)
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`--${name} wants a positive integer, got '${raw}'`);
+    return n;
+  };
+  const str = (name: string): string | undefined => {
+    const v = flags.get(name);
+    return typeof v === "string" ? v : undefined;
+  };
+  const bool = (name: string): boolean => flags.get(name) === true;
+  return {
+    file,
+    serverUrl,
+    mappingPath,
+    apiKey,
+    limit: num("limit"),
+    quiet: bool("quiet"),
+    delayMs: num("delay-ms"),
+    apply: bool("apply"),
+    yes: bool("yes"),
+    requireSku: bool("require-sku"),
+    delistMissing: bool("delist-missing"),
+    statePath: str("state"),
+    reportJsonPath: str("report-json"),
+  };
+}
+
 export const EXIT_OK = 0;
 export const EXIT_ROWS_FAILED = 1;
 export const EXIT_USAGE = 2;
