@@ -28,6 +28,7 @@ import {
   renderSellerPayoutPaid,
   renderOrderEmail,
   renderDigest,
+  renderSellerReport,
   renderEmailVerification,
 } from "../src/notify/templates.js";
 
@@ -246,6 +247,12 @@ describe("order email templates (THI-763 PR 2)", () => {
         items: [{ eventType: "e", itemTitle: "Pen", url: "https://thingery.dev/item/1" }],
         unsubscribeUrl: "https://thingery.dev/unsubscribe",
       }),
+      renderSellerReport({
+        week: "2026-W50",
+        reportHtml: '<table role="presentation" style="width:100%"><tr><td style="font-size:14px">Q</td></tr></table>',
+        textLines: ["Click-outs: 12"],
+        dashboardUrl: "https://thingery.dev/account/reports",
+      }),
     ];
     for (const { html } of emails) {
       for (const tag of html.match(/<[a-z][^>]*>/g) ?? []) {
@@ -254,6 +261,45 @@ describe("order email templates (THI-763 PR 2)", () => {
         expect(tag).toMatch(/^<[a-z0-9]+(\s+[a-z:-]+="[^"]*")*\s*\/?>$/);
       }
     }
+  });
+
+  it("seller report (THI-3119): fragment passes through verbatim, brand canvas around it, text twin readable", () => {
+    const fragment = '<p style="color:#14151A">Report body &amp; numbers — <b>12</b></p>';
+    const { subject, text, html } = renderSellerReport({
+      week: "2026-W50",
+      reportHtml: fragment,
+      textLines: ["Queries matched: 34", "Click-outs: 12"],
+      dashboardUrl: "https://thingery.dev/account/reports",
+    });
+    expect(subject).toContain("2026-W50");
+    // Trusted slot: the job's fragment lands unescaped (it IS our markup).
+    expect(html).toContain(fragment);
+    // Brand canvas still applied around it.
+    expect(html).toContain("Weekly report");
+    expect(html).toContain("Open your dashboard");
+    expect(html).toContain('href="https://thingery.dev/account/reports"');
+    // Plain-text twin carries the same numbers, never an empty shell.
+    expect(text).toContain("Queries matched: 34");
+    expect(text).toContain("Full report: https://thingery.dev/account/reports");
+    expect(text).toContain(CANONICAL);
+  });
+
+  it("seller report via registry (ops.seller_report.v1): payload contract, validation errors dead-letter", () => {
+    const payload = {
+      week: "2026-W50",
+      report_html: "<p style=\"color:#14151A\">body</p>",
+      text_lines: ["Click-outs: 12"],
+      dashboard_url: "https://thingery.dev/account/reports",
+    };
+    const viaRegistry = renderOrderEmail("ops.seller_report.v1", payload, BASE);
+    expect(viaRegistry.html).toContain("body");
+    expect(viaRegistry.subject).toContain("2026-W50");
+    // Missing fragment → validation error (outbox sweep dead-letters), never a blank email.
+    expect(() => renderOrderEmail("ops.seller_report.v1", { week: "w" }, BASE)).toThrow();
+    // Oversized fragment rejected before it reaches the provider.
+    expect(() =>
+      renderOrderEmail("ops.seller_report.v1", { ...payload, report_html: "x".repeat(513 * 1024) }, BASE),
+    ).toThrow();
   });
 
   it("declares its own dark mode and leaves ink text on yellow", () => {
