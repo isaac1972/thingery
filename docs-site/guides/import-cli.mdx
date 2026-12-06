@@ -52,7 +52,7 @@ THINGERY_API_KEY=thg_... thingery-import sync export.csv --mapping thingery-impo
 - `--delist-missing` also sets `status: deleted` for SKUs that left the export (it asks for confirmation unless `--yes`).
 - The re-sync state lives in `thingery-import.state.json` next to the mapping; keep both together.
 - `--report-json` writes a machine-readable report for alerting.
-- Exit codes: `0` ok · `1` row/action failures · `2` usage/config · `3` auth/network.
+- Exit codes: `0` ok · `1` row/action failures · `2` usage/config · `3` auth/network · `4` report write failed (run completed; `--report-json` not written).
 
 ### Scheduled runs (cron)
 
