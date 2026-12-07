@@ -1,4 +1,5 @@
 import { pool, CREATE_ITEM_STATUSES, type ItemRow } from "./db.js";
+import { envValue } from "./config.js";
 import { categoryFilterNames, resolveCategory } from "./categories.js";
 import { embedText, itemEmbeddingText } from "./embed.js";
 import { evaluateListingForIntents } from "./intents.js";
@@ -75,6 +76,37 @@ export const NEW_SELLER_RAMP_DAYS = 7;
 export const NEW_SELLER_MAX_LISTING_CREATES_PER_DAY = 10;
 export const NEW_SELLER_MAX_ACTIVE_LISTINGS = 20;
 
+// Deployment-configurable active-listing cap default (THI-3342 PR 1). An
+// ops-config channel for deployments that must run a tighter default than
+// the module constant above. Deliberately generic vocabulary — this is a
+// listing-cap knob, not tied to any deployment's commercial model (each
+// deployment keeps its own reasons ops-side). Unset ⇒ MAX_ACTIVE_LISTINGS
+// _PER_SELLER: today's behavior, so self-hosters and registry installs see
+// no change. Parsed as digits, clamped to [1, MAX_ACTIVE_LISTINGS_PER_SELLER]:
+// a default below 1 would freeze every seller platform-wide (config self-DoS
+// — the floor is 1; per-seller freezes use the profile key below, where 0 is
+// meaningful), above the constant cannot widen the hard ceiling. Malformed
+// values fall back to the constant, never to 0.
+export function activeItemCapDefault(): number {
+  const raw = envValue("SELLER_ACTIVE_ITEM_CAP");
+  if (raw === undefined) return MAX_ACTIVE_LISTINGS_PER_SELLER;
+  if (!/^\d+$/.test(raw)) return MAX_ACTIVE_LISTINGS_PER_SELLER;
+  return Math.min(MAX_ACTIVE_LISTINGS_PER_SELLER, Math.max(1, Number(raw)));
+}
+
+/** Parse a stored per-seller override, `sellers.profile`
+ *  `.limits.active_item_cap` (ops-written JSONB; the established ops config
+ *  channel). Strict contract: digits only, clamped to
+ *  [0, MAX_ACTIVE_LISTINGS_PER_SELLER]; null/undefined or anything else →
+ *  null = "no override" (the env default applies). 0 is meaningful here —
+ *  an ops-set freeze of this one seller — unlike the env default, whose
+ *  floor is 1. The override can tighten but never widen the cap: the caller
+ *  takes min(ramp ceiling, this ?? env default). */
+export function parseProfileActiveCap(value: string | null | undefined): number | null {
+  if (value === null || value === undefined || !/^\d+$/.test(value)) return null;
+  return Math.min(MAX_ACTIVE_LISTINGS_PER_SELLER, Number(value));
+}
+
 /** Thrown by createItem when the seller is over either cap. `code`
  *  is the MCP error code create_listing reports — `rate_limited`, the
  *  documented choice (THI-113): the rejection is quota-shaped, and agents
@@ -92,7 +124,11 @@ export class ListingLimitError extends Error {
           `${NEW_SELLER_MAX_ACTIVE_LISTINGS} active during your first ${NEW_SELLER_RAMP_DAYS} days). ` +
           `Full limits unlock automatically after ${NEW_SELLER_RAMP_DAYS} days.`
         : `Listing limit reached (max ${MAX_LISTING_CREATES_PER_SELLER_PER_DAY} creates/day, ` +
-          `${MAX_ACTIVE_LISTINGS_PER_SELLER} active). Contact support if you need more.`,
+          // The active number is the deployment's effective default (env may
+          // tighten it; THI-3342 PR 1) — the message must not claim a cap the
+          // seller was not held to. Unset env ⇒ the module constant, string
+          // identical to the pre-env message.
+          `${activeItemCapDefault()} active). Contact support if you need more.`,
     );
     this.name = "ListingLimitError";
     this.limit = limit;
@@ -207,10 +243,13 @@ export async function listingQuota(sellerId: string): Promise<ListingQuota> {
     creates_24h: string;
     active: string;
     seller_created_at: Date | null;
+    profile_active_cap: string | null;
   }>(
     `SELECT COUNT(*) FILTER (WHERE created_at > now() - interval '24 hours') AS creates_24h,
             COUNT(*) FILTER (WHERE status = 'active') AS active,
-            (SELECT created_at FROM sellers WHERE id = $1) AS seller_created_at
+            (SELECT created_at FROM sellers WHERE id = $1) AS seller_created_at,
+            (SELECT profile->'limits'->>'active_item_cap' FROM sellers WHERE id = $1)
+              AS profile_active_cap
      FROM items WHERE seller_id = $1`,
     [sellerId],
   );
@@ -224,7 +263,15 @@ export async function listingQuota(sellerId: string): Promise<ListingQuota> {
   const sellerAgeMs = createdAt ? Date.now() - createdAt.getTime() : Number.NaN;
   const ramped = !(sellerAgeMs >= rampMs);
   const dailyLimit = ramped ? NEW_SELLER_MAX_LISTING_CREATES_PER_DAY : MAX_LISTING_CREATES_PER_SELLER_PER_DAY;
-  const activeLimit = ramped ? NEW_SELLER_MAX_ACTIVE_LISTINGS : MAX_ACTIVE_LISTINGS_PER_SELLER;
+  // THI-3342 PR 1: effective active limit = min(ramp ceiling, per-seller
+  // profile override ?? env-configurable default). The ramp and the module
+  // constant stay the un-exceedable ceilings — no profile value, and no env
+  // value, can lift the limit above them. Invalid/absent override ⇒ env
+  // default ⇒ module constant, in that order.
+  const activeLimit = Math.min(
+    ramped ? NEW_SELLER_MAX_ACTIVE_LISTINGS : MAX_ACTIVE_LISTINGS_PER_SELLER,
+    parseProfileActiveCap(rows[0].profile_active_cap) ?? activeItemCapDefault(),
+  );
   const createdLast24h = Number(rows[0].creates_24h);
   const active = Number(rows[0].active);
   return {
@@ -801,6 +848,30 @@ export async function updateItem(
     fromStatus = await itemStatusForTransition(id, sellerId);
     if (fromStatus) {
       assertItemTransition(fromStatus, update.status);
+      // THI-3342 PR 1 (docs/security.md §H4 completeness, Security verdict
+      // THI-3346 BC-3): every seller-reachable write path that ENTERS
+      // 'active' re-checks the active cap. createItem always did (before the
+      // embeddings call); the stored → active relist does now — the bypass
+      // where 200 stored items could be flipped active is closed. Only the
+      // active-slot arithmetic gates this path: the daily-create half of the
+      // quota is for creates, and a relist is an update. Deliberate
+      // exemptions, documented in §H4: order-flow restores and the dispute
+      // restoreTo (a buyer-paid item returning to sale must never be
+      // cap-blocked — over-cap states from restores/grandfathering are
+      // tolerated and metered, not rejected) and the operator reinstate path
+      // (trusted ops). Same ListingLimitError + rejected listing_write event
+      // shape as createItem, regime named the same way.
+      if (update.status === "active" && fromStatus !== "active") {
+        const quota = await listingQuota(sellerId);
+        if (quota.active >= quota.active_limit) {
+          const limit: ListingWriteLimit = quota.new_account_ramp ? "new_seller_ramp" : "seller_cap";
+          logSecurityEvent(
+            { type: "listing_write", action: writeAction(update.status), outcome: "rejected", limit },
+            { sellerId },
+          );
+          throw new ListingLimitError(limit);
+        }
+      }
       if (update.status === "stored" && fromStatus !== "stored") {
         // active → stored with a live order on the item (the
         // one_live_order_per_item status set) would pull a buyable listing

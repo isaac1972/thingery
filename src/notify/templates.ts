@@ -20,6 +20,10 @@ export interface RenderedEmail {
 /** Stable template keys (record on sends when the Phase 1 outbox exists). */
 export const EMAIL_TEMPLATE_KEYS = {
   emailVerification: "account.email_verification.v1",
+  /** THI-3342 PR 3: generic seller ops notice — kind + all copy live in the
+   *  payload (BC-1, Security verdict THI-3346): the core stays vocabulary-
+   *  neutral, deployments decide what notices mean. */
+  opsSellerNotice: "ops.seller_notice.v1",
 } as const;
 
 /** THI-780 PR 2 (plan §5 + §6): digest line items — public listing data
@@ -1217,6 +1221,74 @@ export function renderOperatorAlert(p: { title: string; lines: string[] }): Rend
   return { subject, text, html };
 }
 
+/** `ops.seller_notice.v1` (THI-3342 PR 3) — the generic ops notice a
+ *  deployment can send to a verified seller address. Deliberately
+ *  vocabulary-neutral (BC-1, Security verdict THI-3346): every word of copy,
+ *  the kind id and the optional button arrive in the payload — the core has
+ *  no opinion on what the notice is about. Layout is the approved email
+ *  canvas (tag, heading, one paragraph, facts panel, optional button).
+ *
+ *  Payload contract (validated; anything malformed throws so the delivery
+ *  sweep dead-letters instead of sending a broken email):
+ *  - `kind` — required snake-case id (≤64, /^[a-z0-9_.:-]+$/); observability
+ *    and dedupe only, never rendered.
+ *  - `title` — required 1–200 chars; subject + heading.
+ *  - `text` — optional ≤1000 chars; the paragraph.
+ *  - `facts` — optional ≤8 rows of {label ≤60, value ≤300}; the panel.
+ *  - `button` — optional {label ≤100, url}; url must be an absolute https
+ *    URL (≤2000) — ops links may point at external hosted pages, but never
+ *    http and never javascript:/data:.
+ *  Everything is escapeHtml'd — payload copy can never inject markup. */
+export function renderSellerNotice(payload: Record<string, unknown>): RenderedEmail {
+  const fail = (why: string): never => {
+    throw new Error(`renderOrderEmail: ops.seller_notice.v1 malformed payload — ${why}`);
+  };
+  const boundedStr = (v: unknown, why: string, max: number): string => {
+    if (typeof v !== "string" || v.length < 1 || v.length > max) fail(why);
+    return v as string; // runtime-checked above; TS lacks never-call CFA here
+  };
+  const kind = payload.kind;
+  if (typeof kind !== "string" || !/^[a-z0-9_.:-]{1,64}$/.test(kind)) fail("kind must be a snake-case id (≤64 chars)");
+  const title = boundedStr(payload.title, "title must be 1–200 chars", 200);
+  const text = payload.text === undefined ? undefined : boundedStr(payload.text, "text must be 1–1000 chars", 1000);
+  const factsRaw = payload.facts as unknown;
+  let facts: PanelRow[] | undefined;
+  if (factsRaw !== undefined) {
+    const list = Array.isArray(factsRaw) ? (factsRaw as unknown[]) : undefined;
+    if (!list || list.length < 1 || list.length > 8) fail("facts must be 1–8 rows");
+    facts = (list as unknown[]).map((row) => ({
+      label: boundedStr((row as Record<string, unknown>)?.label, "fact label must be 1–60 chars", 60),
+      value: boundedStr((row as Record<string, unknown>)?.value, "fact value must be 1–300 chars", 300),
+    }));
+  }
+  const buttonRaw = payload.button as Record<string, unknown> | undefined;
+  let button: { label: string; url: string } | undefined;
+  if (buttonRaw !== undefined) {
+    const label = boundedStr(buttonRaw?.label, "button label must be 1–100 chars", 100);
+    const url = boundedStr(buttonRaw?.url, "button url must be 1–2000 chars", 2000);
+    if (!/^https:\/\//i.test(url)) fail("button url must be an absolute https URL");
+    button = { label, url };
+  }
+
+  const subject = subjectSafe(`${title} — Thingery`);
+  const textBody =
+    `${title}\n\n${typeof text === "string" ? `${text}\n\n` : ""}` +
+    (facts ?? []).map((f) => `${f.label}: ${f.value}`).join("\n") +
+    ((facts ?? []).length ? "\n\n" : "") +
+    (button ? `${button.label}: ${button.url}\n\n` : "") +
+    `— ${CANONICAL_SENTENCE}\n`;
+  const html = layoutHtml({
+    tag: "Notice",
+    tone: "info",
+    heading: title,
+    paragraph: text,
+    origin: "",
+    panelRows: facts,
+    button,
+  });
+  return { subject, text: textBody, html };
+}
+
 /** Registry: a notification payload (the PII-free JSONB the fan-out stores)
  *  → the rendered email for its event type, with deep links built from the
  *  deployment base URL. One source of truth for content: fan-out stores the
@@ -1432,6 +1504,14 @@ export function renderOrderEmail(
         dashboardUrl: str("dashboard_url") ?? baseUrl,
       });
     }
+    // THI-3342 PR 3: generic seller ops notice. Delivery stores the template
+    // as `ops.seller_notice.v1` and strips `.v1` before lookup (same contract
+    // as security.*). All copy comes from the payload; malformed payloads
+    // throw → the sweep's dead-letter path (never a broken email, never a
+    // crash). See renderSellerNotice for the exact contract.
+    case "ops.seller_notice":
+    case "ops.seller_notice.v1":
+      return renderSellerNotice(payload);
     default:
       throw new Error(`renderOrderEmail: unknown event type ${eventType}`);
   }
