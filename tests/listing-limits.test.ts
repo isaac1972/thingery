@@ -21,7 +21,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { describe, expect, it, beforeAll, afterAll, vi } from "vitest";
+import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import {
   MAX_ACTIVE_LISTINGS_PER_SELLER,
   MAX_LISTING_CREATES_PER_SELLER_PER_DAY,
@@ -30,7 +30,10 @@ import {
   NEW_SELLER_RAMP_DAYS,
   ListingLimitError,
   ShippingPriceError,
+  activeItemCapDefault,
   createItem,
+  parseProfileActiveCap,
+  updateItem,
 } from "../src/items.js";
 import { executeTool } from "../src/chat.js";
 import { registerTools } from "../src/tools.js";
@@ -97,6 +100,63 @@ describe("ListingLimitError", () => {
     expect(NEW_SELLER_RAMP_DAYS).toBe(7);
     expect(NEW_SELLER_MAX_LISTING_CREATES_PER_DAY).toBe(10);
     expect(NEW_SELLER_MAX_ACTIVE_LISTINGS).toBe(20);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Part 1b — deployment-configurable cap channels (THI-3342 PR 1, pure)
+// docs/security.md §H4 1b: env SELLER_ACTIVE_ITEM_CAP default + per-seller
+// profile.limits.active_item_cap override. Both strict: malformed ⇒ fallback
+// (env → module constant, profile → null = env default applies); neither can
+// widen the hard ceiling; only the profile key may freeze (0).
+
+describe("activeItemCapDefault (env channel)", () => {
+  it("unset ⇒ the module constant (today's behavior, self-hosters unaffected)", () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", ""); // empty counts as unset (F1)
+    expect(activeItemCapDefault()).toBe(MAX_ACTIVE_LISTINGS_PER_SELLER);
+    vi.unstubAllEnvs();
+    expect(activeItemCapDefault()).toBe(MAX_ACTIVE_LISTINGS_PER_SELLER);
+  });
+
+  it("parses a digits value and clamps to [1, 200] (F1: values are trimmed first)", () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "50");
+    expect(activeItemCapDefault()).toBe(50);
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", " 50 "); // envValue trims → valid
+    expect(activeItemCapDefault()).toBe(50);
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "1"); // floor: never a global freeze
+    expect(activeItemCapDefault()).toBe(1);
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "250"); // cannot widen the ceiling
+    expect(activeItemCapDefault()).toBe(MAX_ACTIVE_LISTINGS_PER_SELLER);
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "0"); // 0 is profile-only (config self-DoS)
+    expect(activeItemCapDefault()).toBe(1);
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("malformed values fall back to the constant, never to 0", () => {
+    for (const bad of ["abc", "-5", "12.5", "1e3", "+50", "50abc"]) {
+      vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", bad);
+      expect(activeItemCapDefault()).toBe(MAX_ACTIVE_LISTINGS_PER_SELLER);
+    }
+  });
+});
+
+describe("parseProfileActiveCap (per-seller override)", () => {
+  it("digits parse, clamped to the hard ceiling; 0 is a meaningful freeze", () => {
+    expect(parseProfileActiveCap("50")).toBe(50);
+    expect(parseProfileActiveCap("0")).toBe(0);
+    expect(parseProfileActiveCap("201")).toBe(MAX_ACTIVE_LISTINGS_PER_SELLER);
+    expect(parseProfileActiveCap("200")).toBe(200);
+  });
+
+  it("null/undefined/malformed ⇒ null (no override; env default applies)", () => {
+    expect(parseProfileActiveCap(null)).toBeNull();
+    expect(parseProfileActiveCap(undefined)).toBeNull();
+    expect(parseProfileActiveCap("")).toBeNull();
+    expect(parseProfileActiveCap("abc")).toBeNull();
+    expect(parseProfileActiveCap("-1")).toBeNull();
+    expect(parseProfileActiveCap("12.5")).toBeNull();
+    expect(parseProfileActiveCap(" 50")).toBeNull();
   });
 });
 
@@ -507,5 +567,207 @@ describe.skipIf(!available)("listing limit error surfaces (DB)", () => {
     expect((e as ListingLimitError).message).toBe(fullCapMessage);
     expect((e as ListingLimitError).code).toBe("rate_limited");
     expect((e as ListingLimitError).limit).toBe("seller_cap");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Part 4 — relist cap completeness + per-seller profile override (DB-backed)
+// THI-3342 PR 1 (docs/security.md §H4 1b; Security verdict THI-3346 BC-3):
+// every seller-reachable write path INTO 'active' enforces the active cap —
+// until this change the updateItem stored → active relist was a bypass (200
+// stored items could be flipped active past any cap). Per-seller overrides
+// ride sellers.profile.limits.active_item_cap (ops-written JSONB, digits
+// only, 0 = freeze that seller). Env stubbing is per-test and always
+// unstubbed: the env default is read at call time.
+
+describe.skipIf(!available)("updateItem relist cap + profile override (DB)", () => {
+  let client: pg.Client;
+
+  /** Aged (past-ramp) seller with `activeCount` active items + one stored
+   *  item to relist. Optional ops-written `profile` JSONB. Returns the seller
+   *  row and the stored item's id. */
+  async function seedWithStored(
+    email: string,
+    activeCount: number,
+    profile?: unknown,
+  ): Promise<{ seller: SellerRow; storedItemId: string }> {
+    const { rows } = await client.query<SellerRow>(
+      `INSERT INTO sellers (api_key_hash, display_name, email, created_at, profile)
+       VALUES ($1, $2, $3, now() - interval '8 days', $4::jsonb) RETURNING id, display_name`,
+      [`thg_thi3342_${email}`, email, email, profile === undefined ? "{}" : JSON.stringify(profile)],
+    );
+    await client.query(
+      `INSERT INTO items (seller_id, title, price_cents, category, status, created_at)
+       SELECT $1, 'seed', 100, 'other', 'active', now() - interval '48 hours'
+       FROM generate_series(1, $2)`,
+      [rows[0].id, activeCount],
+    );
+    const stored = await client.query<{ id: string }>(
+      `INSERT INTO items (seller_id, title, price_cents, category, status, created_at)
+       VALUES ($1, 'stored seed', 100, 'other', 'stored', now() - interval '48 hours')
+       RETURNING id`,
+      [rows[0].id],
+    );
+    return { seller: rows[0], storedItemId: stored.rows[0]!.id };
+  }
+
+  async function activeCount(sellerId: string): Promise<number> {
+    const { rows } = await client.query<{ n: string }>(
+      `SELECT COUNT(*) AS n FROM items WHERE seller_id = $1 AND status = 'active'`,
+      [sellerId],
+    );
+    return Number(rows[0].n);
+  }
+
+  /** Parsed listing_write security-event lines captured by a console spy. */
+  const listingWriteEvents = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls
+      .map((c) => c[0])
+      .filter((v): v is string => typeof v === "string")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((o) => o.type === "listing_write");
+
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  beforeAll(async () => {
+    client = new pg.Client({ connectionString });
+    await client.connect();
+    await client.query(readFileSync(schemaPath, "utf8"));
+    await client.query(`DELETE FROM sellers WHERE email LIKE 'thi3342-%@t.dev'`);
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await client.query(`DELETE FROM sellers WHERE email LIKE 'thi3342-%@t.dev'`).catch(() => {});
+    await client.end();
+  });
+
+  it("closes the relist bypass: stored → active at the env cap rejects, item stays stored", async () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "2");
+    const { seller, storedItemId } = await seedWithStored("thi3342-relist-block@t.dev", 2);
+    const err = await updateItem(storedItemId, seller.id, { status: "active" }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ListingLimitError);
+    expect((err as ListingLimitError).limit).toBe("seller_cap");
+    expect((err as ListingLimitError).code).toBe("rate_limited");
+    // Nothing was written: the item is still stored, still not for sale.
+    const { rows } = await client.query<{ status: string }>(
+      `SELECT status FROM items WHERE id = $1`,
+      [storedItemId],
+    );
+    expect(rows[0]?.status).toBe("stored");
+    expect(await activeCount(seller.id)).toBe(2);
+  });
+
+  it("security event: the relist rejection carries the same update/rejected/limit shape", async () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "1");
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { seller, storedItemId } = await seedWithStored("thi3342-relist-ev@t.dev", 1);
+      await expect(updateItem(storedItemId, seller.id, { status: "active" })).rejects.toBeInstanceOf(
+        ListingLimitError,
+      );
+      const writes = listingWriteEvents(spy);
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toMatchObject({
+        type: "listing_write",
+        action: "update",
+        outcome: "rejected",
+        limit: "seller_cap",
+        sellerId: seller.id,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("relist under the cap succeeds (boundary: active == limit − 1)", async () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "2");
+    const { seller, storedItemId } = await seedWithStored("thi3342-relist-ok@t.dev", 1);
+    const item = await updateItem(storedItemId, seller.id, { status: "active" });
+    expect(item?.status).toBe("active");
+    expect(await activeCount(seller.id)).toBe(2);
+  });
+
+  it("relist is gated by the active-slot arithmetic only, not the daily-create half", async () => {
+    vi.unstubAllEnvs(); // full 200 default
+    const { seller, storedItemId } = await seedWithStored("thi3342-relist-daily@t.dev", 0);
+    // 100 recent creates (the full daily window) must not block a relist —
+    // a relist is an update, not a create; only active slots gate it.
+    await client.query(
+      `INSERT INTO items (seller_id, title, price_cents, category, status, created_at)
+       SELECT $1, 'seed', 100, 'other', 'sold', now()
+       FROM generate_series(1, $2)`,
+      [seller.id, MAX_LISTING_CREATES_PER_SELLER_PER_DAY],
+    );
+    const item = await updateItem(storedItemId, seller.id, { status: "active" });
+    expect(item?.status).toBe("active");
+  });
+
+  it("same-status active → active writes stay legal no-ops even at the cap", async () => {
+    vi.stubEnv("SELLER_ACTIVE_ITEM_CAP", "1");
+    const { seller, storedItemId } = await seedWithStored("thi3342-relist-noop@t.dev", 0);
+    const item = await updateItem(storedItemId, seller.id, { status: "active" }); // fills the cap
+    expect(item?.status).toBe("active");
+    // Re-passing the same status never "enters" active — the relist check
+    // must not fire on no-op writes (the ADR-0010 table keeps them legal).
+    const again = await updateItem(storedItemId, seller.id, { status: "active" });
+    expect(again?.status).toBe("active");
+  });
+
+  it("profile.limits.active_item_cap = 0 freezes the seller (env unset)", async () => {
+    vi.unstubAllEnvs();
+    const { seller, storedItemId } = await seedWithStored("thi3342-prof-freeze@t.dev", 0, {
+      limits: { active_item_cap: 0 },
+    });
+    await expect(updateItem(storedItemId, seller.id, { status: "active" })).rejects.toBeInstanceOf(
+      ListingLimitError,
+    );
+    // The freeze bites creates too, with the env-default message (0 is the
+    // profile's own freeze; the env channel never said 0).
+    await expect(createItem({ seller_id: seller.id, title: "x", description: "x", category: "other", condition: "good", price_cents: 100, currency: "EUR", shipping_tier: "unknown", images: [], attributes: {} } as never)).rejects.toBeInstanceOf(
+      ListingLimitError,
+    );
+  });
+
+  it("profile override tightens the cap below the env default", async () => {
+    vi.unstubAllEnvs();
+    const { seller, storedItemId } = await seedWithStored("thi3342-prof-tight@t.dev", 1, {
+      limits: { active_item_cap: 1 },
+    });
+    await expect(updateItem(storedItemId, seller.id, { status: "active" })).rejects.toThrow(
+      /max 100 creates\/day, 200 active/, // env default message; the override is per-seller
+    );
+    expect(await activeCount(seller.id)).toBe(1);
+  });
+
+  it("invalid profile override is ignored — the env default applies", async () => {
+    vi.unstubAllEnvs();
+    const { seller, storedItemId } = await seedWithStored("thi3342-prof-junk@t.dev", 0, {
+      limits: { active_item_cap: "abc" },
+    });
+    const item = await updateItem(storedItemId, seller.id, { status: "active" });
+    expect(item?.status).toBe("active");
+  });
+
+  it("quota surface reports the effective limit (profile override visible to metering)", async () => {
+    vi.unstubAllEnvs();
+    const { seller, storedItemId } = await seedWithStored("thi3342-prof-quota@t.dev", 0, {
+      limits: { active_item_cap: 25 },
+    });
+    // listingQuota is the single arithmetic both enforcement and reporting
+    // use — the override must be visible there, clamped by the ramp ceiling
+    // for a fresh seller (this one is aged: full ceiling applies).
+    const { listingQuota } = await import("../src/items.js");
+    const quota = await listingQuota(seller.id);
+    expect(quota.active_limit).toBe(25);
+    expect(quota.active).toBe(0);
+    void storedItemId;
   });
 });
