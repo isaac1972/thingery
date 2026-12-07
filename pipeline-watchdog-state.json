@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-07T09:00:12.362Z",
+  "updatedAt": "2026-12-07T23:18:38.124Z",
   "vars": {
     "DEPLOY_ENABLED": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b",
     "DEPLOY_HOST": "5334e068a54032362f2caff0357e1d3586374019011c95c5727cd6de4e5c0ebd",
     "DEPLOY_USER": "b7bd55c11b781b0ccc43aa6e57f9dadf0660e9d1d4e27e0979ee43a407d454ae"
   },
-  "deployedSha": "7a0e5146fec71ac809aa3fe312c4d6e931d5811d"
+  "deployedSha": "e829d183ed4632f97725102f98e32cee99fb5353"
 }
