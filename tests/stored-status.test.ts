@@ -65,12 +65,23 @@ function fakeItemRow(opts: FakeRowOptions = {}): ItemRow {
   } as unknown as ItemRow;
 }
 
-/** Mock pool.query so the transition pre-read returns `from`, the live-order
- *  guard sees `liveOrders` rows, and the UPDATE returns a RETURNING row. */
+/** Mock pool.query so the transition pre-read returns `from`, the relist
+ *  quota pre-read (THI-3342 PR 1: entering 'active' re-checks the active cap)
+ *  returns an under-cap aged seller, the live-order guard sees `liveOrders`
+ *  rows, and the UPDATE returns a RETURNING row. */
 function mockUpdateFlow(from: string | null, returning: ItemRow | null, liveOrders = 0) {
   return vi.spyOn(pool, "query").mockImplementation(async (sql: unknown) => {
     const text = String(sql);
     if (text.includes("SELECT status FROM items")) return { rows: from === null ? [] : [{ status: from }] };
+    if (text.includes("COUNT(*) FILTER")) {
+      // listingQuota relist pre-read: aged seller, 0 active, no override —
+      // under cap, so entering 'active' is allowed in every case below.
+      return {
+        rows: [
+          { creates_24h: "0", active: "0", seller_created_at: new Date(Date.now() - 30 * 24 * 3600 * 1000), profile_active_cap: null },
+        ],
+      };
+    }
     if (text.includes("FROM orders WHERE item_id")) return { rows: liveOrders > 0 ? [{ ok: 1 }] : [] };
     if (text.includes("UPDATE items SET")) return { rows: returning ? [returning] : [] };
     // attribute validation happens before any SELECT; anything else is a bug
@@ -162,6 +173,14 @@ describe("ADR-0010 transition table on updateItem (pure)", () => {
     const mock = vi.spyOn(pool, "query").mockImplementation(async (sql: unknown) => {
       const text = String(sql);
       if (text.includes("SELECT status FROM items")) return { rows: [{ status: "stored" }] };
+      if (text.includes("COUNT(*) FILTER")) {
+        // relist quota pre-read (under-cap aged seller) — NOT a fan-out query
+        return {
+          rows: [
+            { creates_24h: "0", active: "0", seller_created_at: new Date(Date.now() - 30 * 24 * 3600 * 1000), profile_active_cap: null },
+          ],
+        };
+      }
       if (text.includes("FROM orders WHERE item_id")) return { rows: [] };
       if (text.includes("UPDATE items SET")) return { rows: [fakeItemRow({ status: "active", images: ["https://x/y.jpg"], photo_required: false })] };
       // every fan-out query (category closure, intents, wanted stamp) explodes
