@@ -138,6 +138,8 @@ import {
 import crypto from "node:crypto";
 import { pool } from "./db.js";
 import { orderFlowConfig, envValue } from "./config.js";
+import { runShopManually } from "./sync/scheduler.js";
+import { stepAvailability, type AvailState } from "./sync/state-machine.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund, type OrderRow } from "./orders.js";
 import { logSecurityEvent } from "./security-events.js";
 import {
@@ -2709,6 +2711,222 @@ api.post("/admin/reviews/:id/hide", asyncHandler(async (req: Request, res: Respo
   });
   res.set("Cache-Control", "no-store");
   res.json({ review_id: String(req.params.id), status: "hidden", author_notified: true });
+}));
+
+// --- admin: inventory sync health & rollback (THI-3122 spec v1.1 §3.6, PR 5/7) ---
+// The established admin surface pattern exactly (boot gate — unset/short key
+// ⇒ 404 so the route is indistinguishable from an absent one,
+// adminAttemptLimiter per IP, timing-safe ADMIN_API_KEY compare, zod,
+// no-store). GET is the read-only per-shop rollup — the P2 report structure
+// input; the two POSTs are the documented rollback tools, additionally capped
+// at 6/h per IP (spec §3.6) on top of the admin attempt budget.
+const syncMutationLimiter = new RateLimiter(6, 60 * 60_000); // ≤6 sync run-kicks/item-resets per IP per hour (spec §3.6)
+export { syncMutationLimiter };
+
+const syncRunSchema = z.object({ seller_id: z.string().uuid() });
+const syncResetSchema = z.object({ item_id: z.string().uuid() });
+
+/** Per-shop rollup over shop_sync_state (+ per-shop item counts from
+ *  item_availability via items): `{seller_id, shop_name, tier, cadence_minutes,
+ *  status, last_success_at, last_run_at, next_check_at, consecutive_errors,
+ *  sla_overdue, items:{live,verify,delisted}}` + totals. SLA windows: ≤6 h for
+ *  tier 1 (connected), ≤24 h for tiers 2–3 (page-check-only); the deadline
+ *  anchor is last_success_at, falling back to the state row's creation
+ *  (updated_at ≈ enrollment) for never-succeeded shops — overdue is a health
+ *  flag, never a state change (spec §3.5). Read-only; no-store. */
+api.get("/admin/sync/health", asyncHandler(async (_req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(_req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = _req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const shops = await pool.query<{
+    seller_id: string; shop_name: string; tier: number; cadence_minutes: number;
+    status: string; consecutive_errors: number; last_success_at: Date | null;
+    last_run_at: Date | null; next_check_at: Date;
+    sla_overdue: boolean; live: number; verify: number; delisted: number;
+  }>(
+    `WITH counts AS (
+       SELECT i.seller_id,
+              COUNT(*) FILTER (WHERE av.status = 'live')     AS live,
+              COUNT(*) FILTER (WHERE av.status = 'verify')   AS verify,
+              COUNT(*) FILTER (WHERE av.status = 'delisted') AS delisted
+         FROM item_availability av JOIN items i ON i.id = av.item_id
+        GROUP BY i.seller_id
+     )
+     SELECT st.seller_id, st.tier, st.cadence_minutes, st.status,
+            st.consecutive_errors, st.last_success_at, st.last_run_at, st.next_check_at,
+            s.display_name AS shop_name,
+            (now() - COALESCE(st.last_success_at, st.updated_at)) >
+              (CASE WHEN st.tier = 1 THEN interval '6 hours' ELSE interval '24 hours' END) AS sla_overdue,
+            COALESCE(c.live, 0)::INT AS live,
+            COALESCE(c.verify, 0)::INT AS verify,
+            COALESCE(c.delisted, 0)::INT AS delisted
+       FROM shop_sync_state st
+       JOIN sellers s ON s.id = st.seller_id
+       LEFT JOIN counts c ON c.seller_id = st.seller_id
+      ORDER BY st.tier, st.seller_id`,
+  );
+  const list = shops.rows.map((r) => ({
+    seller_id: r.seller_id,
+    shop_name: r.shop_name,
+    tier: r.tier,
+    cadence_minutes: r.cadence_minutes,
+    status: r.status,
+    consecutive_errors: r.consecutive_errors,
+    last_success_at: r.last_success_at,
+    last_run_at: r.last_run_at,
+    next_check_at: r.next_check_at,
+    sla_overdue: r.sla_overdue,
+    items: { live: r.live, verify: r.verify, delisted: r.delisted },
+  }));
+  const totals = {
+    shops: list.length,
+    active: list.filter((s) => s.status === "active").length,
+    suspended: list.filter((s) => s.status === "suspended").length,
+    disabled: list.filter((s) => s.status === "disabled").length,
+    sla_overdue: list.filter((s) => s.sla_overdue).length,
+    items: {
+      live: list.reduce((n, s) => n + s.items.live, 0),
+      verify: list.reduce((n, s) => n + s.items.verify, 0),
+      delisted: list.reduce((n, s) => n + s.items.delisted, 0),
+    },
+  };
+  res.set("Cache-Control", "no-store");
+  res.json({ shops: list, totals });
+}));
+
+/** Enqueue an immediate shop run (trigger `manual`): single-flight honored by
+ *  the scheduler core; an already-running shop reports `skipped` instead of
+ *  queueing a second concurrent run. Not enrolled ⇒ 404. */
+api.post("/admin/sync/run", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`) || !syncMutationLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = syncRunSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "seller_id (uuid) required." });
+    return;
+  }
+  const outcome = await runShopManually(parsed.data.seller_id);
+  if (!("outcome" in outcome)) {
+    // { skipped: "already_running" } — single-flight, not an error.
+    res.set("Cache-Control", "no-store");
+    res.json({ seller_id: parsed.data.seller_id, skipped: "already_running" });
+    return;
+  }
+  if (outcome.skipped === "missing_state_row") {
+    res.status(404).json({ error: "Shop is not enrolled for sync." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    seller_id: outcome.sellerId,
+    trigger: outcome.trigger,
+    outcome: outcome.outcome,
+    items_checked: outcome.itemsChecked,
+    signals: outcome.signals,
+    transitions: outcome.transitions,
+    errors: outcome.errors,
+    ...(outcome.skipped ? { skipped: outcome.skipped } : {}),
+  });
+}));
+
+/** Rollback tool: force one item back to `live` with a `manual_reset` event.
+ *  The pure machine owns the transition — no row/no-op stays a no-op (no
+ *  event spam), verify/delisted flip to live with the audit event; the row
+ *  write and the event land in ONE transaction, exactly like the engine's
+ *  own writes. Unknown item ⇒ 404. */
+api.post("/admin/sync/item-reset", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`) || !syncMutationLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = syncResetSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "item_id (uuid) required." });
+    return;
+  }
+  const itemId = parsed.data.item_id;
+  const item = await pool.query<{ seller_id: string }>("SELECT seller_id FROM items WHERE id = $1", [itemId]);
+  if (!item.rows[0]) {
+    res.status(404).json({ error: "Item not found." });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const prevRows = await client.query<AvailState & { item_id: string }>(
+      `SELECT item_id, status, signal_count, last_signal, verify_since, last_checked_at
+         FROM item_availability WHERE item_id = $1 FOR UPDATE`,
+      [itemId],
+    );
+    const prev = prevRows.rows[0]
+      ? { status: prevRows.rows[0].status as AvailState["status"], signal_count: prevRows.rows[0].signal_count, last_signal: prevRows.rows[0].last_signal, verify_since: prevRows.rows[0].verify_since ? new Date(prevRows.rows[0].verify_since) : null, last_checked_at: prevRows.rows[0].last_checked_at ? new Date(prevRows.rows[0].last_checked_at) : null }
+      : null;
+    const step = stepAvailability(prev, { type: "manual_reset" }, new Date());
+    if (step.row) {
+      await client.query(
+        `INSERT INTO item_availability (item_id, status, last_checked_at, verify_since, signal_count, last_signal)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (item_id) DO UPDATE SET
+           status = EXCLUDED.status, last_checked_at = EXCLUDED.last_checked_at,
+           verify_since = EXCLUDED.verify_since, signal_count = EXCLUDED.signal_count,
+           last_signal = EXCLUDED.last_signal, updated_at = now()`,
+        [itemId, step.row.status, step.row.last_checked_at, step.row.verify_since, step.row.signal_count, step.row.last_signal],
+      );
+    }
+    if (step.event) {
+      await client.query(
+        `INSERT INTO availability_events (item_id, seller_id, from_status, to_status, reason)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [itemId, item.rows[0].seller_id, step.event.from, step.event.to, step.event.reason],
+      );
+    }
+    await client.query("COMMIT");
+    res.set("Cache-Control", "no-store");
+    res.json({
+      item_id: itemId,
+      from_status: prev?.status ?? null,
+      to_status: step.row?.status ?? prev?.status ?? null,
+      reset: step.event !== null,
+    });
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 const ADMIN = { type: "admin" as const };
