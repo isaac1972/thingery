@@ -84,6 +84,22 @@ unless `SYNC_ENABLED=true` — the timers do not even start otherwise.
 re-check the item immediately; a confirming 404 absorbs the row's cooldown and
 does not re-signal inside `SYNC_RECHECK_COOLDOWN_MINUTES`.
 
+## Import CLI interplay
+
+Shops enrolled in sync must run imports **without** `--delist-missing`. That
+flag hard-sets `items.status='deleted'` for SKUs that left the export — outside
+the state machine: no `availability_events` trail, no auto-relist if the SKU
+reappears, and `deleted` items are skipped by sync runs entirely. A missing SKU
+on an enrolled shop is the engine's `deleted_feed` signal instead: hidden on
+the first check, delisted on confirmation, auto-relisted on reappearance — all
+audited. (Unenrolled shops are unaffected; the flag remains their only delist
+mechanism.)
+
+Sync itself needs no cron: the in-process scheduler owns checking while
+`SYNC_ENABLED=true`. Keep the import cron on its own cadence — same template as
+the import CLI guide's [scheduled runs](https://docs.thingery.dev/guides/import-cli#scheduled-runs-cron)
+section, never passing `--delist-missing` for enrolled shops.
+
 ## Environment variables
 
 | Var | Default | Meaning |

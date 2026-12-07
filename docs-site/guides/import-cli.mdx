@@ -50,7 +50,7 @@ Re-running `sync --apply` on the same export is safe and cheap: rows keyed on `e
 THINGERY_API_KEY=thg_... thingery-import sync export.csv --mapping thingery-import.mapping.json --apply --quiet --report-json report.json
 ```
 
-- `--delist-missing` also sets `status: deleted` for SKUs that left the export (it asks for confirmation unless `--yes`).
+- `--delist-missing` also sets `status: deleted` for SKUs that left the export (it asks for confirmation unless `--yes`). If your shop is enrolled in availability sync (ops-managed), never pass it: the sync engine owns delisting for enrolled shops, and a hard `status: deleted` bypasses its audit trail and auto-relist. See `docs/sync.md` → "Import CLI interplay".
 - The re-sync state lives in `thingery-import.state.json` next to the mapping; keep both together.
 - `--report-json` writes a machine-readable report for alerting.
 - Exit codes: `0` ok · `1` row/action failures · `2` usage/config · `3` auth/network · `4` report write failed (run completed; `--report-json` not written).
