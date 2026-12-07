@@ -134,6 +134,47 @@ export function buyerShippingCents(item: Pick<ItemRow, "shipping_price_cents" | 
   return item.shipping_tier === "local" ? 0 : item.shipping_price_cents;
 }
 
+// --- parcel sizes + the end-of-import missing report (spec
+// --- import-shipping-details.md, THI-3166) ----------------------------------
+
+/** The standard parcel sizes a listing's size suggestion can name. xs–m
+ *  follow Vinted Go's parcel sizes, l is ours; the packed dimensions live in
+ *  the extraction prompt (src/extraction.ts) and the web's delivery picker
+ *  maps them to concrete weight/dimensions on acceptance. A stored
+ *  `parcel_size_suggestion` attribute outside this set is treated as absent. */
+export const PARCEL_SIZES = ["xs", "s", "m", "l"] as const;
+
+/** Machine report of what an active listing still misses for buyer-paid
+ *  shipping and a pickup place — the stable vocabulary the import summary and
+ *  the web ask-flow consume (create_listing/update_listing responses and each
+ *  my_listings item). Distinct from missing_details (PR #563): that one is
+ *  agent-facing prose guidance; this one is a fixed token set for machines.
+ *
+ *  - city: no location stored.
+ *  - shipping_tier: still the `unknown` default.
+ *  - parcel_size: the tier needs a box (unknown or parcel) and neither
+ *    explicit dimensions nor an accepted-shape `parcel_size_suggestion`
+ *    attribute names one. Locker/pickup/bulky listings need no box.
+ *
+ *  Non-active listings report nothing (not shippable yet), mirroring
+ *  missingListingDetails' posture. */
+export function missingShippingDetails(
+  item: Pick<ItemRow, "status" | "shipping_tier" | "location" | "dimensions_mm" | "attributes">,
+): string[] {
+  if (item.status !== "active") return [];
+  const missing: string[] = [];
+  if (!item.location?.trim()) missing.push("city");
+  if (item.shipping_tier === "unknown") missing.push("shipping_tier");
+  const suggestion = item.attributes?.parcel_size_suggestion;
+  const hasSize =
+    Boolean(item.dimensions_mm?.trim()) ||
+    (typeof suggestion === "string" && (PARCEL_SIZES as readonly string[]).includes(suggestion));
+  if (!hasSize && (item.shipping_tier === "unknown" || item.shipping_tier === "parcel")) {
+    missing.push("parcel_size");
+  }
+  return missing;
+}
+
 /** THI-112: listing_write event action — a status update to 'deleted' is the
  * delete path (listings are never row-deleted); everything else is an update. */
 function writeAction(status: string | undefined): "update" | "delete" {
@@ -328,6 +369,21 @@ export async function getCategory(name: string): Promise<CategoryRow | null> {
  *  direct URLs render pending items and owners see their own. */
 const FEED_VISIBLE = `(NOT i.photo_required OR cardinality(i.images) > 0)`;
 
+/** THI-3120 provenance aliases, projected in every feed/detail query that
+ *  already joins sellers (searchItems ×3, getItem). Read-path only: ops-set
+ *  sellers.profile.shop config + engine-owned item_availability (THI-3122).
+ *  The badge alias uses -> (not ->>) on purpose (THI-3210 amendment A): a
+ *  JSONB boolean decodes to a real JS boolean, so "absent" (= badge allowed)
+ *  and false (shop opt-out) can never be confused by truthiness — a text
+ *  "false" would be truthy and silently re-badge an opted-out shop.
+ *  item_availability is PK'd on item_id, so the join never multiplies rows. */
+const PROVENANCE_SELECT = `s.profile->'shop'->>'name' AS shop_name,
+        s.profile->'shop'->>'url' AS shop_url,
+        (s.profile->'shop'->'badge') AS shop_badge_raw,
+        ia.status AS availability_status,
+        ia.last_checked_at AS availability_checked_at`;
+const PROVENANCE_JOIN = `LEFT JOIN item_availability ia ON ia.item_id = i.id`;
+
 /** JS twin of FEED_VISIBLE (THI-308 PR 2): the same derived predicate,
  *  applied to a row. create_listing reports it at create time (status is
  *  always 'active' on insert, so it reduces to the photo gate) and
@@ -447,8 +503,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
         `SELECT * FROM (
            SELECT i.*, 1 - (i.embedding <=> ${vecParam}::vector) AS score,
                   (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-                    s.stripe_account_country AS seller_stripe_country
+                    s.stripe_account_country AS seller_stripe_country,
+                    ${PROVENANCE_SELECT}
            FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+           ${PROVENANCE_JOIN}
            WHERE ${where.join(" AND ")}
              AND i.embedding IS NOT NULL
              AND (i.title ILIKE ${keywordParam} OR i.description ILIKE ${keywordParam}
@@ -467,8 +525,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
     const { rows } = await pool.query<ItemRow & { score: number }>(
       `SELECT i.*, 0 AS score,
               (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-                s.stripe_account_country AS seller_stripe_country
+                s.stripe_account_country AS seller_stripe_country,
+                ${PROVENANCE_SELECT}
        FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+       ${PROVENANCE_JOIN}
        WHERE ${where.join(" AND ")}
          AND (i.title ILIKE ${keywordParam} OR i.description ILIKE ${keywordParam})
        ORDER BY i.created_at DESC, i.id
@@ -481,8 +541,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
   const { rows } = await pool.query<ItemRow & { score: number }>(
     `SELECT i.*, 0 AS score,
             (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-              s.stripe_account_country AS seller_stripe_country
+              s.stripe_account_country AS seller_stripe_country,
+              ${PROVENANCE_SELECT}
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
      WHERE ${where.join(" AND ")}
      ORDER BY i.created_at DESC, i.id
      LIMIT ${add(limit)} OFFSET ${add(offset)}`,
@@ -494,8 +556,11 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
 export async function getItem(id: string): Promise<ItemRow | null> {
   const { rows } = await pool.query<ItemRow>(
     `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-      s.stripe_account_country AS seller_stripe_country
-     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id WHERE i.id = $1`,
+      s.stripe_account_country AS seller_stripe_country,
+      ${PROVENANCE_SELECT}
+     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
+     WHERE i.id = $1`,
     [id],
   );
   return rows[0] ?? null;
