@@ -146,6 +146,11 @@ const ALIASES: Record<string, string> = {
 
 const DEFAULT_IMAGE_SPLIT = "[;,\\n]+";
 
+/** Headers that auto-map to `attributes.external_url` (THI-3117 referral deep links). */
+const URL_HEADER_ALIASES = new Set([
+  "url", "product url", "link", "product link", "url prodotto",
+]);
+
 /**
  * Header → mapping slot: exact alias match first, then the longest alias the
  * normalized header starts with as a whole-word prefix ("Peso (kg)" → "peso
@@ -180,6 +185,20 @@ export function autoMap(headers: string[]): MappingFile {
   if (columns.weight_grams && /kg/i.test(columns.weight_grams.from ?? "")) {
     columns.weight_grams = { ...columns.weight_grams, via: "weight_kg" };
   }
+
+  // THI-3117: referral deep links ride `attributes.external_url`. Convenience
+  // auto-map for the common product-link headers; explicit mapping files
+  // could always express this via a plain `attributes` entry. A header that
+  // the slot loop already claimed is never re-taken.
+  columns.attributes ??= {}; // always serialize the defaulted shape
+  const attributes = columns.attributes as Record<string, ColumnEntry>;
+  const taken = new Set(Object.values(columns).flatMap((e) => (e?.from ? [e.from as string] : [])));
+  const urlHeader = headers.find(
+    (h) => !taken.has(h) && URL_HEADER_ALIASES.has(normalizeKey(h)),
+  );
+  if (urlHeader !== undefined) {
+    attributes.external_url = { from: urlHeader, type: "string" };
+  }
   return {
     version: 1,
     // Mapping files always serialize with source/defaults spelled out, so the
@@ -210,6 +229,8 @@ export function mappingTemplate(headers: string[], sourceFile: string): MappingF
       "brand, currency, location, shipping_tier, weight_grams, dimensions_mm,",
       "images (via: images), shipping_price_cents (via: money), quantity (via: quantity).",
       "Free-form columns go under `attributes` (type: auto|string|number|boolean).",
+      "Headers named url / product url / link auto-map to attributes.external_url",
+      "(the referral deep link — https product page on your own domain).",
       "",
       `Headers found in the file: ${headers.join(" | ")}`,
       ...(mappedHeaders.size > 0
@@ -471,6 +492,14 @@ export function applyMapping(
     }
     if (coerced.value === "" ) continue;
     attributes[key] = coerced.value;
+  }
+
+  // THI-3117: the deep link only ever lands if it passes the click-time gate
+  // (https, origin == the shop's registered origin). A non-https feed value is
+  // not a row error — the listing is still valid — but /go will refuse it, so
+  // surface that in the dry-run instead of silently dropping clicks.
+  if (typeof attributes.external_url === "string" && !/^https:\/\//i.test(attributes.external_url)) {
+    warn("attributes.external_url", "not an https URL — /go will refuse it at click time");
   }
 
   if (diagnostics.some((d) => d.severity === "error")) return { diagnostics };

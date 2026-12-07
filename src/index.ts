@@ -29,6 +29,7 @@ import { startReportReviewBackfillTimer } from "./report-review-backfill.js";
 import { buildMailer } from "./mailer.js";
 import { statsHandler } from "./stats.js";
 import { homeSearchHandler } from "./home-search.js";
+import { goRedirect, goRateLimit } from "./go-redirect.js";
 import {
   itemPage,
   orderPageRateLimit,
@@ -161,6 +162,16 @@ function runHttp(): void {
   // becoming an unhandled rejection (hung response, dead process on
   // Node >= 15). Healthy paths are unchanged; each page keeps its own
   // fail-secure .catch() degrade behavior.
+  // THI-3117 (spec §3.2): /go/{itemId} referral redirect — app-root mount on
+  // the /stats.json + /search.json precedent (website asset routing, not an
+  // API surface change), registered BEFORE the static fallback so it wins
+  // over public/; Caddy already falls unmapped paths through to this app, so
+  // no proxy change. Fail-closed: unparseable id, non-live item, seller
+  // without profile.shop, missing/invalid deep link → click_out_404 event +
+  // 404. Success appends attribution params (parsed-origin equality with
+  // profile.shop.url — never a raw string compare) and 302s, never cached.
+  app.get("/go/:itemId", goRateLimit, asyncHandler(goRedirect));
+
   // THI-311: public platform-usage counters for the homepage strip
   // (/stats.json). Website asset, not an API surface change — mounted at the
   // app root like /healthz, outside the protected src/routes.ts router.

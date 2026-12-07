@@ -52,7 +52,8 @@
     "backfill:embeddings": "tsx scripts/backfill-embeddings.ts",
     "docs:tools": "tsx scripts/gen-tool-docs.ts",
     "eval:extraction": "tsx scripts/extraction-eval.ts",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "ops:onboard-shop": "tsx scripts/onboard-shop.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

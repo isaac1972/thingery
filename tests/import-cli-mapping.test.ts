@@ -50,6 +50,26 @@ describe("autoMap", () => {
     expect(m.columns.price_cents?.via).toBe("money");
     expect(m.columns.quantity?.from).toBe("Quantità disponibile");
   });
+
+  it("maps product-link headers onto attributes.external_url (THI-3117)", () => {
+    for (const header of ["URL", "Product URL", "Link", "Product Link", "url prodotto"]) {
+      const m = autoMap(["Titolo", header]);
+      expect(m.columns.attributes.external_url?.from).toBe(header);
+      expect(m.columns.attributes.external_url?.type).toBe("string");
+    }
+  });
+
+  it("never re-takes a header the slot loop already claimed", () => {
+    // "shop" is a location alias; only the untouched url-ish header maps.
+    const m = autoMap(["Shop", "Product URL"]);
+    expect(m.columns.location?.from).toBe("Shop");
+    expect(m.columns.attributes.external_url?.from).toBe("Product URL");
+  });
+
+  it("leaves attributes.external_url unset without a link header", () => {
+    const m = autoMap(["Titolo", "Prezzo"]);
+    expect(m.columns.attributes.external_url).toBeUndefined();
+  });
 });
 
 describe("mappingTemplate", () => {
@@ -123,6 +143,28 @@ describe("applyMapping", () => {
     m.columns.condition = { value: "rigenerato", synonyms: { rigenerato: "like_new" } };
     const { draft } = applyMapping(["Titolo ok", "", "10", "", "", "", "", "", ""], m, ctx(headers, m));
     expect(draft!.condition).toBe("like_new");
+  });
+
+  it("warns on a non-https attributes.external_url but keeps the row valid (THI-3117)", () => {
+    const m = baseMapping();
+    m.columns.title = { from: "Titolo" };
+    m.columns.price_cents = { from: "Prezzo", via: "money" };
+    m.columns.attributes = { external_url: { from: "Link", type: "string" } };
+    const bad = applyMapping(
+      ["Titolo ok", "10", "http://shop.example/p"],
+      m,
+      ctx(["Titolo", "Prezzo", "Link"], m),
+    );
+    expect(bad.draft!.attributes.external_url).toBe("http://shop.example/p");
+    expect(bad.diagnostics.some((d) => d.field === "attributes.external_url" && d.severity === "warn")).toBe(true);
+
+    const good = applyMapping(
+      ["Titolo ok", "10", "https://shop.example/p?ref=feed"],
+      m,
+      ctx(["Titolo", "Prezzo", "Link"], m),
+    );
+    expect(good.draft!.attributes.external_url).toBe("https://shop.example/p?ref=feed");
+    expect(good.diagnostics.some((d) => d.field === "attributes.external_url")).toBe(false);
   });
 
   it("coerces attribute values and respects declared types", () => {
