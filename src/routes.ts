@@ -53,6 +53,12 @@ import {
   extractionSellerLimiter,
 } from "./extraction.js";
 import {
+  buildQueryDetails,
+  MAX_MATCHED_IDS,
+  trackEvent,
+  type TrackingEventType,
+} from "./tracking-events.js";
+import {
   CHATGPT_PLAN_USAGE_SCOPE,
   chatgptOauthEnabled,
   deleteChatgptConnection,
@@ -3114,6 +3120,146 @@ api.post("/admin/orders/:id/resolve-dispute", asyncHandler(async (req: Request, 
   }
   res.set("Cache-Control", "no-store");
   res.json({ order_id: result.order.id, status: result.order.status, refund_id: result.order.refund_id, transfer_id: result.order.transfer_id });
+}));
+
+// --- click-out tracking (THI-3117, protected path — spec v2.1 §3.3/§3.6) -----
+
+// Public web tracking endpoint. The web app calls it after a /browse search
+// (kind=query → {query_id} stamped onto rendered item links) and on
+// item-detail renders (kind=impression). No auth (anonymous buyers); per-IP
+// limiter + zod-capped payload so it cannot become a write-amplification
+// vector. Nothing identifies the caller: no IP, no user agent, no query
+// text is ever stored (privacy contract in docs/metrics.md, amended in
+// THI-3117 PR 1). Click data here is spoofable within rate limits (CEO
+// condition, spec §3.6): seller-facing P2 reports must never treat it as
+// money-adjacent-authoritative without server-side verification.
+export const trackLimiter = new RateLimiter(240, 60_000); // per IP
+
+const trackSchema = z
+  .object({
+    kind: z.enum(["query", "impression"]),
+    item_id: z.uuid().optional(),
+    query_id: z.uuid().optional(),
+    results: z.coerce.number().int().min(0).max(200).optional(),
+    matched_item_ids: z.array(z.uuid()).max(MAX_MATCHED_IDS).optional(),
+  })
+  .strict();
+
+api.post("/track", asyncHandler(async (req: Request, res: Response) => {
+  if (!trackLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const parsed = trackSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "kind (query|impression) required; uuids and caps enforced." });
+    return;
+  }
+  const body = parsed.data;
+  if (body.kind === "query") {
+    // Query rows never carry an item (schema guard query_no_item_check) —
+    // an item_id here is an illegal state: reject, never silently drop.
+    if (body.item_id) {
+      res.status(400).json({ error: "query events carry no item_id." });
+      return;
+    }
+    const queryId = await trackEvent({
+      type: "query",
+      channel: "web",
+      details: buildQueryDetails(body.results ?? 0, body.matched_item_ids ?? []),
+    });
+    res.set("Cache-Control", "no-store");
+    // query_id: the row id on success (stamped onto rendered /go links),
+    // null when the best-effort insert failed — the search still succeeded.
+    res.json({ query_id: queryId });
+    return;
+  }
+  // impression: an item-detail render. item_id is mandatory here.
+  if (!body.item_id) {
+    res.status(400).json({ error: "impression events require item_id." });
+    return;
+  }
+  await trackEvent({ type: "impression", itemId: body.item_id, queryId: body.query_id ?? null, channel: "web" });
+  res.set("Cache-Control", "no-store");
+  res.status(204).end();
+}));
+
+// Admin tracking-events query (spec §3.6): the P1 "stored queryable"
+// deliverable and P2 seller reports' data source. Established admin pattern
+// verbatim (boot gate → per-IP attempt limiter → timing-safe key → zod →
+// no-store). Filters: type, seller_id, item_id, query_id, from/to (ISO 8601);
+// zod caps BOTH limit and offset (THI-3146 advisory: paging must be bounded).
+// Raw rows + a same-filter rollup so P2 pages stay one request. Ad-hoc psql
+// on the VPS remains the ops path for anything finer (docs/deploy-vps.md).
+const eventsQuerySchema = z.object({
+  type: z.enum(["query", "impression", "click_out", "click_out_404"]).optional(),
+  seller_id: z.uuid().optional(),
+  item_id: z.uuid().optional(),
+  query_id: z.uuid().optional(),
+  from: z.iso.datetime().optional(),
+  to: z.iso.datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  offset: z.coerce.number().int().min(0).max(10000).default(0),
+});
+
+api.get("/admin/events", asyncHandler(async (req: Request, res: Response) => {
+  // Same gate chain as /admin/orders/:id/resolve-dispute (spec §3.6):
+  // a disabled admin surface is indistinguishable from absent.
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = eventsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid filters: type, seller_id, item_id, query_id, from, to, limit≤500, offset≤10000." });
+    return;
+  }
+  const f = parsed.data;
+  const where: string[] = [];
+  const filterParams: unknown[] = [];
+  const bind = (value: unknown): string => {
+    filterParams.push(value);
+    return `$${filterParams.length}`;
+  };
+  if (f.type) where.push(`type = ${bind(f.type)}`);
+  if (f.seller_id) where.push(`seller_id = ${bind(f.seller_id)}`);
+  if (f.item_id) where.push(`item_id = ${bind(f.item_id)}`);
+  if (f.query_id) where.push(`query_id = ${bind(f.query_id)}`);
+  if (f.from) where.push(`ts >= ${bind(f.from)}`);
+  if (f.to) where.push(`ts <= ${bind(f.to)}`);
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  // Paging placeholders continue after the filter params (limit/offset are
+  // NOT part of the rollup query's parameter list — same whereSql, same
+  // filterParams, its own bind set).
+  const limitPlaceholder = `$${filterParams.length + 1}::int`;
+  const offsetPlaceholder = `$${filterParams.length + 2}::int`;
+  const rows = await pool.query(
+    `SELECT * FROM tracking_events ${whereSql} ORDER BY ts DESC
+     LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
+    [...filterParams, f.limit, f.offset],
+  );
+  const byType = await pool.query<{ type: TrackingEventType; n: number }>(
+    `SELECT type, count(*)::int AS n FROM tracking_events ${whereSql} GROUP BY type ORDER BY n DESC`,
+    filterParams,
+  );
+  res.set("Cache-Control", "no-store");
+  res.json({
+    events: rows.rows,
+    rollup: {
+      total: byType.rows.reduce((sum, r) => sum + Number(r.n), 0),
+      by_type: Object.fromEntries(byType.rows.map((r) => [r.type, Number(r.n)])),
+    },
+  });
 }));
 
 // --- admin UI: session, login/logout, CSRF (spec docs/specs/admin-dispute-ui.md,

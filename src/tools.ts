@@ -6,8 +6,9 @@ import { pool } from "./db.js";
 import { resolveShippingQuote, getSellerDefaultOrigin, listingParcel } from "./shipping-quotes.js";
 import { resolveCategory } from "./categories.js";
 import { aliasResolutionNote, describeCategoryNote } from "./categories.js";
-import { buyerShippingCents, categoryChildren, getCategory, getItem, getPublicItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
+import { buyerShippingCents, categoryChildren, getCategory, getItem, getPublicItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, missingShippingDetails, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { AttributeValidationError, attributeShapeErrors, attributeIssues, type AttributeIssue } from "./attributes.js";
+import { shopOriginOf } from "./go-redirect.js";
 import { saveIntent, listIntents, updateIntentMute, deleteIntent, listMatches, IntentLimitError, IntentValidationError, type IntentRow } from "./intents.js";
 import { listNotificationsForAccount } from "./notify/queries.js";
 import { addItemImageBase64 } from "./images.js";
@@ -22,6 +23,7 @@ import {
   AddressLimitError,
   AddressNotFoundError,
   AddressValidationError,
+  defaultAddress,
   deleteAddress,
   getOwnedAddress,
   listAddresses,
@@ -287,7 +289,43 @@ export function itemToPublic(item: ItemRow & { score?: number }) {
   // (get_item, search_items, my_listings, get_seller_summary listings,
   // my_matches) — the card-only predicate below fail-closes on a missing
   // country and would mislabel in-allowlist sellers on that surface.
-  const { id, title, price_cents, currency, seller_payout_ready, seller_stripe_country, embedding: _embedding, ...rest } = item;
+  const { id, title, price_cents, currency, seller_payout_ready, seller_stripe_country, embedding: _embedding,
+          // THI-3120: raw provenance aliases are destructured OUT of the rest
+          // spread — the sellers.profile JSONB itself (shop.sync config, and
+          // anything beyond name/url/badge) must never ride a payload; these
+          // three keys plus the availability pair are re-emitted canonically
+          // below, referral items only (spec §3.2 leak containment).
+          shop_name, shop_url, shop_badge_raw, availability_status, availability_checked_at,
+          ...rest } = item;
+  // THI-3120: provenance fields for referral items (ops-set profile.shop —
+  // shop_url is the required key, the same gate /go clicks through). Absent
+  // on first-party rows ⇒ payload byte-for-byte today's shape; existing
+  // agents see zero change. title is NOT suffixed here: agents compose
+  // provenance from seller_name (API evolution: extend, never mutate).
+  // seller_image_badge is explicit on every referral item — strict boolean
+  // rule per THI-3210 amendment A: shop_badge_raw === false ⇒ false (shop
+  // opted out); null/undefined/true ⇒ true. Never string-compared: the
+  // SQL alias decodes a real JSONB boolean (src/items.ts PROVENANCE_SELECT).
+  // seller_url is re-validated at emit time through the one shared parser
+  // (THI-3210 R1, same gate /go uses): a stored value that fails the
+  // origin contract drops the field — fail-closed, never emits a malformed
+  // origin even if a direct-DB write bypassed the ops script.
+  // availability fields appear only when the engine (P7) has actually
+  // checked — freshness is never fabricated; the checked timestamp is
+  // dropped rather than emitted unparseable.
+  const checkedAt = availability_checked_at ? new Date(availability_checked_at) : null;
+  const validatedOrigin = shop_url ? shopOriginOf(shop_url) : null;
+  const provenance = validatedOrigin
+    ? {
+        ...(shop_name ? { seller_name: shop_name } : {}),
+        seller_url: validatedOrigin,
+        seller_image_badge: shop_badge_raw !== false,
+        ...(availability_status ? { availability_status } : {}),
+        ...(checkedAt && !Number.isNaN(checkedAt.getTime())
+          ? { availability_last_checked: checkedAt.toISOString() }
+          : {}),
+      }
+    : {};
   const base = {
     ...rest,
     id,
@@ -299,6 +337,7 @@ export function itemToPublic(item: ItemRow & { score?: number }) {
     },
     // What create_order will charge: price plus shipping (0 for pickup).
     total_price_cents: price_cents + buyerShippingCents(item),
+    ...provenance,
   };
   // THI-1625 B-2 (card-only mode, thi1611 spec §B2): when the flag is on and
   // the row carries payout data, the orderability flags are driven by the
@@ -405,6 +444,15 @@ function missingListingDetails(
     ...(missing.includes("location") ? ["No location: ask the seller for the city."] : []),
   ];
   return { missing_details: missing, details_note: notes.join(" ") };
+}
+
+/** The machine-vocabulary twin of missingListingDetails (spec
+ *  import-shipping-details.md §4): the fixed city/parcel_size/shipping_tier
+ *  token set the import summary and the web ask-flow consume. Omitted when
+ *  empty, same convention as missing_details. */
+function missingShippingDetailsField(item: Parameters<typeof missingShippingDetails>[0]): { missing_shipping_details: string[] } | null {
+  const missing = missingShippingDetails(item);
+  return missing.length > 0 ? { missing_shipping_details: missing } : null;
 }
 
 // quote_shipping rate limit (spec docs/specs/buyer-paid-shipping.md §9):
@@ -742,6 +790,9 @@ export function registerTools(
         shipping_price_cents: SHIPPING_PRICE_INPUT,
         currency: z.string().length(3).default("EUR").describe("ISO 4217 code"),
         location: z.string().max(120).optional().describe("e.g. 'Milan, IT'"),
+        location_source: z.enum(["default_address"]).optional().describe(
+          "Fill location from your default saved address (city, country) when `location` is not given — the import flow's ask-once city fill. Without a saved default address the location stays unset and missing_shipping_details names 'city'. Pass `location` or `location_source`, never both.",
+        ),
         weight_grams: z.number().int().min(1).optional().describe("For shipping estimation"),
         dimensions_mm: z.string().max(40).optional().describe("LxWxH, e.g. '320x220x120'"),
         shipping_tier: z.enum(SHIPPING_TIERS).default("unknown").describe("locker | parcel | bulky | local"),
@@ -803,6 +854,27 @@ export function registerTools(
           );
         }
 
+        // City fill (spec import-shipping-details.md §1): the only honest
+        // source for a listing city is the seller's own default saved address
+        // — a city cannot be deduced from photos, and inventing one is
+        // forbidden. Opt-in via location_source, so every existing caller
+        // keeps byte-identical behaviour; the fill never overrides an
+        // explicit location (the two together are an ambiguous request).
+        const createNotes: string[] = [];
+        let location = args.location ?? null;
+        if (args.location_source !== undefined) {
+          if (args.location !== undefined) {
+            return err("Pass `location` or `location_source`, not both — two sources named for one field.", "invalid_params");
+          }
+          const fallback = await defaultAddress(seller.id);
+          if (fallback) {
+            location = `${fallback.city}, ${fallback.country}`;
+            createNotes.push(`location filled from your default saved address (${fallback.city}, ${fallback.country}).`);
+          } else {
+            createNotes.push("No default saved address to fill the location from — the listing stays without a city until you add one (or pass location).");
+          }
+        }
+
         const createdRow = await createItem({
             seller_id: seller.id,
             title: args.title,
@@ -813,7 +885,7 @@ export function registerTools(
             price_cents: args.price_cents,
             shipping_price_cents: args.shipping_price_cents,
             currency: args.currency.toUpperCase(),
-            location: args.location ?? null,
+            location,
             weight_grams: args.weight_grams ?? null,
             dimensions_mm: args.dimensions_mm ?? null,
             shipping_tier: args.shipping_tier,
@@ -847,11 +919,19 @@ export function registerTools(
           created: true,
           seller: seller.display_name,
           item,
-          ...(resolved.viaAlias ? { note: aliasResolutionNote(rawCategory, category) } : {}),
+          ...(resolved.viaAlias || createNotes.length > 0
+            ? {
+                note: [
+                  ...(resolved.viaAlias ? [aliasResolutionNote(rawCategory, category)] : []),
+                  ...createNotes,
+                ].join(" "),
+              }
+            : {}),
           photo_required: item.photo_required,
           visible,
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
           ...missingListingDetails(createdRow),
+          ...(missingShippingDetailsField(createdRow) ?? {}),
           listing_quota: await quotaAfterCreate(seller.id),
           next_steps: item.status === "stored"
             ? [
@@ -1474,7 +1554,15 @@ export function registerTools(
         myItems(seller.id, args.status, args.limit),
         listingQuota(seller.id),
       ]);
-      return ok({ seller: seller.display_name, count: items.length, items: items.map(itemToPublic), listing_quota: quota });
+      return ok({
+        seller: seller.display_name,
+        count: items.length,
+        items: items.map((item) => ({
+          ...itemToPublic(item),
+          ...(missingShippingDetailsField(item) ?? {}),
+        })),
+        listing_quota: quota,
+      });
     },
   );
 
@@ -1549,6 +1637,7 @@ export function registerTools(
           ),
           ...(cardOnlyNotice ? { warning: cardOnlyNotice } : {}),
           ...missingListingDetails(item),
+          ...(missingShippingDetailsField(item) ?? {}),
         });
       } catch (e) {
         // updateItem throws AttributeValidationError for attribute shape-cap
@@ -1704,7 +1793,8 @@ export function registerTools(
       description:
         "Turn one photo and/or a one-line description of an item into a DRAFT listing proposal: " +
         "title, category, condition, brand, registry-validated attributes, per-field confidence, " +
-        "a fair-market-value range computed from real comparable active listings, and open questions " +
+        "a fair-market-value range computed from real comparable active listings, an optional " +
+        "parcel_size size estimate (xs|s|m|l — a suggestion to confirm, never a fact), and open questions " +
         "to confirm with the seller. Nothing is created and nothing is published — review the draft " +
         "with the seller, then call create_listing (with status 'stored' to keep it out of search " +
         "until confirmed, then update_listing to activate). Draft fields are suggestions derived from " +

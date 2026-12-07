@@ -42,6 +42,19 @@ export interface ItemRow {
    *  present only on queries that join sellers for payout readiness. NULL
    *  for legacy accounts until Stripe delivers their next account event. */
   seller_stripe_country?: string | null;
+  /** THI-3120 provenance aliases (searchItems/getItem); absent when not
+   *  queried. shop_* project the ops-set sellers.profile.shop config; the
+   *  badge alias uses -> so a stored JSONB boolean decodes to a real JS
+   *  boolean (THI-3210 amendment A: a text "false" would be truthy and
+   *  silently re-badge an opted-out shop); availability_* project
+   *  item_availability (THI-3122, engine-written). itemToPublic maps these
+   *  to the canonical seller_* / availability_* payload fields — the raw
+   *  aliases never ride ...rest into a payload. */
+  shop_name?: string | null;
+  shop_url?: string | null;
+  shop_badge_raw?: boolean | null;
+  availability_status?: "live" | "verify" | "delisted" | null;
+  availability_checked_at?: Date | null;
 }
 
 export interface SellerRow {
