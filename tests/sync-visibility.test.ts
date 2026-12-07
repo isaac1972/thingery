@@ -172,6 +172,37 @@ describe.skipIf(!available)("sync visibility gates (THI-3122 spec §3.1)", () =>
     expect((await getItem(delistedId))?.id).toBe(delistedId);
   });
 
+  // THI-3121 regression: the THI-3122 PR 4 switch of get_item to getPublicItem
+  // dropped PROVENANCE_SELECT/PROVENANCE_JOIN, so public single-item payloads
+  // lost shop_name/shop_url/shop_badge_raw and the availability columns
+  // ("exactly getItem's row shape" stopped holding). getPublicItem must
+  // project the same provenance aliases getItem does — live rows carry the
+  // engine's availability columns; never-synced rows carry NULLs; hidden rows
+  // still come back null (fence above).
+  it("getPublicItem projects the provenance aliases exactly like getItem (THI-3121)", async () => {
+    const { getItem, getPublicItem } = await import("../src/items.js");
+    await db.query(
+      `UPDATE sellers SET profile = $1 WHERE id = $2`,
+      [JSON.stringify({ shop: { name: `Vis Shop ${runTag}`, url: "https://vis-shop.example.test", badge: true } }), sellerId],
+    );
+    const pub = await getPublicItem(liveId);
+    const own = await getItem(liveId);
+    expect(pub?.shop_name).toBe(`Vis Shop ${runTag}`);
+    expect(pub?.shop_url).toBe("https://vis-shop.example.test");
+    expect(pub?.shop_badge_raw).toBe(true); // JSONB boolean, not text
+    expect(pub?.availability_status).toBe("live");
+    expect(pub?.availability_checked_at).toBeTruthy();
+    // Row-shape parity with the internal read, alias for alias.
+    for (const key of ["shop_name", "shop_url", "shop_badge_raw", "availability_status", "availability_checked_at"] as const) {
+      expect(pub?.[key]).toEqual(own?.[key]);
+    }
+    // Never-synced item: shop config projects, availability columns are NULL.
+    const pubNorow = await getPublicItem(norowId);
+    expect(pubNorow?.shop_name).toBe(`Vis Shop ${runTag}`);
+    expect(pubNorow?.availability_status).toBeNull();
+    expect(pubNorow?.availability_checked_at).toBeNull();
+  });
+
   it("seller public summary: page, active_listings_total and ships_from all fence hidden items", async () => {
     const { getSellerSummary } = await import("../src/sellers.js");
     const summary = await getSellerSummary(sellerId, { limit: 10, offset: 0 });

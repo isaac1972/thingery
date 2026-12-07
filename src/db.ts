@@ -42,7 +42,7 @@ export interface ItemRow {
    *  present only on queries that join sellers for payout readiness. NULL
    *  for legacy accounts until Stripe delivers their next account event. */
   seller_stripe_country?: string | null;
-  /** THI-3120 provenance aliases (searchItems/getItem); absent when not
+  /** THI-3120 provenance aliases (searchItems/getItem/getPublicItem); absent when not
    *  queried. shop_* project the ops-set sellers.profile.shop config; the
    *  badge alias uses -> so a stored JSONB boolean decodes to a real JS
    *  boolean (THI-3210 amendment A: a text "false" would be truthy and

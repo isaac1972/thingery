@@ -599,10 +599,19 @@ export async function getItem(id: string): Promise<ItemRow | null> {
  *  management) keep using getItem; the MCP get_item handler and its chat twin
  *  use THIS. */
 export async function getPublicItem(id: string): Promise<ItemRow | null> {
+  // THI-3121 regression fix: the THI-3122 PR 4 switch dropped the provenance
+  // projections this read always promised ("exactly getItem's row shape") —
+  // shop_name/shop_url/shop_badge_raw and the availability columns vanished
+  // from get_item payloads, so item pages fell back to the host label and lost
+  // the verified-freshness line. Restore PROVENANCE_SELECT + PROVENANCE_JOIN
+  // (same as getItem); the visibility fence below is alias-independent
+  // (NOT EXISTS), so verify/delisted items still come back null.
   const { rows } = await pool.query<ItemRow>(
     `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-      s.stripe_account_country AS seller_stripe_country
+      s.stripe_account_country AS seller_stripe_country,
+      ${PROVENANCE_SELECT}
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
      WHERE i.id = $1 AND ${availabilityVisibleSql()}`,
     [id],
   );
