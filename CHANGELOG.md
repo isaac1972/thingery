@@ -57,8 +57,9 @@ may change without a major version bump.
   by ops get their listings checked against their own source (stock API, feed
   diff, or listing-page health); one failed check hides an item from search and
   `get_item` (fail-closed), a second check or a 72 h deadline removes it, and
-  the next healthy check relists it. Every transition is audited. See
-  `docs/sync.md`.
+  the next healthy check relists it. Every transition is audited. Shops on sync
+  must run the import CLI **without** `--delist-missing` — the state machine
+  owns delisting. See `docs/sync.md`.
 
 - Order messages have a private read position: each party tracks its own read
   marker via the new `mark_read` tool; per-message unread state is viewer-scoped
