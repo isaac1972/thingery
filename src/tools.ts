@@ -6,7 +6,7 @@ import { pool } from "./db.js";
 import { resolveShippingQuote, getSellerDefaultOrigin, listingParcel } from "./shipping-quotes.js";
 import { resolveCategory } from "./categories.js";
 import { aliasResolutionNote, describeCategoryNote } from "./categories.js";
-import { buyerShippingCents, categoryChildren, getCategory, getItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, missingShippingDetails, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
+import { buyerShippingCents, categoryChildren, getCategory, getItem, getPublicItem, createItem, listCategories, ItemTransitionError, ListingLimitError, listingQuota, type ListingQuota, MAX_SHIPPING_PRICE_CENTS, missingShippingDetails, myItems, searchItems, SEARCH_MAX_OFFSET, ShippingPriceError, undeclaredKeyUsage, updateItem, visibleInFeeds } from "./items.js";
 import { AttributeValidationError, attributeShapeErrors, attributeIssues, type AttributeIssue } from "./attributes.js";
 import { shopOriginOf } from "./go-redirect.js";
 import { saveIntent, listIntents, updateIntentMute, deleteIntent, listMatches, IntentLimitError, IntentValidationError, type IntentRow } from "./intents.js";
@@ -1389,11 +1389,17 @@ export function registerTools(
         "Removed or operator-suspended items return not_found to everyone (the seller sees those in their own listings). " +
         "On card-only deployments (card_only_mode: true) orderable/payment_available apply card-only rules and " +
         "payment_unavailable_reason names the blocker; 'off_platform' is never a fallback there. " +
+        "Listings our availability engine has unverified or delisted (sold at the source shop) also return not_found " +
+        "until a re-check restores them. " +
         CONTENT_PROVENANCE_NOTE,
       inputSchema: { id: z.string().uuid() },
     },
     async (args) => {
-      const item = await getItem(args.id);
+      // THI-3122 PR 4 (spec §3.1): the availability fence — verify/delisted
+      // items read as not_found here and in the chat twin, same treatment as
+      // deleted/suspended below (spec protected-touch note: the single
+      // call-site getItem → getPublicItem switch).
+      const item = await getPublicItem(args.id);
       // Report-moderation spec PR 2: `suspended` is moderator-hidden — the
       // same not_found a deleted item gets, for every caller (no owner
       // carve-out; the seller sees the suspension in their own my_listings).

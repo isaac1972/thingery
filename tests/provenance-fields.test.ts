@@ -355,6 +355,17 @@ describe.skipIf(!available)("provenance SQL aliases (THI-3120 spec §3.1/§7)", 
   });
 
   it("THI-1798 F3 guard: payout columns still selected on every touched query", async () => {
+    // THI-3122 PR 4 merge (THI-3228): the availability fence now hides
+    // verify/delisted items from searchItems, and the preceding getItem test
+    // leaves refItemId delisted. Relist it first so the row the guard looks
+    // up is fence-visible — the fence and the payout-column guard keep both
+    // of their intents (a delisted item must disappear; a live item must
+    // still carry seller_payout_ready/seller_stripe_country).
+    await db.query(
+      `INSERT INTO item_availability (item_id, status, last_checked_at) VALUES ($1, 'live', now())
+       ON CONFLICT (item_id) DO UPDATE SET status = 'live'`,
+      [refItemId],
+    );
     const items = await searchItems({ limit: 50 });
     const ref = items.find((i) => i.id === refItemId) as unknown as Record<string, unknown>;
     console.log("DEBUG ref keys:", Object.keys(ref ?? {}).join(","));

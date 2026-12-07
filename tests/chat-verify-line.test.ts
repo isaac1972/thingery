@@ -14,7 +14,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/items.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/items.js")>();
-  return { ...actual, getItem: vi.fn() };
+  // THI-3122 PR 4: the create_order gate reads via getPublicItem now (the
+  // availability fence) — both reads are mocked so the gate is hermetic.
+  return { ...actual, getItem: vi.fn(), getPublicItem: vi.fn() };
 });
 vi.mock("../src/stripe.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/stripe.js")>();
@@ -29,7 +31,7 @@ vi.mock("../src/address-verification.js", async (importOriginal) => {
   return { ...actual, verifyOrderAddress: vi.fn() };
 });
 
-import { getItem } from "../src/items.js";
+import { getItem, getPublicItem } from "../src/items.js";
 import { verifyOrderAddress } from "../src/address-verification.js";
 import { chatTurn, normalizeOrderArgs, orderWriteGate } from "../src/chat.js";
 import type { SellerRow } from "../src/db.js";
@@ -76,8 +78,10 @@ function canonicalArgs(over: Record<string, unknown> = {}): Record<string, unkno
 
 beforeEach(() => {
   vi.mocked(getItem).mockReset();
+  vi.mocked(getPublicItem).mockReset();
   vi.mocked(verifyOrderAddress).mockReset();
   vi.mocked(getItem).mockResolvedValue(itemRow);
+  vi.mocked(getPublicItem).mockResolvedValue(itemRow);
 });
 
 describe("gate verification line (spec §6: one line on the order card)", () => {
@@ -138,14 +142,17 @@ describe("gate verification line (spec §6: one line on the order card)", () => 
 
   it("THI-1932 F1: suspended and deleted items are 'Item not found.' at the gate — the card never renders moderated content", async () => {
     vi.mocked(getItem).mockResolvedValue({ ...itemRow, status: "suspended" } as typeof itemRow);
+    vi.mocked(getPublicItem).mockResolvedValue({ ...itemRow, status: "suspended" } as typeof itemRow);
     const suspended = await orderWriteGate("create_order", canonicalArgs(), seller);
     expect(suspended).toEqual({ outcome: "error", error: "Item not found." });
     vi.mocked(getItem).mockResolvedValue({ ...itemRow, status: "deleted" } as typeof itemRow);
+    vi.mocked(getPublicItem).mockResolvedValue({ ...itemRow, status: "deleted" } as typeof itemRow);
     const deleted = await orderWriteGate("create_order", canonicalArgs(), seller);
     expect(deleted).toEqual({ outcome: "error", error: "Item not found." });
     // Reserved keeps its card-then-execute-refusal flow (the buyer gets the
     // specific item_unavailable feedback, not a misleading not-found).
     vi.mocked(getItem).mockResolvedValue({ ...itemRow, status: "reserved" } as typeof itemRow);
+    vi.mocked(getPublicItem).mockResolvedValue({ ...itemRow, status: "reserved" } as typeof itemRow);
     const reserved = await orderWriteGate("create_order", canonicalArgs(), seller);
     expect(reserved.outcome).toBe("gate");
   });

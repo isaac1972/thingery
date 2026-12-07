@@ -201,7 +201,25 @@ export async function createOrder(
       [input.itemId],
     );
     const row = item.rows[0];
-    if (!row || (await db.query("SELECT status FROM items WHERE id = $1", [input.itemId])).rows[0].status === "deleted") {
+    // THI-3122 PR 4 (spec §3.1, fail-closed): a listing our availability
+    // engine has hidden (verify/delisted — sold at the source shop, or under
+    // first-signal verification) is not orderable, exactly like a deleted
+    // one: "Item not found.", before any reservation or payment step, with no
+    // reason leak. items.status stays untouched (availability is a side
+    // table), so this check is what keeps a stale cached id from buying an
+    // already-sold item; it re-rows inside the same transaction as the
+    // reservation, so a relist landing mid-order races the fence, not the
+    // sale.
+    const availability = await db.query<{ hidden: string | null }>(
+      `SELECT a.status AS hidden FROM item_availability a
+        WHERE a.item_id = $1 AND a.status IN ('verify','delisted')`,
+      [input.itemId],
+    );
+    if (
+      !row ||
+      availability.rows[0]?.hidden != null ||
+      (await db.query("SELECT status FROM items WHERE id = $1", [input.itemId])).rows[0].status === "deleted"
+    ) {
       throw new OrderFlowError("not_found", "Item not found.");
     }
     if (row.seller_id === input.buyerId) {
