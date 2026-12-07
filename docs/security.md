@@ -994,6 +994,24 @@ worst-case damage, "Exploitability" is how practical the attack is today.
      proxy-rotated farming is only IP-rate-limited — the ramp is what makes each farmed
      account expensive; (c) signup 409 email enumeration remains an open API2 item, out of
      scope here. Fixes 3–4 below remain open.
+  1b. **Active-cap enforcement completeness (THI-3342 PR 1; Security verdict THI-3346
+     BC-3).** Every write path that moves a listing INTO `status='active'` is enumerated:
+     `createItem` (cap-checked before the embeddings call, unchanged) and the
+     `updateItem` relist `stored → active` (cap-checked as of THI-3342 PR 1 — the
+     bypass where 200 stored items could be flipped active is closed; only the
+     active-slot arithmetic gates the relist, the daily-create half of the quota is for
+     creates). Deliberate exemptions, by design: order-flow restores and the dispute
+     `restoreTo` path (`src/orders.ts` / `src/order-flow.ts` — a buyer-paid item
+     returning to sale must never be cap-blocked; over-cap states arising from restores
+     or grandfathering are tolerated and metered, never auto-rejected) and the operator
+     reinstate path (`src/routes.ts`, trusted ops, no seller session). The default
+     active cap is deployment-configurable as of THI-3342 PR 1, via generic ops
+     channels only: env `SELLER_ACTIVE_ITEM_CAP` (digits, clamped 1–200, unset ⇒ 200 =
+     today's behavior) and an ops-written per-seller override
+     `sellers.profile.limits.active_item_cap` (digits-only JSONB integer 0–200; 0
+     freezes that one seller; invalid/absent ⇒ env default). Effective limit =
+     min(ramp ceiling, override ?? env default) — the module constant stays the hard
+     ceiling no configuration can widen.
   2. Security event logging as structured JSON lines (signup, login success/failure,
      rate-limit rejections, listing create/update/delete, image upload, intent writes) — never logging
      secrets or full payloads. Ship to stdout; Caddy/Docker capture is enough for now.
