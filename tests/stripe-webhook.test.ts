@@ -1067,6 +1067,81 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     expect(rev.rows.length).toBe(0); // won representment — payout stands
     expect(reversalCalls).toBe(0);
   });
+
+  // --- THI-3342 PR 2: billing ingest tolerance + BC-2 Option A ids-only
+  // redaction extension (Security verdict THI-3346).
+
+  it("subscription-mode checkout.session.completed: stored + acked, no order side-effects, no process_error (tolerance)", async () => {
+    const ev = event("checkout.session.completed", {
+      id: `cs_sub_${n0}`, object: "checkout_session", mode: "subscription",
+      payment_status: "paid", subscription: `sub_${n0}`, customer: `cus_${n0}`,
+      // PII bait: must never reach the store even though the event is money-adjacent
+      customer_details: { email: "sub.buyer@example.com" },
+      metadata: { seller_email: "sub.seller@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ received: true });
+    const we = await db.query(
+      "SELECT processed_at, process_error, payload FROM webhook_events WHERE external_id = $1",
+      [ev.id],
+    );
+    expect(we.rows[0].processed_at).not.toBeNull();
+    expect(we.rows[0].process_error).toBeNull();
+    expect(we.rows[0].payload.object_ids).toEqual({ subscription: `sub_${n0}`, customer: `cus_${n0}` });
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("example.com");
+    expect(p).not.toContain("metadata");
+    expect(p).not.toContain("customer_details");
+    // the order handler never saw it: no order rows created/changed
+    const orders = await db.query("SELECT count(*)::int AS c FROM orders WHERE checkout_session_id = $1", [`cs_sub_${n0}`]);
+    expect(orders.rows[0].c).toBe(0);
+  });
+
+  it("order-mode checkout.session.completed keeps processing + gains ids-only object_ids (additive, redaction intact)", async () => {
+    const order = await seedOrder();
+    const ev = event("checkout.session.completed", {
+      id: order.checkout_session_id, object: "checkout_session", mode: "payment",
+      payment_status: "paid", payment_intent: `pi_obj_${n0}`, customer: `cus_obj_${n0}`,
+      amount_total: 10750, currency: "eur",
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const o = await db.query("SELECT status, payment_intent_id FROM orders WHERE id = $1", [order.id]);
+    expect(o.rows[0].status).toBe("sold"); // order flow unchanged
+    expect(o.rows[0].payment_intent_id).toBe(`pi_obj_${n0}`);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    // additive keys only — the ids the billing reconciler ignores on order events
+    expect(we.rows[0].payload.object_ids).toEqual({ subscription: null, customer: `cus_obj_${n0}` });
+    expect(Object.keys(we.rows[0].payload).sort()).toEqual([
+      "account_scope", "id", "livemode", "object_id", "object_ids", "object_type", "type",
+    ]);
+  });
+
+  it("billing event object_ids: expanded objects and non-id values drop to null (ids-only forever)", async () => {
+    const ev = event("customer.subscription.updated", {
+      id: `sub_x_${n0}`, object: "subscription",
+      customer: { object: "customer", email: "expanded@example.com" }, // expanded object, not an id
+      latest_invoice: "in_ok", // plain id passes
+      metadata: { seller_email: "never@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: null, latest_invoice: "in_ok" });
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("example.com");
+    expect(p).not.toContain("metadata");
+  });
+
+  it("non-billing types keep the exact pre-THI-3342 payload key set (no object_ids key)", async () => {
+    const ev = event("payout.failed", { id: `po_${n0}`, object: "payout" });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(Object.keys(we.rows[0].payload).sort()).toEqual(["account_scope", "id", "livemode", "object_id", "object_type", "type"]);
+    expect(we.rows[0].payload.object_ids).toBeUndefined();
+  });
 });
 
 // ---------------------------------------------------------------------------

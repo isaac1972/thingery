@@ -60,6 +60,31 @@ export function stripeWebhookRouter(cfg: OrderFlowConfig = orderFlowConfig()): R
  *  with the SDK's v2 parseEventNotification (its own destination secret)
  *  and the full account fetched via fetchRelatedObject (thin payloads
  *  carry ids only, F6-friendly: we store ids and statuses, never PII). */
+
+// F6 additive extension (THI-3342 PR 2; Security verdict THI-3346 BC-2
+// Option A): subscription-billing event types whose ingest payload may carry
+// `object_ids` — the related Stripe object ids the billing reconciler fetches
+// authoritative state from the API with (webhooks are triggers, never truth;
+// the store keeps no metadata/emails/URLs, so the reconciler MUST have these
+// ids to resolve anything fail-closed). Deliberately minimal: only relation
+// fields whose values are Stripe ids in unexpanded webhook payloads. The
+// order-side `checkout.session.completed` object_id (the cs_ id) was always
+// stored; these keys add the subscription/customer/invoice handles.
+const BILLING_EVENT_ID_FIELDS: Record<string, string[]> = {
+  "checkout.session.completed": ["subscription", "customer"],
+  "customer.subscription.created": ["customer"],
+  "customer.subscription.updated": ["customer", "latest_invoice"],
+  "customer.subscription.deleted": ["customer"],
+  "invoice.payment_failed": ["customer", "subscription"],
+  "invoice.paid": ["customer", "subscription"],
+};
+
+/** Id-prefix guard for the object_ids extractor: a value qualifies only if it
+ *  is a string that looks like a Stripe id (cs_/cus_/in_/sub_/pi_). This is
+ *  what keeps the extension ids-only forever — an expanded object, an email,
+ *  or any other free-form value drops to null instead of being stored. */
+const STRIPE_ID_PREFIXES = ["cs_", "cus_", "in_", "sub_", "pi_"];
+
 export function stripeV2WebhookRouter(cfg: OrderFlowConfig = orderFlowConfig()): Router {
   const router = express.Router();
   router.post(
@@ -188,7 +213,7 @@ async function ingestStripeWebhook(
   // THI-1711: account_scope records the accepted class (additive key, no
   // schema change) — observability of what the binding let through.
   onEventId(event.id);
-  const payload = {
+  const payload: Record<string, unknown> = {
     id: event.id,
     type: event.type,
     livemode: event.livemode,
@@ -197,6 +222,28 @@ async function ingestStripeWebhook(
     account_scope:
       typeof event.account === "string" && event.account.startsWith("acct_") ? "connect" : "platform",
   };
+
+  // F6 additive extension (THI-3342 PR 2; Security verdict THI-3346 BC-2
+  // Option A): for an explicit allowlist of subscription-billing event types,
+  // ALSO store the related object ids the billing reconciler needs to fetch
+  // authoritative state from the Stripe API — the ingest store keeps no
+  // metadata, no emails, no hosted_invoice_url, nothing free-form. Ids only,
+  // and only ids matching the known Stripe id prefixes: anything else (an
+  // expanded object, a changed field type) is dropped to null by the strict
+  // extractor, so this can never widen into PII storage. Non-allowlisted
+  // types keep the exact pre-existing payload key set (pinned by tests).
+  const idFields = BILLING_EVENT_ID_FIELDS[event.type];
+  if (idFields) {
+    const obj = event.data.object as unknown as Record<string, unknown>;
+    const objectIds: Record<string, string | null> = {};
+    for (const field of idFields) {
+      const value = obj[field];
+      objectIds[field] = typeof value === "string" && STRIPE_ID_PREFIXES.some((p) => value.startsWith(p))
+        ? value
+        : null;
+    }
+    payload.object_ids = objectIds;
+  }
 
   // F5 acceptance: a test-mode event must never touch live orders (§6.7).
   if (event.livemode !== (cfg.stripeMode === "live")) {
@@ -644,6 +691,14 @@ export async function processStripeEvent(event: Stripe.Event, db: PoolClient, cf
   switch (type) {
     case "checkout.session.completed": {
       const session = event.data.object as unknown as Stripe.Checkout.Session;
+      // THI-3342 PR 2: subscription-mode sessions (the billing tier flow) are
+      // not order money — the billing reconciler owns them via its own
+      // Stripe-API fetch keyed on the stored object ids. Skip cleanly here:
+      // stored + acknowledged with no process_error noise, the order handler
+      // never sees them. (Today it would also no-op — subscription sessions
+      // carry no payment_intent — but the skip is explicit, pinned by test,
+      // and future-proof against handler drift.)
+      if (session.mode !== undefined && session.mode !== "payment") return;
       if (session.payment_status !== "paid") return; // F5: processing ≠ paid
       await handlePaymentSuccess(db, event, cfg, session);
       return;
