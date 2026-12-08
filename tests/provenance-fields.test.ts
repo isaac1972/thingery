@@ -19,7 +19,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { itemToPublic } from "../src/tools.js";
-import { getItem, searchItems } from "../src/items.js";
+import { getItem, getPublicItem, searchItems } from "../src/items.js";
 import type { ItemRow } from "../src/db.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -386,5 +386,55 @@ describe.skipIf(!available)("provenance SQL aliases (THI-3120 spec §3.1/§7)", 
     const items = await searchItems({ limit: 50 });
     const matches = items.filter((i) => i.id === optOutItemId);
     expect(matches.length).toBe(1);
+  });
+
+  // THI-3361 regression guard: THI-3122 PR 4 rewrote getPublicItem without
+  // PROVENANCE_SELECT/PROVENANCE_JOIN while its docstring kept promising
+  // "exactly getItem's row shape" — get_item payloads for referral items lost
+  // seller_name/seller_url/seller_image_badge and the availability pair in
+  // prod. This pins the alias parity at the SQL layer AND the canonical
+  // payload fields at the itemToPublic layer (what MCP get_item emits),
+  // plus the first-party key allowlist so any future dropped/added alias
+  // fails here first. The fence itself stays covered by sync-visibility tests.
+  it("getPublicItem: mirrors getItem's provenance aliases and payload fields (THI-3361)", async () => {
+    // Order-independent live availability row (the F3 guard relists refItemId,
+    // but nothing here should depend on test order).
+    await db.query(
+      `INSERT INTO item_availability (item_id, status, last_checked_at) VALUES ($1, 'live', $2)
+       ON CONFLICT (item_id) DO UPDATE SET status = 'live', last_checked_at = EXCLUDED.last_checked_at`,
+      [refItemId, new Date("2026-12-07T08:00:00Z")],
+    );
+    const pub = (await getPublicItem(refItemId)) as unknown as Record<string, unknown>;
+    const own = (await getItem(refItemId)) as unknown as Record<string, unknown>;
+    // SQL layer: every provenance alias identical on both reads.
+    for (const key of ["shop_name", "shop_url", "shop_badge_raw", "availability_status", "availability_checked_at"]) {
+      expect(pub[key]).toEqual(own[key]);
+    }
+    expect(pub.shop_name).toBe("Ref Shop");
+    expect(pub.availability_status).toBe("live");
+
+    // Payload layer (what get_item actually returns): the five canonical keys.
+    const pubPayload = itemToPublic(pub as never) as Record<string, unknown>;
+    expect(pubPayload.seller_name).toBe("Ref Shop");
+    expect(pubPayload.seller_url).toBe("https://refshop.example");
+    expect(pubPayload.seller_image_badge).toBe(true);
+    expect(pubPayload.availability_status).toBe("live");
+    expect(pubPayload.availability_last_checked).toBe("2026-12-07T08:00:00.000Z");
+
+    // First-party row: aliases exist but stay null for shop fields (shape
+    // parity, never fabricated provenance), and the payload key set equals
+    // the frozen get_item-surface allowlist — any stray alias fails here.
+    // First-party rows sync too: seed a live engine row for the pair.
+    await db.query(
+      `INSERT INTO item_availability (item_id, status, last_checked_at) VALUES ($1, 'live', $2)
+       ON CONFLICT (item_id) DO UPDATE SET status = 'live', last_checked_at = EXCLUDED.last_checked_at`,
+      [firstPartyItemId, new Date("2026-12-07T08:00:00Z")],
+    );
+    const firstPub = (await getPublicItem(firstPartyItemId)) as unknown as Record<string, unknown>;
+    expect(firstPub.shop_name).toBeNull();
+    expect(firstPub.shop_url).toBeNull();
+    expect(firstPub.availability_status).toBe("live");
+    const firstPayload = itemToPublic(firstPub as never) as Record<string, unknown>;
+    expect(Object.keys(firstPayload).sort()).toEqual([...PAYLOAD_KEY_ALLOWLIST, "payment_available"].sort());
   });
 });
