@@ -95,6 +95,14 @@ services:
       STRIPE_CONNECT_WEBHOOK_SECRET_PREVIOUS: ${STRIPE_CONNECT_WEBHOOK_SECRET_PREVIOUS:-}
       STRIPE_EVENT_DESTINATION_SECRET: ${STRIPE_EVENT_DESTINATION_SECRET:-}
       STRIPE_EVENT_DESTINATION_SECRET_PREVIOUS: ${STRIPE_EVENT_DESTINATION_SECRET_PREVIOUS:-}
+      # Billing job knobs (THI-3342 / platform runbook docs/runbooks/billing-job.md).
+      # Passthrough only, empty by default: the sandbox billing job reads them from
+      # the app container env it execs into. BILLING_METER_CHECK_SELLER_IDS pins the
+      # sellers the accuracy self-check compiles caps for; BILLING_SELF_CHECK_DIST
+      # points the compiled-cap probe at the deployed dist path (/app/dist/items.js —
+      # the engine's default /app/dist/src/items.js assumes the source layout).
+      BILLING_METER_CHECK_SELLER_IDS: ${BILLING_METER_CHECK_SELLER_IDS:-}
+      BILLING_SELF_CHECK_DIST: ${BILLING_SELF_CHECK_DIST:-}
       # Card-only mode (THI-1625, thi1611 spec §B): commercial policy flags,
       # passthrough only — values live in the VPS .env. Empty CARD_ONLY_MODE
       # keeps the default (off: off-platform orders stay available). With the
