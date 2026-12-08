@@ -644,12 +644,21 @@ export async function getItem(id: string): Promise<ItemRow | null> {
  *  treatment as deleted/suspended — no reason leak). Owner flows (update
  *  gates, destructive-update cards, seller summaries for the owner's own
  *  management) keep using getItem; the MCP get_item handler and its chat twin
- *  use THIS. */
+ *  use THIS.
+ *  THI-3361: PR 4's rewrite of this query dropped PROVENANCE_SELECT and the
+ *  item_availability join while the docstring kept promising getItem's row
+ *  shape — get_item payloads for referral items lost seller_name/seller_url/
+ *  seller_image_badge and the availability_* pair (the P3 contract that had
+ *  already shipped and been verified live). The aliases ride the row again;
+ *  the fence stays on availabilityVisibleSql() (NOT EXISTS form), so it does
+ *  not depend on the join. */
 export async function getPublicItem(id: string): Promise<ItemRow | null> {
   const { rows } = await pool.query<ItemRow>(
     `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-      s.stripe_account_country AS seller_stripe_country
+      s.stripe_account_country AS seller_stripe_country,
+      ${PROVENANCE_SELECT}
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
      WHERE i.id = $1 AND ${availabilityVisibleSql()}`,
     [id],
   );
