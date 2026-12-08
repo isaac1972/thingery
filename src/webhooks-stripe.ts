@@ -85,6 +85,29 @@ const BILLING_EVENT_ID_FIELDS: Record<string, string[]> = {
  *  or any other free-form value drops to null instead of being stored. */
 const STRIPE_ID_PREFIXES = ["cs_", "cus_", "in_", "sub_", "pi_"];
 
+/** THI-3368: clover-API invoice objects (2025-04-30.basil and later) no longer
+ *  carry a top-level `subscription` field — the generating subscription now
+ *  rides each invoice line as `lines.data[].subscription` (an id or null per
+ *  line). Reads ONLY the delivered payload (single-event locality: no
+ *  cross-event correlation, no expansion, no API fetch) and returns the one
+ *  DISTINCT `sub_`-prefixed id found across the lines; null when zero or when
+ *  several distinct subscriptions share the invoice (ambiguous — fail-closed,
+ *  never guess which seller a dunning notice belongs to; the billing engine's
+ *  invoice_missing_notice_parts alert keeps that case visible). The returned
+ *  value passes the same strict `^sub_` guard as every other subscription id,
+ *  so this stays structurally incapable of storing anything but an id. */
+function subscriptionIdFromInvoiceLines(obj: Record<string, unknown>): string | null {
+  const data = (obj.lines as { data?: unknown } | undefined)?.data;
+  if (!Array.isArray(data)) return null;
+  const ids = new Set<string>();
+  for (const line of data) {
+    const value = (line as { subscription?: unknown } | null)?.subscription;
+    if (typeof value === "string" && value.startsWith("sub_")) ids.add(value);
+  }
+  if (ids.size !== 1) return null;
+  return ids.values().next().value ?? null;
+}
+
 export function stripeV2WebhookRouter(cfg: OrderFlowConfig = orderFlowConfig()): Router {
   const router = express.Router();
   router.post(
@@ -241,6 +264,14 @@ async function ingestStripeWebhook(
       objectIds[field] = typeof value === "string" && STRIPE_ID_PREFIXES.some((p) => value.startsWith(p))
         ? value
         : null;
+    }
+    // THI-3368: clover-API invoices deliver no top-level `subscription`, so
+    // the direct read above lands null — derive the id from the delivered
+    // lines instead. Only when null: a legacy payload's top-level id keeps
+    // precedence (backward compat), and the helper re-applies the `sub_`
+    // prefix guard on everything it returns.
+    if (event.type === "invoice.payment_failed" && objectIds.subscription === null) {
+      objectIds.subscription = subscriptionIdFromInvoiceLines(obj);
     }
     payload.object_ids = objectIds;
   }

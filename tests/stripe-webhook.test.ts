@@ -1142,6 +1142,92 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     expect(Object.keys(we.rows[0].payload).sort()).toEqual(["account_scope", "id", "livemode", "object_id", "object_type", "type"]);
     expect(we.rows[0].payload.object_ids).toBeUndefined();
   });
+
+  // --- THI-3368: clover-API invoices dropped the top-level `subscription`
+  // field; the generating subscription id now rides lines.data[].subscription.
+
+  it("invoice.payment_failed (clover shape): subscription id derived from lines, no top-level field", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_clv_${n0}`, object: "invoice",
+      customer: `cus_clv_${n0}`,
+      // clover API: NO top-level `subscription` — the id rides the lines;
+      // non-subscription lines (invoice items) carry null there
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_a_${n0}`, object: "line_item", subscription: `sub_clv_${n0}`, amount: 1900 },
+          { id: `il_b_${n0}`, object: "line_item", subscription: null, amount: 500 },
+        ],
+      },
+      // PII bait: hosted url + metadata must never reach the store
+      hosted_invoice_url: "https://pay.example.com/inv/clv",
+      metadata: { seller_email: "dun.seller@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_clv_${n0}`, subscription: `sub_clv_${n0}` });
+    // same key set as the PR2 envelope — derivation changed the VALUE source only
+    expect(Object.keys(we.rows[0].payload.object_ids).sort()).toEqual(["customer", "subscription"]);
+    // THI-1711 binding-8 pin: no free-form text, not even an '@' anywhere
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("@");
+    expect(p).not.toContain("metadata");
+    expect(p).not.toContain("https");
+  });
+
+  it("invoice.payment_failed (legacy shape): top-level subscription keeps precedence over lines", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_leg_${n0}`, object: "invoice",
+      customer: `cus_leg_${n0}`,
+      subscription: `sub_leg_${n0}`,
+      lines: {
+        object: "list",
+        data: [{ id: `il_c_${n0}`, object: "line_item", subscription: `sub_lineside_${n0}` }],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_leg_${n0}`, subscription: `sub_leg_${n0}` });
+  });
+
+  it("invoice.payment_failed: non-sub_ values in lines drop to null (prefix guard)", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_gbg_${n0}`, object: "invoice",
+      customer: `cus_gbg_${n0}`,
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_d_${n0}`, object: "line_item", subscription: "cus_wrong_prefix" },
+          { id: `il_e_${n0}`, object: "line_item", subscription: { object: "subscription", id: `sub_exp_${n0}` } }, // expanded
+        ],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_gbg_${n0}`, subscription: null });
+    expect(JSON.stringify(we.rows[0].payload)).not.toContain("sub_exp_");
+  });
+
+  it("invoice.payment_failed: ambiguous multi-subscription invoice drops to null (fail-closed)", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_amb_${n0}`, object: "invoice",
+      customer: `cus_amb_${n0}`,
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_f_${n0}`, object: "line_item", subscription: `sub_one_${n0}` },
+          { id: `il_g_${n0}`, object: "line_item", subscription: `sub_two_${n0}` },
+        ],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_amb_${n0}`, subscription: null });
+  });
 });
 
 // ---------------------------------------------------------------------------
