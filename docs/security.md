@@ -447,7 +447,15 @@ phishing concerns — threat-model them before building, not after.
   pattern and its ordering (a citation whose timestamp is regex-valid but unparsable is
   flagged `malformed`, not crashed on — THI-1646 F1) for approvals submitted at or after
   2026-11-27T00:00:00Z. Post-effective mechanical re-approvals (THI-836 sweep,
-  update-merge carve-out) cite the existing predating verdict (Decision 7). The "never push to
+  update-merge carve-out) cite the existing predating verdict (Decision 7). **Queue-sweep
+  discovery** (2026-12-08, THI-3372/THI-3373): GitHub `review_requested` events for the
+  reviewer arm are consumed by nothing — approvals fire only when a Security-side review
+  task exists, so a PR can sit pending invisibly (observed on PRs #584/#585, 2026-12-08).
+  A standing sweep (every 4h UTC) lists open PRs with
+  `thingery-review-machine` in requested reviewers and zero submitted machine reviews,
+  dedupes on PR + head SHA (a moved head re-opens coverage), opens one Security review
+  task per uncovered PR (bounded at 3 per pass), and never merges — discovery only;
+  verdicts stay task-gated. The "never push to
   main" convention is enforced by GitHub, not just discipline. R1 in §9 is struck (gate live).
   `deploy` is intentionally not a required check (it runs push-to-main only and never on
   PRs).
@@ -1107,7 +1115,9 @@ anyone can run it anytime.
 4. **Supply-chain hygiene (standing rules):** lockfile-only installs (`npm ci` in CI,
    already the case), no new runtime dependency without a Security review comment,
    watch for typosquats when adding packages, and pin GitHub Actions to full SHAs
-   (currently `appleboy/ssh-action@v1` is tag-pinned — tighten when touching deploy).
+   (deploy.yml carries no third-party action since THI-3449 — its deploy client is a
+   directly fetched drone-ssh binary verified against a pinned sha256; every remaining
+   `uses:` is a full-SHA pin).
 
 **Automated detection — the weekly sweep (`deps-audit-sweep.yml`):** cadence item 2's
 manual weekly look is backed by a scheduled workflow that re-runs the exact CI gate

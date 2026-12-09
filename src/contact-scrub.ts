@@ -22,7 +22,7 @@ export type ContactScrubRule =
   | "service_word"
   | "contact_link";
 
-export type ScreenedField = "title" | "notes" | "reference_images" | "review";
+export type ScreenedField = "title" | "notes" | "reference_images" | "review" | "display_name";
 
 export interface ContactScrubHit {
   rule: ContactScrubRule;
@@ -55,6 +55,27 @@ const HANDLE = /(?:^|[^@\w])@([A-Za-z0-9_]{2,30})\b/;
 // runs (dates, "size 43") never trip.
 const PHONE = /\+?[0-9][0-9\s().-]{5,}[0-9]/g;
 
+// THI-3481 R1: zero-width characters (ZWSP/ZWNJ/ZWJ, word joiner, BOM)
+// split a service word or digit run into pieces the ASCII rules never see
+// ("wha\u200Btsapp"). Stripped during screening only — never from stored
+// or published values. Over-blocking direction accepted, same posture as
+// every rule here: a legit ZWNJ-using name is rephraseable, a folded
+// contact string is a fraud vector.
+const ZERO_WIDTH = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
+
+/** Screening identity for every screened text field (THI-3481 R1): the
+ *  rules below are ASCII-oriented, so raw text is canonicalized first —
+ *  NFKC folds compatibility forms back to ASCII (full-width ｗｈａｔｓａｐｐ
+ *  → "whatsapp", ＠ → "@", full-width digits → ASCII digits), and the
+ *  zero-width family is dropped. Applied inside the ONE choke point so
+ *  title, notes, review and display_name all inherit it; stored values are
+ *  never rewritten (reject-never-rewrite). Known limit: NFKC does not fold
+ *  cross-script confusables (Cyrillic "а" in "whаtsapp" survives) — noted
+ *  residual, separate ticket if the fraud cost ever demands it. */
+function foldForScreening(text: string): string {
+  return text.normalize("NFKC").replace(ZERO_WIDTH, "");
+}
+
 const RULE_PATTERNS: Array<{ rule: ContactScrubRule; re: RegExp }> = [
   { rule: "url", re: URL },
   { rule: "email", re: EMAIL },
@@ -62,7 +83,11 @@ const RULE_PATTERNS: Array<{ rule: ContactScrubRule; re: RegExp }> = [
 ];
 
 /** Screens one field's text; returns the first hit or null. */
-function screenText(text: string, field: ScreenedField): ContactScrubHit | null {
+function screenText(rawText: string, field: ScreenedField): ContactScrubHit | null {
+  // THI-3481 R1: match on the folded form (foldForScreening above); the
+  // `match` substring may come from that form but is never logged or
+  // serialized — messages use only rule + field.
+  const text = foldForScreening(rawText);
   for (const { rule, re } of RULE_PATTERNS) {
     const m = text.match(re);
     if (m) return { rule, field, match: m[0] };
@@ -105,6 +130,30 @@ export function screenContactInfo(fields: { title: string; notes: string }): Con
 export function screenReviewText(text: string): ContactScrubHit | null {
   return screenText(text, "review");
 }
+
+// Display names (THI-980, CEO-approved proposal on THI-980): a display_name
+// publishes on every name-bearing public surface (seller profiles/cards via
+// sellerToPublic, order-review first names, order party names), and a
+// deliberately chosen name can smuggle the same contact content the wanted
+// and review screens already block — an unguarded second channel for
+// off-platform luring (ADR 0007), plus third-party PII publication (a name
+// can carry someone else's email/phone). Same reject-never-rewrite posture
+// at the write path (L1: signup) and a read-time mask backstop (L2) for
+// legacy rows and future write paths that forget validation. The rejection
+// message below is fully generic — it never names which rule tripped, so a
+// hit cannot be used as an oracle to evade the screening one rule at a time
+// (same anti-oracle discipline as reviews).
+
+/** Screens one display name; returns the first hit or null. */
+export function screenDisplayName(text: string): ContactScrubHit | null {
+  return screenText(text, "display_name");
+}
+
+/** Generic display-name contact-screening rejection — never names which
+ *  rule tripped, nor even the rule families (no one-rule-at-a-time evasion
+ *  oracle; same discipline as REVIEW_CONTACT_MESSAGE). */
+export const DISPLAY_NAME_CONTACT_MESSAGE =
+  "Names can't include contact details — please use the name you go by.";
 
 // THI-442 rider W1: reference_images are http(s) URLs by construction, so
 // the text-field URL rule would reject all of them — the contact risk is a

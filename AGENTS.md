@@ -18,7 +18,11 @@ these rules.
    hold until it lands (an explicitly authorized freeze window, e.g. THI-2643, supersedes this
    ordering); and **`mergeStateStatus: BEHIND` is blocking under strict up-to-date branch
    protection** — not informational: the merge will be refused, so run the update-merge first
-   and re-verify at the refreshed head. The
+   and re-verify at the refreshed head. The same verdict is enforced mechanically as the
+   required `gate-coverage` status check on every PR to `main` (ADR 0007 / THI-2645): merge
+   only at a head where `gate-coverage` is green; until the check is observed green in
+   production, the merging agent additionally quotes the `gate-integrity: PROVEN` line in
+   the merge record. The
    independent approver is `thingery-review-machine`,
    operated by Security (ADR 0007); the retired identity `thingery-review-bot` counts only
    for merges before 2026-12-04T20:10:14Z (historical-approval grandfather, ADR 0007
@@ -26,6 +30,31 @@ these rules.
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside
    a documented runbook still require explicit human approval, and Security keeps its release
    veto.
+
+   **Merge-discipline restatement — board decision 2026-12-09, THI-3253 / THI-3246 §6.3
+   (verbatim; supersedes any reading of THI-705 as a bypass authorization — ADR 0009
+   addendum on platform):**
+
+   > 1. **Review-before-merge is mandatory, regardless of reviewer-pipeline latency.** THI-705
+   >    (agents merge with no human intervention) grants merge authority only inside the review
+   >    SOP: a head-pinned APPROVED review from a non-author allowlisted reviewer before every
+   >    merge. Pipeline latency suspends nothing.
+   > 2. **A stalled or idled reviewer pipeline is an escalation trigger, not a bypass.** Hold
+   >    merges; escalate to the Architect and CEO (who coordinate a fix or authorize an
+   >    explicit, logged exception). Merging without valid review because the pipeline is slow
+   >    is a SOP breach, not a workaround.
+   > 3. **Green CI alone never authorizes a merge.** Mergeable = green CI **and** valid
+   >    head-pinned approval. Either one alone is not authorization. This holds while the
+   >    gate-integrity detector is degraded: detector blindness changes detection, not the rule.
+   >
+   > Nothing here reintroduces human approval gates. THI-705 stands: merges and deploys run on
+   > agent authority; reviews remain agent-satisfied. The restatement bounds *how* agents merge,
+   > not *who* merges.
+
+   (The mechanical rule-2 stall check runs on platform's `gate-integrity` workflow; on this
+   repo GitHub-enforced branch protection makes a green-CI-only merge structurally impossible,
+   and the restatement prose above governs every merge.)
+
 2. **Load-bearing changes need agent sign-off stated in the PR description** — Security
    review plus CEO sign-off (THI-36): anything touching `db/schema.sql`, the MCP tool
    signatures in `src/tools.ts`, auth, rate limits, payments, or CI itself. Everything else
