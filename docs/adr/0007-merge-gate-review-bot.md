@@ -1,6 +1,6 @@
 # ADR 0007: Second reviewer identity (`thingery-review-bot`) and the 1-review merge gate
 
-- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage. Amended 2026-12-04 (THI-2649; origin: the PR #508 stale-approval treadmill, THI-2633/THI-2643; codified THI-2650): Consequences gain the **gated-PR-first merge-order rule** (default ordering for merges into `main`; an explicitly authorized freeze window supersedes) and the **BEHIND-is-blocking rule** — under strict up-to-date branch protection, `mergeStateStatus: BEHIND` blocks a merge attempt instead of being informational. Amended 2026-12-06 (THI-3078; trigger: incident THI-3057, public #556; Security review + CEO sign-off recorded on the change PR): rule v2 is **ACTIVATED** on the public repo — `RULE_V2_SINCE = 2026-12-06T12:00:00Z`, the platform THI-3071 declared instant — see the rule-v2-activation amendment at the end of this ADR
+- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage. Amended 2026-12-04 (THI-2649; origin: the PR #508 stale-approval treadmill, THI-2633/THI-2643; codified THI-2650): Consequences gain the **gated-PR-first merge-order rule** (default ordering for merges into `main`; an explicitly authorized freeze window supersedes) and the **BEHIND-is-blocking rule** — under strict up-to-date branch protection, `mergeStateStatus: BEHIND` blocks a merge attempt instead of being informational. Amended 2026-12-06 (THI-3078; trigger: incident THI-3057, public #556; Security review + CEO sign-off recorded on the change PR): rule v2 is **ACTIVATED** on the public repo — `RULE_V2_SINCE = 2026-12-06T12:00:00Z`, the platform THI-3071 declared instant — see the rule-v2-activation amendment at the end of this ADR. Amended 2026-12-09 (THI-3455; DevOps inspection filed by Security from the THI-3453 PR #595 machine review): Consequences gain the **native merge-base dismissal note** — approval dismissals on base-branch advances are GitHub's own `dismiss_stale_reviews` machinery (no bot exists on our side; they fire asynchronously and re-dismiss re-submissions), with the stacked-PR reviewer SOP and the platform pre-submit guard that enforces it
 - **Date:** 2026-10
 - **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR), THI-2385 (CTO Decision 1: public-repo scope ruling — raw `gh pr merge` + pre-merge coverage verification is the sanctioned public path; the driver stays platform-scoped), THI-2318 (platform rule v2: `scripts/approval-validity.mjs`, Security sign-off THI-2328), THI-2394 (rule-v2 companion + `--verify-pr` standing SOP; this amendment), THI-2627 (sweep checklist that mislabeled BEHIND informational), THI-2633 + PR #508 (stale-approval treadmill evidence: four proven-pure update-merge rounds), THI-2643 (one-shot freeze that landed it in one round), THI-2649 (standing-rule source), THI-2650 (this amendment); Amended 2026-12-04 (identity migration; THI-2214/THI-2216 plan, board direction THI-2758, security reviews THI-2601 + THI-2762): the independent approver migrates from `thingery-review-bot` to the machine user **`thingery-review-machine`** — see the identity-migration amendment at the end of this ADR; THI-3057 + public #556 (commit-id repaint accepted under v1 by the platform driver — the activation trigger), THI-3078 (rule-v2 activation on the public repo; this amendment; platform companion THI-3071 / platform PR #448)
 
@@ -658,3 +658,71 @@ CEO sign-off bar; v1 judging resumes for later merges; recorded history untouche
 - **(iii) Keeping the watermark dormant pending more drills.** Drills were complete
   (THI-2394) and THI-3057 demonstrated the v1 blind spot live; dormancy leaves the
   known-open class ungated on every future merge.
+
+---
+
+## Amendment 2026-12-09 (THI-3455): native merge-base dismissal — what it is, what it is not, and the stacked-PR SOP
+
+**Finding.** Security's THI-3453 machine review of stacked PR #595 recorded a valid,
+head-pinned machine APPROVED review (head `cfdc0598`, submitted 12:32:40Z) dismissed four
+seconds later by actor `isaac1972` with the message "The merge-base changed after
+approval." — with no push to the PR branch and no `main` movement in the window. The
+hypothesis was a merge-base state in our dismissal automation keyed too broadly (across
+PRs, polluted by the stacked base PR #593's own dismissal history).
+
+**Inspection verdict (DevOps, THI-3455): there is no dismissal automation.** The public
+repo carries zero webhooks; no script, workflow, or driver in either repo dismisses a
+review (`merge-pr.mjs` and `gate-integrity` only read reviews; `review-submit.mjs` only
+submits). The dismissals are GitHub's own `dismiss_stale_reviews` on the `main` branch
+protection (Decision 2 baseline). Actor attribution is GitHub's, to the branch-protection
+owner (`isaac1972`): PR #593's push-triggered dismissals the same morning (11:46:18Z,
+12:12Z window after real branch pushes) show the same actor with `dismissalMessage:
+null`, while base-advance dismissals carry the native message instead — one machinery,
+two message shapes. The hypothesis is refuted; there is no state of ours to re-key.
+
+**Documented native behavior (evidence from PR #595, 2026-12-09):**
+
+- **Trigger.** A base-branch advance past the PR's merge-base changes the PR's effective
+  diff, and `dismiss_stale_reviews` dismisses its approvals — even though the pinned head
+  commit never moved. This is **freshness enforcement, not content invalidation**.
+- **Asynchronous.** Dismissals are delayed background jobs, not real-time checks: #593
+  merged 12:26:33Z (moving #595's merge-base `929e3ae`→`70a50ef2`), approval #1 was
+  submitted 12:32:40Z — six minutes AFTER the move — and was still dismissed at 12:32:44Z
+  by the pending base-advance processing; the re-submitted approval #2 (same pinned head,
+  12:37:06Z) was dismissed too, at 12:47:51Z. Zero head or `main` movement in either
+  window. Re-submissions do not stick until the branch is updated onto the new base —
+  which also refutes the finding's state-refresh-on-processing inference.
+- **`mergeable_state` blind spot.** The PR reported `blocked` (branch-protection
+  precedence) the whole time it was stale — `behind` never surfaced. Our tooling must key
+  on the compare endpoint (`behind_by`), never on `mergeable_state`, to detect this state.
+- **Futility under the full baseline.** With strict up-to-date status checks, an approval
+  submitted while behind cannot merge anyway; the required branch update is a push, and
+  `require_last_push_approval` dismisses the approval again. Under the Decision 2 baseline
+  such submissions are void by construction.
+
+**Decision (intended-behavior documentation, per the THI-3455 fork).** The gate config is
+unchanged: `dismiss_stale_reviews` stays (weakening it is a Decision 2 contract change,
+not taken here). The stacked-PR reviewer SOP is: **update the branch onto the new base
+first, wait for CI, then submit the machine review on the post-update head** — the
+approve-last rule applied to base advances. The dismissed-approval heal sweep (THI-836)
+correctly declines these rescues: the merge-base move changed the patch, so the
+byte-identity equivalence predicate fails and a full machine re-review is required —
+stranded stacked PRs are re-reviewed, not swept. The platform submission helper
+(`review-submit.mjs`) now enforces the ordering mechanically: a pre-submit merge-base
+staleness guard (compare `behind_by > 0` → refusal with the remediation above) with pure
+and driver-level self-tests encoding the stacked-PR pattern (base merges between PR open
+and approval submission; fixture grounded on the #595 evidence), so the first submission
+of a stale review is refused instead of surviving to be natively dismissed. The
+post-hoc detector needs no change: it audits merged PRs only, and the re-approved head
+that eventually merges is judged on its own validity (rule v2), not on the dismissal
+noise it survived.
+
+**Rejected alternatives:**
+
+- **(i) Disabling `dismiss_stale_reviews` or exempting stacked PRs.** Weakens the
+  Decision 2 baseline for the whole repo to save one round-trip on a pattern the new
+  pre-submit guard now prevents at the source.
+- **(ii) Keying our tooling on `mergeable_state`.** The `blocked`/`behind` shadowing
+  makes it both over- and under-inclusive; the compare endpoint is the usable signal.
+- **(iii) Teaching the heal sweep to rescue changed-diff dismissals.** Would mechanically
+  re-approve a diff the verdict never covered — exactly what THI-836 forbids.
