@@ -237,7 +237,16 @@ export type SecurityEvent =
    *  a single item-only line so a direct action is never invisible to
    *  incident response. The moderator reason, dismiss note and reporter
    *  motivation NEVER reach the log (no-payload rule, §6). */
-  | { type: "moderation_action"; action: "suspend" | "takedown" | "dismiss"; report_id?: string; item_id?: string };
+  | { type: "moderation_action"; action: "suspend" | "takedown" | "dismiss"; report_id?: string; item_id?: string }
+  /** THI-2662 (THI-2659 F2): a whole-balance payout attempt was refused at
+   *  the choke-point gate with the RA5 ops fraud withhold active on the
+   *  seller's connected account (metadata.payout_fraud_hold,
+   *  docs/deploy-vps.md §5.7). One line per refused attempt so incident
+   *  response can correlate a flagged seller's self-serve tries with the
+   *  sweep's withhold alert. Route slug only; the seller id rides the
+   *  context — never the flag value or any hold reason (no-payload rule,
+   *  §6). */
+  | { type: "payout_fraud_hold_block"; route: "/api/payouts/whole-balance" };
 export interface SecurityEventContext {
   sellerId?: string;
   ip?: string;

@@ -165,6 +165,7 @@ import {
   NothingToTransferError,
   PayoutBalanceConflictError,
   PayoutBelowMinimumError,
+  PayoutFraudHoldError,
   PayoutScheduleNotManualError,
   PayoutSetupEmailRequiredError,
   PayoutSetupCountryRequiredError,
@@ -585,10 +586,11 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
  *  Moves the seller's ENTIRE available balance to their bank: no request
  *  params, the amount is derived from a fresh stripe.balance.retrieve per
  *  currency (O1 — client-supplied amounts are structurally impossible).
- *  Defense stack: flag → fail-closed origin gate (F1) → session-bearer-only
- *  auth (F1) → per-seller limiter → payout-ready → bank-change hold (O4) →
- *  schedule re-assert → per-account single-flight → hour-bucket idempotency
- *  → stale-amount retry-once. */
+ *  Defense stack: manual-payouts flag → fail-closed origin gate (F1) →
+ *  session-bearer-only auth (F1) → per-seller limiter → payout-ready →
+ *  bank-change hold (O4) → per-account single-flight { schedule re-assert →
+ *  fraud-hold gate on a fresh flag read (F2, THI-2662) → balance read →
+ *  creates } → hour-bucket idempotency → stale-amount retry-once. */
 api.post("/payouts/whole-balance", asyncHandler(async (req: Request, res: Response) => {
   if (manualPayoutsOff(res)) return;
   // F1: the origin gate runs BEFORE auth — a forged-cookie attack rides
@@ -641,7 +643,19 @@ api.post("/payouts/whole-balance", asyncHandler(async (req: Request, res: Respon
   } catch (e) {
     // §S5 refusal ladder — machine-readable codes, status 409 (the request
     // was well-formed; the transfer cannot run right now).
-    if (e instanceof PayoutScheduleNotManualError) {
+    if (e instanceof PayoutFraudHoldError) {
+      // THI-2662 (THI-2659 F2): the RA5 ops fraud withhold is active on the
+      // connected account. Deliberately neutral to the seller — no
+      // `hold_until` (would leak the 7-day RA5 extension cadence) and no
+      // fraud wording (never confirm to a flagged seller that the control
+      // fired). Ops sees the attempt via the security event, correlatable
+      // with the sweep's withhold alert.
+      logSecurityEvent(
+        { type: "payout_fraud_hold_block", route: "/api/payouts/whole-balance" },
+        { sellerId: seller.id },
+      );
+      res.status(409).json({ error: "Payouts are temporarily paused for your account.", code: "payout_hold_active" });
+    } else if (e instanceof PayoutScheduleNotManualError) {
       res.status(409).json({ error: "Payout schedule could not be set to manual.", code: "payout_schedule_not_manual" });
     } else if (e instanceof NothingToTransferError) {
       res.status(409).json({ error: "Nothing to transfer — no positive available balance.", code: "nothing_to_transfer" });

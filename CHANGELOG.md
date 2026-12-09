@@ -10,6 +10,33 @@ may change without a major version bump.
 
 ## [Unreleased]
 
+### Security
+
+- **The RA5 ops fraud withhold is now enforced on every whole-balance payout
+  path (THI-2662, THI-2659 F2).** `metadata.payout_fraud_hold` on a seller's
+  connected account (the ops withhold runbook, docs/deploy-vps.md §5.7) was
+  read only by the holding-limit sweep — the self-serve endpoint
+  `POST /api/payouts/whole-balance` never saw it, so an ops-flagged seller
+  could still drain their entire available balance to their bank during the
+  flag→sweep window (up to ~24 h, unbounded with no bank-change hold) or any
+  period the sweep was down. The check now lives at the choke point inside
+  `createWholeBalancePayout` on a fresh, uncached account read, before any
+  balance read or payout create — both call sites are covered by
+  construction and a failed read fails closed. Flagged sellers receive a
+  deliberately neutral 409 `payout_hold_active` (no hold expiry, no cause),
+  and each refused attempt logs a `payout_fraud_hold_block` security event
+  for incident response. No schema, config or MCP surface change.
+- **The sweep now treats a payout-gate fraud refusal as the RA5 withhold,
+  not a generic error (THI-2662 PR-B).** If the flag lands between the
+  sweep's decision-time re-check and the choke-point gate's own fresh read,
+  the sweep previously parked the account as `sweep_error` until the next
+  daily run. Both catch sites (regular trigger and the T−24h override path)
+  now classify it `withheld_fraud` immediately — hold extended,
+  `deadline_withhold` alert, no payout. The sweep also imports the one
+  canonical `fraudFlagFromMetadata` parser from `src/stripe.ts` instead of
+  keeping a local copy, so the sweep and the gate can never disagree on
+  what "flag on" means.
+
 ### Added
 
 - **Imported listings carry city, parcel size and a what's-still-missing report**
