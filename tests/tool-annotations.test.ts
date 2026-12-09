@@ -53,10 +53,10 @@ const EXPECTED: Record<
   open_dispute: { title: "Open dispute", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   release_funds: { title: "Release funds", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   // THI-567 (order messaging): sending a message is a plain write (it
-  // creates, deletes nothing); list_order_messages is a pure read of the
-  // caller's own thread — same posture as my_orders.
+  // creates, deletes nothing); list_order_messages writes the caller's read
+  // position by default, so it is not read-only (replays are no-ops).
   send_order_message: { title: "Send order message", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  list_order_messages: { title: "List order messages", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  list_order_messages: { title: "List order messages", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   // THI-780 (notification inbox): pure read of the caller's own rows —
   // same posture as my_orders.
   list_notifications: { title: "List my notifications", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

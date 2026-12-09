@@ -10,6 +10,8 @@ import { asyncHandler, mountOauthRoutes } from "./oauth.js";
 import { startOauthSweepTimer } from "./oauth-sweep.js";
 import { startIntentSweepTimer } from "./intent-sweep.js";
 import { startWantedSweepTimer } from "./wanted-sweep.js";
+import { startBalanceSweepTimer } from "./balance-sweep.js";
+import { startSyncScheduler } from "./sync/scheduler.js";
 import { RateLimiter } from "./rate-limit.js";
 import { pool } from "./db.js";
 import { mountApiRoutes } from "./routes.js";
@@ -27,6 +29,7 @@ import { startReportReviewBackfillTimer } from "./report-review-backfill.js";
 import { buildMailer } from "./mailer.js";
 import { statsHandler } from "./stats.js";
 import { homeSearchHandler } from "./home-search.js";
+import { goRedirect, goRateLimit } from "./go-redirect.js";
 import {
   itemPage,
   orderPageRateLimit,
@@ -159,6 +162,16 @@ function runHttp(): void {
   // becoming an unhandled rejection (hung response, dead process on
   // Node >= 15). Healthy paths are unchanged; each page keeps its own
   // fail-secure .catch() degrade behavior.
+  // THI-3117 (spec §3.2): /go/{itemId} referral redirect — app-root mount on
+  // the /stats.json + /search.json precedent (website asset routing, not an
+  // API surface change), registered BEFORE the static fallback so it wins
+  // over public/; Caddy already falls unmapped paths through to this app, so
+  // no proxy change. Fail-closed: unparseable id, non-live item, seller
+  // without profile.shop, missing/invalid deep link → click_out_404 event +
+  // 404. Success appends attribution params (parsed-origin equality with
+  // profile.shop.url — never a raw string compare) and 302s, never cached.
+  app.get("/go/:itemId", goRateLimit, asyncHandler(goRedirect));
+
   // THI-311: public platform-usage counters for the homepage strip
   // (/stats.json). Website asset, not an API surface change — mounted at the
   // app root like /healthz, outside the protected src/routes.ts router.
@@ -194,9 +207,15 @@ function runHttp(): void {
   app.use("/img", express.static(uploadsDir(), { maxAge: "30d", immutable: true }));
 
   // Account page, its scripts and assets + discovery files (llms.txt,
-  // robots.txt, .well-known/)
+  // robots.txt, .well-known/). GH #588 (THI-3419): serve-static's default
+  // dotfiles policy drops dot-directory segments, which 404'd the agent
+  // manifest at /.well-known/agents.json on the hosted service. "allow" is
+  // the correct semantics for this tree: public/ is repo-committed and its
+  // only dotfile content is .well-known/ (inventory-pinned in
+  // tests/website-static-dotfiles.test.ts, together with serving behavior
+  // and this wiring).
   const publicDir = path.resolve(__dirname, "..", "public");
-  app.use(express.static(publicDir, { extensions: ["html"] }));
+  app.use(express.static(publicDir, { extensions: ["html"], dotfiles: "allow" }));
 
   // THI-54: terminal error middleware for the website surface, mounted last.
   // Errors from every earlier surface that its own middleware passed through
@@ -232,6 +251,15 @@ function runHttp(): void {
     // account-less outbox rows; hourly scan, dedupe key enforces at-most-once
     // per recipient per period.
     startNotifyDigestTimer(notifyConfig());
+    // Holding-limit auto-transfer sweep (THI-2294 §S4/SB-6): boot run +
+    // daily, unref'd. Self-gating: inert unless SELLER_MANUAL_PAYOUTS is on,
+    // F5 boot validation passed, and Stripe is configured (O5 — flag-off
+    // deployments keep byte-identical behavior).
+    startBalanceSweepTimer();
+    // Inventory sync + auto-delist engine (THI-3122 §3.3): enrollment + due
+    // shop runs + verify-TTL sweep + click-404 hook, every SYNC_TICK_MINUTES
+    // (5 default), unref'd. Dark unless SYNC_ENABLED=true (spec §6 rollout).
+    startSyncScheduler();
     console.log(`Thingery MCP server listening on http://localhost:${PORT}`);
     console.log(`  MCP endpoint:     http://localhost:${PORT}/mcp`);
     console.log(`  Health check:     http://localhost:${PORT}/healthz`);

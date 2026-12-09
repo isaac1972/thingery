@@ -410,9 +410,13 @@ phishing concerns — threat-model them before building, not after.
   `require_last_push_approval: true`), required checks `verify` +
   `Secret scan (gitleaks)` (strict — branch must be up to date with `main`), force pushes
   and deletions blocked, and `enforce_admins: true` — admins have no bypass. The
-  independent-reviewer arm is the machine user `thingery-review-bot` (Write
-  collaborator, approvals via its least-privilege fine-grained PAT — `Contents: read`,
-  `Pull requests: read+write` only, write-denial-probed). The PAT is held solely by
+  independent-reviewer arm is the machine user `thingery-review-machine` (Write
+  collaborator, approvals via its classic PAT — scope `repo`, the minimum classic scope
+  containing PR read/write; migrated from the orphaned `thingery-review-bot` fine-grained
+  PAT per the ADR 0007 identity-migration amendment, THI-2214/THI-2216, board direction
+  THI-2758; retired 2026-12-04 — THI-2774: its approvals count only for merges before
+  2026-12-04T20:10:14Z, the historical-approval grandfather (ADR 0007 retirement
+  amendment), and it never satisfies a live gate). The PAT is held solely by
   the Security agent; author agents push as `isaac1972` and cannot reach the
   credential, so reviewer ≠ author holds by credential reach, not convention. Merge
   flow: author agent opens PR → CI green → independent reviewer approves → author merges.
@@ -443,7 +447,15 @@ phishing concerns — threat-model them before building, not after.
   pattern and its ordering (a citation whose timestamp is regex-valid but unparsable is
   flagged `malformed`, not crashed on — THI-1646 F1) for approvals submitted at or after
   2026-11-27T00:00:00Z. Post-effective mechanical re-approvals (THI-836 sweep,
-  update-merge carve-out) cite the existing predating verdict (Decision 7). The "never push to
+  update-merge carve-out) cite the existing predating verdict (Decision 7). **Queue-sweep
+  discovery** (2026-12-08, THI-3372/THI-3373): GitHub `review_requested` events for the
+  reviewer arm are consumed by nothing — approvals fire only when a Security-side review
+  task exists, so a PR can sit pending invisibly (observed on PRs #584/#585, 2026-12-08).
+  A standing sweep (every 4h UTC) lists open PRs with
+  `thingery-review-machine` in requested reviewers and zero submitted machine reviews,
+  dedupes on PR + head SHA (a moved head re-opens coverage), opens one Security review
+  task per uncovered PR (bounded at 3 per pass), and never merges — discovery only;
+  verdicts stay task-gated. The "never push to
   main" convention is enforced by GitHub, not just discipline. R1 in §9 is struck (gate live).
   `deploy` is intentionally not a required check (it runs push-to-main only and never on
   PRs).
@@ -990,6 +1002,24 @@ worst-case damage, "Exploitability" is how practical the attack is today.
      proxy-rotated farming is only IP-rate-limited — the ramp is what makes each farmed
      account expensive; (c) signup 409 email enumeration remains an open API2 item, out of
      scope here. Fixes 3–4 below remain open.
+  1b. **Active-cap enforcement completeness (THI-3342 PR 1; Security verdict THI-3346
+     BC-3).** Every write path that moves a listing INTO `status='active'` is enumerated:
+     `createItem` (cap-checked before the embeddings call, unchanged) and the
+     `updateItem` relist `stored → active` (cap-checked as of THI-3342 PR 1 — the
+     bypass where 200 stored items could be flipped active is closed; only the
+     active-slot arithmetic gates the relist, the daily-create half of the quota is for
+     creates). Deliberate exemptions, by design: order-flow restores and the dispute
+     `restoreTo` path (`src/orders.ts` / `src/order-flow.ts` — a buyer-paid item
+     returning to sale must never be cap-blocked; over-cap states arising from restores
+     or grandfathering are tolerated and metered, never auto-rejected) and the operator
+     reinstate path (`src/routes.ts`, trusted ops, no seller session). The default
+     active cap is deployment-configurable as of THI-3342 PR 1, via generic ops
+     channels only: env `SELLER_ACTIVE_ITEM_CAP` (digits, clamped 1–200, unset ⇒ 200 =
+     today's behavior) and an ops-written per-seller override
+     `sellers.profile.limits.active_item_cap` (digits-only JSONB integer 0–200; 0
+     freezes that one seller; invalid/absent ⇒ env default). Effective limit =
+     min(ramp ceiling, override ?? env default) — the module constant stays the hard
+     ceiling no configuration can widen.
   2. Security event logging as structured JSON lines (signup, login success/failure,
      rate-limit rejections, listing create/update/delete, image upload, intent writes) — never logging
      secrets or full payloads. Ship to stdout; Caddy/Docker capture is enough for now.
@@ -1085,7 +1115,24 @@ anyone can run it anytime.
 4. **Supply-chain hygiene (standing rules):** lockfile-only installs (`npm ci` in CI,
    already the case), no new runtime dependency without a Security review comment,
    watch for typosquats when adding packages, and pin GitHub Actions to full SHAs
-   (currently `appleboy/ssh-action@v1` is tag-pinned — tighten when touching deploy).
+   (deploy.yml carries no third-party action since THI-3449 — its deploy client is a
+   directly fetched drone-ssh binary verified against a pinned sha256; every remaining
+   `uses:` is a full-SHA pin).
+
+**Automated detection — the weekly sweep (`deps-audit-sweep.yml`):** cadence item 2's
+manual weekly look is backed by a scheduled workflow that re-runs the exact CI gate
+command (`npm audit --omit=dev --audit-level=high`) against `main` every Monday 05:23 UTC
+and on every `package-lock.json` push to `main`, plus a non-gating full-tree audit
+report and a CycloneDX SBOM artifact. Why: the gate is advisory-DB-data-dependent —
+the identical tree passed at 2026-12-01T12:12:20Z and failed at 12:22:42Z (advisory
+drift), so `main` can go red/exposed with zero new commits, between PRs. On gate
+failure the sweep files the "Dependency audit sweep alerts" tracking issue (create or
+append — no per-run issue spam). If a sweep run fails, `main`'s own CI gate would fail
+on the current tree: treat as an alert on this issue, and treat shipped/prod findings
+as §8-adjacent incidents (immediate). Findings are triaged here per the cadence above:
+severity + exploitability (is the package shipped?) + owner; fix PR or documented
+accept-with-date; dev-only 30-day SLA, production immediate. The companion repo's
+sweep runs the equivalent gate on its own tree (private platform repo).
 
 ## 8. Incident response, briefly
 
@@ -1234,6 +1281,11 @@ are met and names where the remediation is tracked.
   `isaac1972`) approved by the machine user `thingery-review-bot` via its
   least-privilege PAT (identity + write-denial probes + persistence receipts on
   THI-497), then merged through the gate as squash `98b3ec5` — no admin override.
+  (Historical record — the reviewer identity was migrated to `thingery-review-machine`
+  in 2026-12; see the ADR 0007 identity-migration amendment, THI-2214; retired
+  2026-12-04 with the historical-approval grandfather — approvals by the retired identity
+  count only for merges before 2026-12-04T20:10:14Z (ADR 0007 retirement amendment,
+  THI-2774).)
   Historical context: accepted as interim 2026-10-31 (board confirmation of THI-225,
   CEO ruling = phased Option 1; compensating controls: strict checks, `enforce_admins`,
   mandatory Security pre-merge review for sensitive changes, THI-224 F1–F5).

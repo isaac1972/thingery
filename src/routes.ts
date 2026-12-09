@@ -1,10 +1,25 @@
 // HTTP API for the browser pages: account signup/login and the chat endpoint.
 // Mounted after the raw-body /mcp route; express.json() applies from here on.
 
+import {
+  DISPUTE_QUEUE_CAP,
+  REPORT_QUEUE_CAP,
+  renderDisputePane,
+  renderInbox,
+  renderLogin,
+  renderReportPane,
+  type AdminQueue,
+  type DisputeEvent,
+  type DisputeMessage,
+  type DisputeSummary,
+  type QueueFilter,
+  type ReportSummary,
+} from "./admin-views.js";
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
 import { z } from "zod";
 import {
   accountByEmail,
+  authenticatePassword,
   createAccount,
   EMAIL_VERIFICATION_TOKEN_RE,
   EMAIL_VERIFICATION_TTL_S,
@@ -19,7 +34,6 @@ import {
   signSession,
   SESSION_SECRET,
   verifyEmailToken,
-  verifyPassword,
   SESSION_COOKIE,
   type SignupRow,
 } from "./auth.js";
@@ -38,6 +52,12 @@ import {
   ExtractionError,
   extractionSellerLimiter,
 } from "./extraction.js";
+import {
+  buildQueryDetails,
+  MAX_MATCHED_IDS,
+  trackEvent,
+  type TrackingEventType,
+} from "./tracking-events.js";
 import {
   CHATGPT_PLAN_USAGE_SCOPE,
   chatgptOauthEnabled,
@@ -118,6 +138,8 @@ import {
 import crypto from "node:crypto";
 import { pool } from "./db.js";
 import { orderFlowConfig, envValue } from "./config.js";
+import { runShopManually } from "./sync/scheduler.js";
+import { stepAvailability, type AvailState } from "./sync/state-machine.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund, type OrderRow } from "./orders.js";
 import { logSecurityEvent } from "./security-events.js";
 import {
@@ -126,6 +148,7 @@ import {
   emailVerificationRateLimitedPage,
   page,
   escapeHtml,
+  paramStr,
 } from "./web-pages.js";
 import {
   createAccountSession,
@@ -144,6 +167,9 @@ import {
   PayoutFraudHoldError,
   PayoutScheduleNotManualError,
   PayoutSetupEmailRequiredError,
+  PayoutSetupCountryRequiredError,
+  PayoutSetupCountryNotSupportedError,
+  payoutCountries,
   stripeConfigured,
 } from "./stripe.js";
 import { reverseTransferForOrder } from "./reversal.js";
@@ -306,8 +332,10 @@ api.post("/login", asyncHandler(async (req: Request, res: Response) => {
   const body = (req.body ?? {}) as { email?: unknown; password?: unknown };
   const email = typeof body.email === "string" ? body.email : undefined;
   const password = typeof body.password === "string" ? body.password : undefined;
-  const account = email ? await accountByEmail(email.toLowerCase()) : null;
-  if (!account || !verifyPassword(password ?? "", account.password_hash)) {
+  const account = email
+    ? await authenticatePassword(email.toLowerCase(), password ?? "")
+    : null;
+  if (!account) {
     // THI-112: no email/username is logged — the failure event carries only
     // outcome + IP, so the log can't become a credential-validity oracle.
     logSecurityEvent({ type: "login", outcome: "failure" }, { ip: clientIp(req) });
@@ -465,6 +493,12 @@ async function payoutHoldUntil(sellerId: string): Promise<Date | null> {
   return rows[0]?.payout_hold_until ?? null;
 }
 
+/** Countries a seller may pick before their payout account exists. Public
+ *  deployment configuration, not tied to the payouts flag. */
+api.get("/payouts/countries", (_req: Request, res: Response) => {
+  res.json({ countries: payoutCountries() });
+});
+
 /** §S2 — POST /api/payouts/account-session
  *  Mints a Stripe v2 account session for the seller's connected account so
  *  the balance page can embed Connect components. Two fixed component sets
@@ -488,8 +522,9 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     res.status(429).json({ error: "Too many account-session mints — try again later.", code: "rate_limited" });
     return;
   }
-  const body = (req.body ?? {}) as { set?: unknown };
+  const body = (req.body ?? {}) as { set?: unknown; country?: unknown };
   const set = typeof body.set === "string" ? body.set : "activation";
+  const country = typeof body.country === "string" ? body.country : undefined;
   if (set !== "activation" && set !== "balance") {
     res.status(400).json({ error: 'set must be "activation" or "balance".', code: "invalid_set" });
     return;
@@ -508,7 +543,7 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
   }
   if (paymentsUnconfigured(res)) return;
   try {
-    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!);
+    const accountId = await getOrCreateStripeAccount(seller.id, getStripe()!, country);
     const session = await createAccountSession(accountId, set);
     res.json({ client_secret: session.clientSecret, stripe_account_id: session.stripeAccountId });
   } catch (e) {
@@ -516,6 +551,14 @@ api.post("/payouts/account-session", asyncHandler(async (req: Request, res: Resp
     // connected account) — same machine code the MCP surface returns.
     if (e instanceof PayoutSetupEmailRequiredError) {
       res.status(409).json({ error: "Your account has no email address — set one and retry.", code: "email_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryRequiredError) {
+      res.status(409).json({ error: "Choose your country, then retry.", code: "country_required" });
+      return;
+    }
+    if (e instanceof PayoutSetupCountryNotSupportedError) {
+      res.status(400).json({ error: "Payments are not available in that country.", code: "country_not_supported" });
       return;
     }
     // §S2: schedule assertion failed — refuse the mint, never silently
@@ -1455,7 +1498,7 @@ api.post("/items/:id/images", imageUploadIpGate, imageUpload, asyncHandler(async
     res.status(400).json({ error: "Empty upload — send the image bytes as the request body." });
     return;
   }
-  const result = await addItemImage(seller.id, req.params.id, data, mediaType);
+  const result = await addItemImage(seller.id, paramStr(req.params.id), data, mediaType);
   if ("error" in result) {
     res.status(400).json({ error: result.error });
     return;
@@ -1505,7 +1548,7 @@ api.delete("/items/:id/images/:filename", asyncHandler(async (req: Request, res:
   // F4-secondary: an external-URL member is removable too — it is matched
   // exactly against images[] and never touches the filesystem. Anything else
   // is a stored filename and must pass the traversal gate first.
-  const raw = req.params.filename;
+  const raw = paramStr(req.params.filename);
   let member: string;
   if (/^https?:\/\//i.test(raw)) {
     member = raw;
@@ -1641,7 +1684,7 @@ api.post("/items/:id/report", asyncHandler(async (req: Request, res: Response) =
   }
   try {
     const report = await createItemReport({
-      itemId: req.params.id,
+      itemId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1728,7 +1771,7 @@ api.post("/orders/:id/review", asyncHandler(async (req: Request, res: Response) 
   }
   try {
     const { view } = await postReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1758,7 +1801,7 @@ api.patch("/orders/:id/review", asyncHandler(async (req: Request, res: Response)
   try {
     // Form semantics (spec): replaces both fields; text omitted ⇒ NULL.
     const { view } = await editReview({
-      orderId: req.params.id,
+      orderId: paramStr(req.params.id),
       buyerId: seller.id,
       rating: parsed.data.rating,
       text: parsed.data.text,
@@ -1781,7 +1824,7 @@ api.get("/orders/:id/review", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const review = await getOrderReview({ orderId: req.params.id, callerId: seller.id });
+    const review = await getOrderReview({ orderId: paramStr(req.params.id), callerId: seller.id });
     res.json({
       review: review && {
         rating: review.rating,
@@ -1828,7 +1871,7 @@ api.get("/sellers/:id/reviews", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const body = await listSellerReviews({
-      sellerId: req.params.id,
+      sellerId: paramStr(req.params.id),
       limit: parsed.data.limit,
       before: parsed.data.before,
     });
@@ -1867,7 +1910,7 @@ api.post("/reviews/:id/report", asyncHandler(async (req: Request, res: Response)
   }
   try {
     const report = await createReviewReport({
-      reviewId: req.params.id,
+      reviewId: paramStr(req.params.id),
       reporterAccountId: seller.id,
       reason: parsed.data.reason,
       motivation: parsed.data.motivation,
@@ -1990,7 +2033,7 @@ api.put("/wanted/:id", asyncHandler(async (req: Request, res: Response) => {
   }
   const fields = { ...parsed.data };
   try {
-    const row = await updateWanted(req.params.id, seller.id, { fields });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { fields });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2007,7 +2050,7 @@ api.post("/wanted/:id/expire", asyncHandler(async (req: Request, res: Response) 
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { expire: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { expire: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2024,7 +2067,7 @@ api.post("/wanted/:id/renew", asyncHandler(async (req: Request, res: Response) =
     return;
   }
   try {
-    const row = await updateWanted(req.params.id, seller.id, { renew: true });
+    const row = await updateWanted(paramStr(req.params.id), seller.id, { renew: true });
     res.set("Cache-Control", "no-store");
     res.json({ wanted: wantedToPublic(row) });
   } catch (e) {
@@ -2537,8 +2580,6 @@ api.post("/admin/items/:id/reinstate", asyncHandler(async (req: Request, res: Re
 // strict auth-attempt budget; the dismiss POST below stays on
 // adminAttemptLimiter. Same boot gate + timing-safe key discipline as every
 // admin route; no-store so no proxy caches the queue.
-const ADMIN_REPORTS_PAGE_CAP = 100;
-
 /** The moderator's queue rows: open, item-targeted reports, newest first,
  *  motivation included (it is exactly the content the reporter wrote for
  *  the moderation reader), item title joined for the action card. Fetched
@@ -2546,18 +2587,8 @@ const ADMIN_REPORTS_PAGE_CAP = 100;
  *  HTML page in the admin UI section (report-moderation spec §5) — render
  *  an overflow note exactly when more than the cap exist (disputes-list
  *  pattern). */
-interface ReportListRow {
-  id: string;
-  reason: string;
-  motivation: string;
-  item_id: string;
-  item_title: string;
-  reporter_account_id: string;
-  created_at: Date;
-}
-
-async function loadOpenItemReports(): Promise<ReportListRow[]> {
-  const { rows } = await pool.query<ReportListRow>(
+async function loadOpenItemReports(): Promise<ReportSummary[]> {
+  const { rows } = await pool.query<ReportSummary>(
     `SELECT r.id, r.reason, r.motivation, r.target_item_id AS item_id,
             i.title AS item_title, r.reporter_account_id, r.created_at
        FROM reports r
@@ -2565,7 +2596,7 @@ async function loadOpenItemReports(): Promise<ReportListRow[]> {
       WHERE r.status = 'open' AND r.target_item_id IS NOT NULL
       ORDER BY r.created_at DESC
       LIMIT $1`,
-    [ADMIN_REPORTS_PAGE_CAP + 1],
+    [REPORT_QUEUE_CAP + 1],
   );
   return rows;
 }
@@ -2585,7 +2616,7 @@ api.get("/admin/reports", asyncHandler(async (req: Request, res: Response) => {
     res.status(401).json({ error: "Not authorized." });
     return;
   }
-  const rows = (await loadOpenItemReports()).slice(0, ADMIN_REPORTS_PAGE_CAP);
+  const rows = (await loadOpenItemReports()).slice(0, REPORT_QUEUE_CAP);
   res.set("Cache-Control", "no-store");
   res.json({
     reports: rows.map((r) => ({
@@ -2694,6 +2725,222 @@ api.post("/admin/reviews/:id/hide", asyncHandler(async (req: Request, res: Respo
   });
   res.set("Cache-Control", "no-store");
   res.json({ review_id: String(req.params.id), status: "hidden", author_notified: true });
+}));
+
+// --- admin: inventory sync health & rollback (THI-3122 spec v1.1 §3.6, PR 5/7) ---
+// The established admin surface pattern exactly (boot gate — unset/short key
+// ⇒ 404 so the route is indistinguishable from an absent one,
+// adminAttemptLimiter per IP, timing-safe ADMIN_API_KEY compare, zod,
+// no-store). GET is the read-only per-shop rollup — the P2 report structure
+// input; the two POSTs are the documented rollback tools, additionally capped
+// at 6/h per IP (spec §3.6) on top of the admin attempt budget.
+const syncMutationLimiter = new RateLimiter(6, 60 * 60_000); // ≤6 sync run-kicks/item-resets per IP per hour (spec §3.6)
+export { syncMutationLimiter };
+
+const syncRunSchema = z.object({ seller_id: z.string().uuid() });
+const syncResetSchema = z.object({ item_id: z.string().uuid() });
+
+/** Per-shop rollup over shop_sync_state (+ per-shop item counts from
+ *  item_availability via items): `{seller_id, shop_name, tier, cadence_minutes,
+ *  status, last_success_at, last_run_at, next_check_at, consecutive_errors,
+ *  sla_overdue, items:{live,verify,delisted}}` + totals. SLA windows: ≤6 h for
+ *  tier 1 (connected), ≤24 h for tiers 2–3 (page-check-only); the deadline
+ *  anchor is last_success_at, falling back to the state row's creation
+ *  (updated_at ≈ enrollment) for never-succeeded shops — overdue is a health
+ *  flag, never a state change (spec §3.5). Read-only; no-store. */
+api.get("/admin/sync/health", asyncHandler(async (_req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(_req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = _req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const shops = await pool.query<{
+    seller_id: string; shop_name: string; tier: number; cadence_minutes: number;
+    status: string; consecutive_errors: number; last_success_at: Date | null;
+    last_run_at: Date | null; next_check_at: Date;
+    sla_overdue: boolean; live: number; verify: number; delisted: number;
+  }>(
+    `WITH counts AS (
+       SELECT i.seller_id,
+              COUNT(*) FILTER (WHERE av.status = 'live')     AS live,
+              COUNT(*) FILTER (WHERE av.status = 'verify')   AS verify,
+              COUNT(*) FILTER (WHERE av.status = 'delisted') AS delisted
+         FROM item_availability av JOIN items i ON i.id = av.item_id
+        GROUP BY i.seller_id
+     )
+     SELECT st.seller_id, st.tier, st.cadence_minutes, st.status,
+            st.consecutive_errors, st.last_success_at, st.last_run_at, st.next_check_at,
+            s.display_name AS shop_name,
+            (now() - COALESCE(st.last_success_at, st.updated_at)) >
+              (CASE WHEN st.tier = 1 THEN interval '6 hours' ELSE interval '24 hours' END) AS sla_overdue,
+            COALESCE(c.live, 0)::INT AS live,
+            COALESCE(c.verify, 0)::INT AS verify,
+            COALESCE(c.delisted, 0)::INT AS delisted
+       FROM shop_sync_state st
+       JOIN sellers s ON s.id = st.seller_id
+       LEFT JOIN counts c ON c.seller_id = st.seller_id
+      ORDER BY st.tier, st.seller_id`,
+  );
+  const list = shops.rows.map((r) => ({
+    seller_id: r.seller_id,
+    shop_name: r.shop_name,
+    tier: r.tier,
+    cadence_minutes: r.cadence_minutes,
+    status: r.status,
+    consecutive_errors: r.consecutive_errors,
+    last_success_at: r.last_success_at,
+    last_run_at: r.last_run_at,
+    next_check_at: r.next_check_at,
+    sla_overdue: r.sla_overdue,
+    items: { live: r.live, verify: r.verify, delisted: r.delisted },
+  }));
+  const totals = {
+    shops: list.length,
+    active: list.filter((s) => s.status === "active").length,
+    suspended: list.filter((s) => s.status === "suspended").length,
+    disabled: list.filter((s) => s.status === "disabled").length,
+    sla_overdue: list.filter((s) => s.sla_overdue).length,
+    items: {
+      live: list.reduce((n, s) => n + s.items.live, 0),
+      verify: list.reduce((n, s) => n + s.items.verify, 0),
+      delisted: list.reduce((n, s) => n + s.items.delisted, 0),
+    },
+  };
+  res.set("Cache-Control", "no-store");
+  res.json({ shops: list, totals });
+}));
+
+/** Enqueue an immediate shop run (trigger `manual`): single-flight honored by
+ *  the scheduler core; an already-running shop reports `skipped` instead of
+ *  queueing a second concurrent run. Not enrolled ⇒ 404. */
+api.post("/admin/sync/run", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`) || !syncMutationLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = syncRunSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "seller_id (uuid) required." });
+    return;
+  }
+  const outcome = await runShopManually(parsed.data.seller_id);
+  if (!("outcome" in outcome)) {
+    // { skipped: "already_running" } — single-flight, not an error.
+    res.set("Cache-Control", "no-store");
+    res.json({ seller_id: parsed.data.seller_id, skipped: "already_running" });
+    return;
+  }
+  if (outcome.skipped === "missing_state_row") {
+    res.status(404).json({ error: "Shop is not enrolled for sync." });
+    return;
+  }
+  res.set("Cache-Control", "no-store");
+  res.json({
+    seller_id: outcome.sellerId,
+    trigger: outcome.trigger,
+    outcome: outcome.outcome,
+    items_checked: outcome.itemsChecked,
+    signals: outcome.signals,
+    transitions: outcome.transitions,
+    errors: outcome.errors,
+    ...(outcome.skipped ? { skipped: outcome.skipped } : {}),
+  });
+}));
+
+/** Rollback tool: force one item back to `live` with a `manual_reset` event.
+ *  The pure machine owns the transition — no row/no-op stays a no-op (no
+ *  event spam), verify/delisted flip to live with the audit event; the row
+ *  write and the event land in ONE transaction, exactly like the engine's
+ *  own writes. Unknown item ⇒ 404. */
+api.post("/admin/sync/item-reset", asyncHandler(async (req: Request, res: Response) => {
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`) || !syncMutationLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = syncResetSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "item_id (uuid) required." });
+    return;
+  }
+  const itemId = parsed.data.item_id;
+  const item = await pool.query<{ seller_id: string }>("SELECT seller_id FROM items WHERE id = $1", [itemId]);
+  if (!item.rows[0]) {
+    res.status(404).json({ error: "Item not found." });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const prevRows = await client.query<AvailState & { item_id: string }>(
+      `SELECT item_id, status, signal_count, last_signal, verify_since, last_checked_at
+         FROM item_availability WHERE item_id = $1 FOR UPDATE`,
+      [itemId],
+    );
+    const prev = prevRows.rows[0]
+      ? { status: prevRows.rows[0].status as AvailState["status"], signal_count: prevRows.rows[0].signal_count, last_signal: prevRows.rows[0].last_signal, verify_since: prevRows.rows[0].verify_since ? new Date(prevRows.rows[0].verify_since) : null, last_checked_at: prevRows.rows[0].last_checked_at ? new Date(prevRows.rows[0].last_checked_at) : null }
+      : null;
+    const step = stepAvailability(prev, { type: "manual_reset" }, new Date());
+    if (step.row) {
+      await client.query(
+        `INSERT INTO item_availability (item_id, status, last_checked_at, verify_since, signal_count, last_signal)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (item_id) DO UPDATE SET
+           status = EXCLUDED.status, last_checked_at = EXCLUDED.last_checked_at,
+           verify_since = EXCLUDED.verify_since, signal_count = EXCLUDED.signal_count,
+           last_signal = EXCLUDED.last_signal, updated_at = now()`,
+        [itemId, step.row.status, step.row.last_checked_at, step.row.verify_since, step.row.signal_count, step.row.last_signal],
+      );
+    }
+    if (step.event) {
+      await client.query(
+        `INSERT INTO availability_events (item_id, seller_id, from_status, to_status, reason)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [itemId, item.rows[0].seller_id, step.event.from, step.event.to, step.event.reason],
+      );
+    }
+    await client.query("COMMIT");
+    res.set("Cache-Control", "no-store");
+    res.json({
+      item_id: itemId,
+      from_status: prev?.status ?? null,
+      to_status: step.row?.status ?? prev?.status ?? null,
+      reset: step.event !== null,
+    });
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 const ADMIN = { type: "admin" as const };
@@ -2889,6 +3136,146 @@ api.post("/admin/orders/:id/resolve-dispute", asyncHandler(async (req: Request, 
   res.json({ order_id: result.order.id, status: result.order.status, refund_id: result.order.refund_id, transfer_id: result.order.transfer_id });
 }));
 
+// --- click-out tracking (THI-3117, protected path — spec v2.1 §3.3/§3.6) -----
+
+// Public web tracking endpoint. The web app calls it after a /browse search
+// (kind=query → {query_id} stamped onto rendered item links) and on
+// item-detail renders (kind=impression). No auth (anonymous buyers); per-IP
+// limiter + zod-capped payload so it cannot become a write-amplification
+// vector. Nothing identifies the caller: no IP, no user agent, no query
+// text is ever stored (privacy contract in docs/metrics.md, amended in
+// THI-3117 PR 1). Click data here is spoofable within rate limits (CEO
+// condition, spec §3.6): seller-facing P2 reports must never treat it as
+// money-adjacent-authoritative without server-side verification.
+export const trackLimiter = new RateLimiter(240, 60_000); // per IP
+
+const trackSchema = z
+  .object({
+    kind: z.enum(["query", "impression"]),
+    item_id: z.uuid().optional(),
+    query_id: z.uuid().optional(),
+    results: z.coerce.number().int().min(0).max(200).optional(),
+    matched_item_ids: z.array(z.uuid()).max(MAX_MATCHED_IDS).optional(),
+  })
+  .strict();
+
+api.post("/track", asyncHandler(async (req: Request, res: Response) => {
+  if (!trackLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many requests. Try again later." });
+    return;
+  }
+  const parsed = trackSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "kind (query|impression) required; uuids and caps enforced." });
+    return;
+  }
+  const body = parsed.data;
+  if (body.kind === "query") {
+    // Query rows never carry an item (schema guard query_no_item_check) —
+    // an item_id here is an illegal state: reject, never silently drop.
+    if (body.item_id) {
+      res.status(400).json({ error: "query events carry no item_id." });
+      return;
+    }
+    const queryId = await trackEvent({
+      type: "query",
+      channel: "web",
+      details: buildQueryDetails(body.results ?? 0, body.matched_item_ids ?? []),
+    });
+    res.set("Cache-Control", "no-store");
+    // query_id: the row id on success (stamped onto rendered /go links),
+    // null when the best-effort insert failed — the search still succeeded.
+    res.json({ query_id: queryId });
+    return;
+  }
+  // impression: an item-detail render. item_id is mandatory here.
+  if (!body.item_id) {
+    res.status(400).json({ error: "impression events require item_id." });
+    return;
+  }
+  await trackEvent({ type: "impression", itemId: body.item_id, queryId: body.query_id ?? null, channel: "web" });
+  res.set("Cache-Control", "no-store");
+  res.status(204).end();
+}));
+
+// Admin tracking-events query (spec §3.6): the P1 "stored queryable"
+// deliverable and P2 seller reports' data source. Established admin pattern
+// verbatim (boot gate → per-IP attempt limiter → timing-safe key → zod →
+// no-store). Filters: type, seller_id, item_id, query_id, from/to (ISO 8601);
+// zod caps BOTH limit and offset (THI-3146 advisory: paging must be bounded).
+// Raw rows + a same-filter rollup so P2 pages stay one request. Ad-hoc psql
+// on the VPS remains the ops path for anything finer (docs/deploy-vps.md).
+const eventsQuerySchema = z.object({
+  type: z.enum(["query", "impression", "click_out", "click_out_404"]).optional(),
+  seller_id: z.uuid().optional(),
+  item_id: z.uuid().optional(),
+  query_id: z.uuid().optional(),
+  from: z.iso.datetime().optional(),
+  to: z.iso.datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  offset: z.coerce.number().int().min(0).max(10000).default(0),
+});
+
+api.get("/admin/events", asyncHandler(async (req: Request, res: Response) => {
+  // Same gate chain as /admin/orders/:id/resolve-dispute (spec §3.6):
+  // a disabled admin surface is indistinguishable from absent.
+  if (!orderFlowConfig().adminRouteEnabled) {
+    res.status(404).json({ error: "Not found." });
+    return;
+  }
+  if (!adminAttemptLimiter.allow(`ip:${clientIp(req)}`)) {
+    res.status(429).json({ error: "Too many attempts. Try again later." });
+    return;
+  }
+  const header = req.get("Authorization");
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+  if (!adminKeyMatches(presented, envValue("ADMIN_API_KEY"))) {
+    res.status(401).json({ error: "Not authorized." });
+    return;
+  }
+  const parsed = eventsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid filters: type, seller_id, item_id, query_id, from, to, limit≤500, offset≤10000." });
+    return;
+  }
+  const f = parsed.data;
+  const where: string[] = [];
+  const filterParams: unknown[] = [];
+  const bind = (value: unknown): string => {
+    filterParams.push(value);
+    return `$${filterParams.length}`;
+  };
+  if (f.type) where.push(`type = ${bind(f.type)}`);
+  if (f.seller_id) where.push(`seller_id = ${bind(f.seller_id)}`);
+  if (f.item_id) where.push(`item_id = ${bind(f.item_id)}`);
+  if (f.query_id) where.push(`query_id = ${bind(f.query_id)}`);
+  if (f.from) where.push(`ts >= ${bind(f.from)}`);
+  if (f.to) where.push(`ts <= ${bind(f.to)}`);
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  // Paging placeholders continue after the filter params (limit/offset are
+  // NOT part of the rollup query's parameter list — same whereSql, same
+  // filterParams, its own bind set).
+  const limitPlaceholder = `$${filterParams.length + 1}::int`;
+  const offsetPlaceholder = `$${filterParams.length + 2}::int`;
+  const rows = await pool.query(
+    `SELECT * FROM tracking_events ${whereSql} ORDER BY ts DESC
+     LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
+    [...filterParams, f.limit, f.offset],
+  );
+  const byType = await pool.query<{ type: TrackingEventType; n: number }>(
+    `SELECT type, count(*)::int AS n FROM tracking_events ${whereSql} GROUP BY type ORDER BY n DESC`,
+    filterParams,
+  );
+  res.set("Cache-Control", "no-store");
+  res.json({
+    events: rows.rows,
+    rollup: {
+      total: byType.rows.reduce((sum, r) => sum + Number(r.n), 0),
+      by_type: Object.fromEntries(byType.rows.map((r) => [r.type, Number(r.n)])),
+    },
+  });
+}));
+
 // --- admin UI: session, login/logout, CSRF (spec docs/specs/admin-dispute-ui.md,
 // THI-562 work item 3, PR-A) ----------------------------------------------
 //
@@ -3008,15 +3395,7 @@ function requireAdminSession(req: Request, res: Response): AdminSession | null {
 function adminLoginPage(res: Response, error?: string): void {
   // B3: no-store on every admin page; OQ1 (THI-566): unlinked + noindex.
   res.set("Cache-Control", "no-store");
-  const body = `
-  <h1>Admin login</h1>
-  ${error ? `<p class="banner-warn" role="alert">${escapeHtml(error)}</p>` : ""}
-  <form method="post" action="/admin/login">
-    <p><label for="key">Admin key</label><br>
-    <input type="password" id="key" name="key" autocomplete="off" autofocus required></p>
-    <button type="submit">Sign in</button>
-  </form>`;
-  res.status(error ? 401 : 200).type("html").send(page("Admin login — Thingery", "Admin login", body, undefined, true));
+  res.status(error ? 401 : 200).type("html").send(renderLogin(error));
 }
 
 export const adminPages = express.Router();
@@ -3027,7 +3406,7 @@ adminPages.get("/admin", (req, res) => {
     res.status(429).type("html").send(page("Too many requests — Thingery", "Too many requests", `<h1>Too many requests</h1><p class="meta">Try again later.</p>`));
     return;
   }
-  res.redirect(301, "/admin/disputes");
+  res.redirect(303, "/admin/inbox");
 });
 
 adminPages.get("/admin/login", (req, res) => {
@@ -3037,7 +3416,7 @@ adminPages.get("/admin/login", (req, res) => {
     return;
   }
   if (verifyAdminSession(readAdminCookie(req))) {
-    res.redirect(303, "/admin/disputes");
+    res.redirect(303, "/admin/inbox");
     return;
   }
   adminLoginPage(res);
@@ -3061,7 +3440,7 @@ adminPages.post("/admin/login", asyncHandler(async (req: Request, res: Response)
   }
   logSecurityEvent({ type: "admin_login", outcome: "ok" }, { ip: clientIp(req) });
   res.cookie(ADMIN_SESSION_COOKIE, signAdminSession().cookie, adminCookieOptions);
-  res.redirect(303, "/admin/disputes");
+  res.redirect(303, "/admin/inbox");
 }));
 
 adminPages.post("/admin/logout", (req, res) => {
@@ -3080,21 +3459,9 @@ adminPages.post("/admin/logout", (req, res) => {
 // --- admin UI: dispute list + detail pages (spec admin-dispute-ui.md, PR-B) ---
 
 const ADMIN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ADMIN_DISPUTE_LIST_CAP = 50; // OQ2: no pagination in v1 — cap + note
-
-const fmtUtc = (value: Date | string): string =>
-  `${new Date(value).toISOString().replace("T", " ").slice(0, 16)} UTC`;
-
-const adminMoney = (cents: number, currency: string): string => `${(cents / 100).toFixed(2)} ${currency}`;
-
 /** CSRF token for a live session (embedded in every admin form). */
 function adminCsrfValue(session: AdminSession): string {
   return adminCsrfMac(session.exp);
-}
-
-/** Inline sign-out form for the admin page headers (POST + CSRF). */
-function signOutForm(session: AdminSession): string {
-  return `<form method="post" action="/admin/logout" style="display:inline"><input type="hidden" name="csrf" value="${escapeHtml(adminCsrfValue(session))}"><button type="submit">Sign out</button></form>`;
 }
 
 function admin429(res: Response): void {
@@ -3103,118 +3470,77 @@ function admin429(res: Response): void {
   );
 }
 
-/** B2 (THI-566, required amendment): every interpolated field is contextually
- *  escaped via escapeHtml — item titles, handles, event reasons and message
- *  bodies are attacker-controlled and aggregate into this authenticated
- *  admin page (stored-XSS → admin session takeover class). The page()
- *  helper only; no raw interpolation anywhere below. */
-function addressRowsHtml(addr: Record<string, unknown>, revealed: boolean): string {
-  const row = (label: string, value: unknown) =>
-    `<tr><th scope="row">${escapeHtml(label)}</th><td>${escapeHtml(value ?? "")}</td></tr>`;
-  const mask = "\u2022\u2022\u2022"; // ••• — full mask for identifying lines
-  const lines: string[] = [
-    row("Name", revealed ? addr.name : mask),
-    row("Address line 1", revealed ? addr.line1 : mask),
-    row("Address line 2", revealed ? addr.line2 || "" : addr.line2 ? mask : ""),
-    // City + country stay visible masked-out: coarse context for adjudication
-    // without identifying the street door.
-    row("City", addr.city),
-    row("Postal code", revealed ? addr.postal_code : mask),
-    row("Country", addr.country),
-  ];
-  return `<table>${lines.join("")}</table>`;
-}
-
-interface DisputeListRow {
-  id: string;
-  price_cents: number;
-  shipping_price_cents: number;
-  currency: string;
-  status_changed_at: Date;
-  item_title: string;
-  buyer_name: string;
-  seller_name: string;
-}
-
-/** PRG (spec: no double-submit): after a successful form resolve the list
+/** PRG (spec: no double-submit): after a successful form resolve the queue
  *  renders a confirmation line for ?resolved=<orderId>. The value is a
  *  server-generated uuid echoed from the DB row, and is escaped anyway (B2). */
-function resolvedNote(req: Request): string {
+function resolvedNote(req: Request): string | undefined {
   const raw = typeof req.query.resolved === "string" ? req.query.resolved : "";
-  return raw && ADMIN_UUID_RE.test(raw)
-    ? `<p class="meta">Resolved order ${escapeHtml(raw.slice(0, 8))}… — it has left the dispute queue.</p>`
-    : "";
+  return raw && ADMIN_UUID_RE.test(raw) ? `Resolved order ${raw.slice(0, 8)}… — it has left the dispute queue.` : undefined;
 }
 
-adminPages.get("/admin/disputes", asyncHandler(async (req: Request, res: Response) => {
-  if (!adminUiGate(res)) return;
+/** Both open queues, newest first. Every inbox page shows them side by side
+ *  with the open case. One row over each cap detects overflow (OQ2). */
+async function loadAdminQueue(): Promise<AdminQueue> {
+  const [disputes, reports] = await Promise.all([
+    pool.query<DisputeSummary>(
+      `SELECT o.id, o.price_cents, o.shipping_price_cents, o.currency, o.status_changed_at,
+              i.title AS item_title,
+              buyer.display_name AS buyer_name, seller.display_name AS seller_name
+       FROM orders o
+       JOIN items i ON i.id = o.item_id
+       JOIN sellers buyer ON buyer.id = o.buyer_id
+       JOIN sellers seller ON seller.id = o.seller_id
+       WHERE o.status = 'disputed'
+       ORDER BY o.status_changed_at DESC
+       LIMIT $1`,
+      [DISPUTE_QUEUE_CAP + 1],
+    ),
+    loadOpenItemReports(),
+  ]);
+  return {
+    disputes: disputes.rows.slice(0, DISPUTE_QUEUE_CAP),
+    reports: reports.slice(0, REPORT_QUEUE_CAP),
+    moreDisputes: disputes.rows.length > DISPUTE_QUEUE_CAP,
+    moreReports: reports.length > REPORT_QUEUE_CAP,
+  };
+}
+
+async function sendInbox(
+  res: Response,
+  session: AdminSession,
+  view: { filter: QueueFilter; title: string; selected?: string; pane?: string; flash?: string },
+): Promise<void> {
+  const queue = await loadAdminQueue();
+  res.set("Cache-Control", "no-store").type("html").send(renderInbox({ ...view, queue, csrf: adminCsrfValue(session) }));
+}
+
+/** Gate chain shared by the admin page reads: boot gate → page-class limiter
+ *  (B1) → session. Returns the session, or null after responding. */
+function requireAdminPageSession(req: Request, res: Response): AdminSession | null {
+  if (!adminUiGate(res)) return null;
   if (!adminPageLimiter.allow(`ip:${clientIp(req)}`)) {
     admin429(res);
-    return;
+    return null;
   }
-  const session = requireAdminSession(req, res);
+  return requireAdminSession(req, res);
+}
+
+adminPages.get("/admin/inbox", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireAdminPageSession(req, res);
   if (!session) return;
-  // 51 fetched so the cap note appears exactly when more than 50 exist (OQ2).
-  const { rows } = await pool.query<DisputeListRow>(
-    `SELECT o.id, o.price_cents, o.shipping_price_cents, o.currency, o.status_changed_at,
-            i.title AS item_title,
-            buyer.display_name AS buyer_name, seller.display_name AS seller_name
-     FROM orders o
-     JOIN items i ON i.id = o.item_id
-     JOIN sellers buyer ON buyer.id = o.buyer_id
-     JOIN sellers seller ON seller.id = o.seller_id
-     WHERE o.status = 'disputed'
-     ORDER BY o.status_changed_at DESC
-     LIMIT ${ADMIN_DISPUTE_LIST_CAP + 1}`,
-  );
-  const overflow = rows.length > ADMIN_DISPUTE_LIST_CAP;
-  const list = overflow ? rows.slice(0, ADMIN_DISPUTE_LIST_CAP) : rows;
-  const table = list
-    .map(
-      (o) => `<tr>
-      <td><a href="/admin/disputes/${escapeHtml(o.id)}">${escapeHtml(o.id.slice(0, 8))}…</a></td>
-      <td>${escapeHtml(o.item_title)}</td>
-      <td>${escapeHtml(adminMoney(o.price_cents + o.shipping_price_cents, o.currency))}</td>
-      <td>${escapeHtml(o.buyer_name)}</td>
-      <td>${escapeHtml(o.seller_name)}</td>
-      <td>${escapeHtml(fmtUtc(o.status_changed_at))}</td>
-    </tr>`,
-    )
-    .join("\n");
-  const body = `
-  <p class="meta"><a href="/admin/disputes">Disputes</a> · <a href="/admin/reports">Reports</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
-  <h1>Disputed orders</h1>
-  ${resolvedNote(req)}
-  ${list.length === 0 ? `<p class="meta">No disputed orders right now.</p>` : `
-  <table>
-    <thead><tr><th>Order</th><th>Item</th><th>Total</th><th>Buyer</th><th>Seller</th><th>Disputed since</th></tr></thead>
-    <tbody>${table}</tbody>
-  </table>`}
-  ${overflow ? `<p class="meta">More than ${ADMIN_DISPUTE_LIST_CAP} disputed orders — showing the ${ADMIN_DISPUTE_LIST_CAP} most recent.</p>` : ""}`;
-  res.set("Cache-Control", "no-store").type("html").send(page("Disputed orders — Thingery admin", "Disputed orders", body, undefined, true));
+  await sendInbox(res, session, { filter: "all", title: "Inbox — Thingery admin" });
+}));
+
+adminPages.get("/admin/disputes", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireAdminPageSession(req, res);
+  if (!session) return;
+  await sendInbox(res, session, { filter: "disputes", title: "Disputed orders — Thingery admin", flash: resolvedNote(req) });
 }));
 
 interface DisputeDetailRow extends OrderRow {
   item_title: string;
   buyer_name: string;
   seller_name: string;
-}
-
-interface OrderEventRow {
-  event_type: string;
-  from_status: string | null;
-  to_status: string | null;
-  actor_type: string;
-  actor_id: string | null;
-  reason: string | null;
-  created_at: Date;
-}
-
-interface OrderMessageRow {
-  body: string;
-  sender_role: string;
-  sender_name: string;
-  created_at: Date;
 }
 
 /** Loads the order for the dispute workspace. Uniform 404 for malformed,
@@ -3256,10 +3582,10 @@ async function loadDisputedOrder(id: string): Promise<DisputeDetailRow | null> {
 /** Order messages (THI-562 work item 1) are read-only evidence here. The
  *  table may not exist yet on a deployment that has not picked up work item
  *  1 — degrade to an absent section instead of a 500. */
-async function loadOrderMessages(orderId: string): Promise<OrderMessageRow[]> {
+async function loadOrderMessages(orderId: string): Promise<DisputeMessage[]> {
   const exists = await pool.query<{ t: string | null }>("SELECT to_regclass('public.order_messages') AS t");
   if (!exists.rows[0]?.t) return [];
-  const { rows } = await pool.query<OrderMessageRow>(
+  const { rows } = await pool.query<DisputeMessage>(
     `SELECT m.body, m.sender_role, s.display_name AS sender_name, m.created_at
      FROM order_messages m
      JOIN sellers s ON s.id = m.sender_id
@@ -3276,93 +3602,20 @@ async function renderDisputeDetail(
   session: AdminSession,
   opts: { revealedAddress?: boolean; error?: string } = {},
 ): Promise<void> {
-  const revealed = opts.revealedAddress === true;
   const events = (
-    await pool.query<OrderEventRow>(
+    await pool.query<DisputeEvent>(
       `SELECT event_type, from_status, to_status, actor_type, actor_id, reason, created_at
        FROM order_events WHERE order_id = $1 ORDER BY created_at ASC, id ASC`,
       [order.id],
     )
   ).rows;
   const messages = await loadOrderMessages(order.id);
-
-  const eventsHtml = events
-    .map(
-      (e) => `<tr>
-      <td>${escapeHtml(fmtUtc(e.created_at))}</td>
-      <td>${escapeHtml(e.event_type)}${e.from_status || e.to_status ? ` (${escapeHtml(e.from_status ?? "—")} → ${escapeHtml(e.to_status ?? "—")})` : ""}</td>
-      <td>${escapeHtml(e.actor_type)}${e.actor_id ? `:${escapeHtml(e.actor_id)}` : ""}</td>
-      <td>${escapeHtml(e.reason ?? "")}</td>
-    </tr>`,
-    )
-    .join("\n");
-
-  const messagesHtml =
-    messages.length === 0
-      ? ""
-      : `<h2>Messages between the parties</h2>
-  ${messages
-    .map(
-      (m) => `<div class="card">
-    <p class="meta"><strong>${escapeHtml(m.sender_name)}</strong> (${escapeHtml(m.sender_role)}) · ${escapeHtml(fmtUtc(m.created_at))}</p>
-    <p class="desc">${escapeHtml(m.body)}</p>
-  </div>`,
-    )
-    .join("\n")}`;
-
-  const body = `
-  <p class="meta"><a href="/admin/disputes">← All disputes</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
-  <h1>Dispute — order ${escapeHtml(order.id.slice(0, 8))}…</h1>
-  ${opts.error ? `<p class="price" style="color:#b00">${escapeHtml(opts.error)}</p>` : ""}
-  <p class="meta">Item: <strong>${escapeHtml(order.item_title)}</strong> · Status: <span class="badge">${escapeHtml(order.status)}</span></p>
-  <p class="meta">Buyer: <strong>${escapeHtml(order.buyer_name)}</strong> · Seller: <strong>${escapeHtml(order.seller_name)}</strong></p>
-  <p class="price">${escapeHtml(adminMoney(order.price_cents + order.shipping_price_cents, order.currency))}
-    <span class="meta">(${escapeHtml(adminMoney(order.price_cents, order.currency))} + ${escapeHtml(adminMoney(order.shipping_price_cents, order.currency))} shipping)</span></p>
-  <p class="meta">Payment mode: <strong>${escapeHtml(order.payment_mode)}</strong>${order.payment_mode === "off_platform" ? " — off-platform: the parties settle payment themselves; resolving only sets the order status, no Stripe refund or payout is moved." : ""}</p>
-  ${order.carrier || order.tracking_code ? `<p class="meta">Carrier: ${escapeHtml(order.carrier ?? "—")} · Tracking: ${escapeHtml(order.tracking_code ?? "—")}</p>` : ""}
-  ${order.refund_id ? `<p class="meta">Stripe refund: ${escapeHtml(order.refund_id)}</p>` : ""}
-  ${order.transfer_id ? `<p class="meta">Stripe transfer: ${escapeHtml(order.transfer_id)}</p>` : ""}
-
-  <h2>Shipping address</h2>
-  ${addressRowsHtml(order.shipping_address, revealed)}
-  ${revealed
-    ? `<p class="meta">Address revealed for this view — a fresh page load masks it again.</p>`
-    : `<form method="post" action="/admin/disputes/${escapeHtml(order.id)}/reveal">
-      <input type="hidden" name="csrf" value="${escapeHtml(adminCsrfValue(session))}">
-      <button type="submit">Reveal address</button>
-      <p class="meta">The address is masked by default; revealing it is logged.</p>
-    </form>`}
-
-  <h2>Order history</h2>
-  <table>
-    <thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Note</th></tr></thead>
-    <tbody>${eventsHtml}</tbody>
-  </table>
-
-  ${messagesHtml}
-
-  <h2>Resolve dispute</h2>
-  ${opts.error ? `<p class="meta">${escapeHtml(opts.error)}</p>` : ""}
-  <form method="post" action="/admin/disputes/${escapeHtml(order.id)}/resolve">
-    <input type="hidden" name="csrf" value="${escapeHtml(adminCsrfValue(session))}">
-    <p><label><input type="radio" name="outcome" value="refund" required> Refund buyer${order.payment_mode === "off_platform" ? " (status-only: no Stripe refund to move)" : ""}</label></p>
-    <p><label><input type="radio" name="outcome" value="release"> Release to seller${order.payment_mode === "off_platform" ? " (status-only: no Stripe payout to move)" : ""}</label></p>
-    <p><label>Decision note (1–500 chars — stored on the audit row)
-      <textarea name="note" maxlength="500" required rows="3" cols="60"></textarea></label></p>
-    <button type="submit">Resolve dispute</button>
-  </form>`;
-  res.set("Cache-Control", "no-store").type("html").send(
-    page(`Dispute ${order.id.slice(0, 8)} — Thingery admin`, `Dispute workspace for order ${order.id}`, body, undefined, true),
-  );
+  const pane = renderDisputePane({ order, events, messages, csrf: adminCsrfValue(session), ...opts });
+  await sendInbox(res, session, { filter: "all", title: `Dispute ${order.id.slice(0, 8)} — Thingery admin`, selected: order.id, pane });
 }
 
 adminPages.get("/admin/disputes/:id", asyncHandler(async (req: Request, res: Response) => {
-  if (!adminUiGate(res)) return;
-  if (!adminPageLimiter.allow(`ip:${clientIp(req)}`)) {
-    admin429(res);
-    return;
-  }
-  const session = requireAdminSession(req, res);
+  const session = requireAdminPageSession(req, res);
   if (!session) return;
   const order = await loadDisputedOrderOr404(String(req.params.id ?? ""), res);
   if (!order) return;
@@ -3467,7 +3720,7 @@ const REPORT_ACTION_VERBS: Record<string, string> = {
   dismiss: "dismissed — reviewed, no action taken",
 };
 
-function reportActionNote(req: Request): string {
+function reportActionNote(req: Request): string | undefined {
   const raw = typeof req.query.done === "string" ? req.query.done : "";
   const action = typeof req.query.action === "string" ? req.query.action : "";
   // Object.hasOwn, not `in`: an `in` check walks the prototype chain, so
@@ -3475,59 +3728,23 @@ function reportActionNote(req: Request): string {
   // source (escaped output, no injection — but garbage in the confirmation
   // line; security-review nit, fixed on this touch).
   return raw && ADMIN_UUID_RE.test(raw) && Object.hasOwn(REPORT_ACTION_VERBS, action)
-    ? `<p class="meta">Report ${escapeHtml(raw.slice(0, 8))}… — ${escapeHtml(REPORT_ACTION_VERBS[action])}. It has left the queue.</p>`
-    : "";
-}
-
-/** One action card: the report's evidence (reason badge, motivation, item)
- *  plus the three state-machine actions — suspend (reversible), takedown
- *  (permanent escalation), dismiss (reviewed, no action). Every form is
- *  CSRF-stamped; the reason fields are exactly the JSON schemas' 1–500. */
-function reportCardHtml(r: ReportListRow, session: AdminSession): string {
-  const csrf = escapeHtml(adminCsrfValue(session));
-  return `<div class="card">
-  <p class="meta"><strong>Report ${escapeHtml(r.id.slice(0, 8))}…</strong> · <span class="badge">${escapeHtml(r.reason)}</span> · ${escapeHtml(fmtUtc(r.created_at))} · reporter ${escapeHtml(r.reporter_account_id.slice(0, 8))}…</p>
-  <p>Item: <strong>${escapeHtml(r.item_title)}</strong> — <a href="/item/${escapeHtml(r.item_id)}">open listing</a></p>
-  <div class="desc">${escapeHtml(r.motivation)}</div>
-  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/suspend">
-    <input type="hidden" name="csrf" value="${csrf}">
-    <p><label>Suspension reason shown to the owner (1–500 chars)<br>
-    <textarea name="reason" maxlength="500" required rows="2" cols="60"></textarea></label></p>
-    <button type="submit">Suspend listing (reversible)</button>
-  </form>
-  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/takedown">
-    <input type="hidden" name="csrf" value="${csrf}">
-    <p><label>Removal reason shown to the owner (1–500 chars)<br>
-    <textarea name="reason" maxlength="500" required rows="2" cols="60"></textarea></label></p>
-    <button type="submit">Delete listing (permanent)</button>
-  </form>
-  <form method="post" action="/admin/reports/${escapeHtml(r.id)}/dismiss">
-    <input type="hidden" name="csrf" value="${csrf}">
-    <p><label>Dismiss note (optional — stored as the audit trail, never emailed)<br>
-    <textarea name="note" maxlength="500" rows="2" cols="60"></textarea></label></p>
-    <button type="submit">Dismiss report</button>
-  </form>
-</div>`;
+    ? `Report ${raw.slice(0, 8)}… — ${REPORT_ACTION_VERBS[action]}. It has left the queue.`
+    : undefined;
 }
 
 adminPages.get("/admin/reports", asyncHandler(async (req: Request, res: Response) => {
-  if (!adminUiGate(res)) return;
-  if (!adminPageLimiter.allow(`ip:${clientIp(req)}`)) {
-    admin429(res);
-    return;
-  }
-  const session = requireAdminSession(req, res);
+  const session = requireAdminPageSession(req, res);
   if (!session) return;
-  const rows = await loadOpenItemReports();
-  const overflow = rows.length > ADMIN_REPORTS_PAGE_CAP;
-  const list = overflow ? rows.slice(0, ADMIN_REPORTS_PAGE_CAP) : rows;
-  const body = `
-  <p class="meta"><a href="/admin/disputes">Disputes</a> · <strong>Thingery admin</strong> · ${signOutForm(session)}</p>
-  <h1>Open item reports</h1>
-  ${reportActionNote(req)}
-  ${list.length === 0 ? `<p class="meta">No open reports right now.</p>` : list.map((r) => reportCardHtml(r, session)).join("\n")}
-  ${overflow ? `<p class="meta">More than ${ADMIN_REPORTS_PAGE_CAP} open reports — showing the ${ADMIN_REPORTS_PAGE_CAP} most recent.</p>` : ""}`;
-  res.set("Cache-Control", "no-store").type("html").send(page("Open reports — Thingery admin", "Open item reports", body, undefined, true));
+  await sendInbox(res, session, { filter: "reports", title: "Open reports — Thingery admin", flash: reportActionNote(req) });
+}));
+
+adminPages.get("/admin/reports/:id", asyncHandler(async (req: Request, res: Response) => {
+  const session = requireAdminPageSession(req, res);
+  if (!session) return;
+  const report = await loadOpenReportOr404(String(req.params.id ?? ""), res);
+  if (!report) return;
+  const pane = renderReportPane(report, adminCsrfValue(session));
+  await sendInbox(res, session, { filter: "all", title: `Report ${report.id.slice(0, 8)} — Thingery admin`, selected: report.id, pane });
 }));
 
 /** Gate chain shared by the queue's action POSTs: boot gate → strict attempt
@@ -3555,12 +3772,12 @@ function requireReportActionSession(req: Request, res: Response): AdminSession |
  *  for malformed, unknown, non-open and non-item ids — this UI acts on the
  *  open queue only (the explicit report state machine: no transition out
  *  of a terminal state, and no existence oracle). */
-async function loadOpenReportOr404(id: string, res: Response): Promise<ReportListRow | null> {
+async function loadOpenReportOr404(id: string, res: Response): Promise<ReportSummary | null> {
   if (!ADMIN_UUID_RE.test(id)) {
     adminNotFound(res);
     return null;
   }
-  const { rows } = await pool.query<ReportListRow>(
+  const { rows } = await pool.query<ReportSummary>(
     `SELECT r.id, r.reason, r.motivation, r.target_item_id AS item_id,
             i.title AS item_title, r.reporter_account_id, r.created_at
        FROM reports r
@@ -3626,7 +3843,9 @@ adminPages.post("/admin/reports/:id/takedown", asyncHandler(async (req: Request,
 adminPages.post("/admin/reports/:id/dismiss", asyncHandler(async (req: Request, res: Response) => {
   const session = requireReportActionSession(req, res);
   if (!session) return;
-  const note = typeof req.body?.note === "string" ? req.body.note : undefined;
+  // The inbox form posts its single field as `reason`; `note` stays accepted.
+  const field: unknown = req.body?.note ?? req.body?.reason;
+  const note = typeof field === "string" ? field : undefined;
   const parsed = dismissSchema.safeParse({ note });
   if (!parsed.success) {
     reportActionBadRequest(res, "The dismiss note must be at most 500 characters.");

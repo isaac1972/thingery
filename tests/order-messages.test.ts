@@ -16,6 +16,8 @@ import {
   orderMessageLimiter,
   sendOrderMessage,
 } from "../src/order-messages.js";
+import { MASKED_DISPLAY_NAME } from "../src/display-names.js";
+import { getOrderView } from "../src/order-flow.js";
 import { TERMINAL_STATUSES } from "../src/orders.js";
 import { RateLimiter } from "../src/rate-limit.js";
 
@@ -287,6 +289,116 @@ describe.skipIf(!available)("order messages (DB)", () => {
       // The thread's own newest message as cursor = oldest boundary: empty page, no error.
       const last = await listOrderMessages({ orderId, viewerAccountId: ids.buyerId, cursor: sent.id });
       expect(last.messages).toEqual([]);
+    });
+  });
+
+  describe("read marker", () => {
+    const say = (orderId: string, senderAccountId: string, body: string) =>
+      sendOrderMessage({ orderId, senderAccountId, body }, unlimited());
+    const read = (orderId: string, viewerAccountId: string, extra: { markRead?: boolean; limit?: number; cursor?: string } = {}) =>
+      listOrderMessages({ orderId, viewerAccountId, ...extra });
+    const markers = async (orderId: string) =>
+      (await db.query("SELECT reader_account_id FROM order_reads WHERE order_id = $1", [orderId])).rows;
+
+    it("marks the newest message on a first-page read, and replays change nothing", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+      const newest = await say(orderId, ids.sellerId, "two");
+
+      const first = await read(orderId, ids.buyerId);
+      expect(first.lastRead?.message_id).toBe(newest.id);
+      const again = await read(orderId, ids.buyerId);
+      expect(again.lastRead).toEqual(first.lastRead);
+    });
+
+    it("moves only to a strictly newer message, and never when paging back", async () => {
+      const orderId = await seedOrder();
+      const a = await say(orderId, ids.sellerId, "one");
+      const b = await say(orderId, ids.sellerId, "two");
+      await db.query("UPDATE order_messages SET created_at = '2026-01-01T00:00:00Z' WHERE order_id = $1", [orderId]);
+      const [first, second] = [a.id, b.id].sort();
+      await db.query(
+        "INSERT INTO order_reads (order_id, reader_account_id, last_read_message_id) VALUES ($1, $2, $3)",
+        [orderId, ids.buyerId, first],
+      );
+
+      const page = await read(orderId, ids.buyerId, { limit: 1 });
+      expect(page.messages[0].id).toBe(second);
+      expect(page.lastRead?.message_id).toBe(first);
+      expect((await read(orderId, ids.buyerId, { cursor: page.nextCursor! })).lastRead?.message_id).toBe(first);
+    });
+
+    it("reports without marking when markRead is false", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+
+      expect((await read(orderId, ids.buyerId, { markRead: false })).lastRead).toBeNull();
+      expect(await markers(orderId)).toEqual([]);
+    });
+
+    it("does not mark when paging back through history", async () => {
+      const orderId = await seedOrder();
+      await say(orderId, ids.sellerId, "one");
+      await say(orderId, ids.sellerId, "two");
+      const page = await read(orderId, ids.buyerId, { limit: 1, markRead: false });
+
+      expect((await read(orderId, ids.buyerId, { cursor: page.nextCursor! })).lastRead).toBeNull();
+    });
+
+    it("keeps each party's position private to them", async () => {
+      const orderId = await seedOrder("completed");
+      await db.query(
+        "INSERT INTO order_messages (order_id, sender_id, sender_role, body) VALUES ($1, $2, 'seller', 'done')",
+        [orderId, ids.sellerId],
+      );
+      await read(orderId, ids.buyerId);
+
+      expect((await read(orderId, ids.sellerId, { markRead: false })).lastRead).toBeNull();
+    });
+
+    it("writes nothing for an empty thread or an outsider", async () => {
+      const orderId = await seedOrder();
+      expect((await read(orderId, ids.buyerId)).lastRead).toBeNull();
+      await say(orderId, ids.sellerId, "one");
+
+      await expect(read(orderId, ids.outsiderId)).rejects.toMatchObject({ code: "not_found" });
+      expect(await markers(orderId)).toEqual([]);
+    });
+  });
+
+  describe("sender names", () => {
+    it("carries a chosen name on send and list, and no email", async () => {
+      const orderId = await seedOrder();
+      await db.query("UPDATE sellers SET display_name = 'Marta' WHERE id = $1", [ids.sellerId]);
+      const sent = await sendOrderMessage({ orderId, senderAccountId: ids.sellerId, body: "hi" }, unlimited());
+      const { messages } = await listOrderMessages({ orderId, viewerAccountId: ids.buyerId });
+
+      for (const message of [sent, messages[0]]) {
+        expect(message.sender_display_name).toBe("Marta");
+        expect(Object.keys(message).sort()).toEqual(
+          ["body", "created_at", "id", "sender_display_name", "sender_id", "sender_role"],
+        );
+      }
+    });
+
+    it("masks a name that signup derived from the email, for both parties and their messages", async () => {
+      // The seeded accounts are named after their email local part.
+      const orderId = await seedOrder();
+      const sent = await sendOrderMessage({ orderId, senderAccountId: ids.buyerId, body: "hi" }, unlimited());
+      const { messages } = await listOrderMessages({ orderId, viewerAccountId: ids.sellerId });
+      const view = await getOrderView(orderId, ids.sellerId);
+
+      expect(sent.sender_display_name).toBe(MASKED_DISPLAY_NAME);
+      expect(messages[0].sender_display_name).toBe(MASKED_DISPLAY_NAME);
+      expect(view).toMatchObject({ buyer_display_name: MASKED_DISPLAY_NAME, seller_display_name: MASKED_DISPLAY_NAME });
+      expect(Object.keys(view!).filter((key) => /email|_name$/.test(key) && !/display_name$/.test(key))).toEqual([]);
+    });
+
+    it("passes a chosen name through on the order view", async () => {
+      const orderId = await seedOrder();
+      await db.query("UPDATE sellers SET display_name = 'Marta' WHERE id = $1", [ids.sellerId]);
+
+      expect((await getOrderView(orderId, ids.buyerId))?.seller_display_name).toBe("Marta");
     });
   });
 });

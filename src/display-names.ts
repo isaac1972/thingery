@@ -43,3 +43,9 @@ export function maskEmailDerivedHandle(
 ): string {
   return handle !== undefined && name === handle ? masked : name;
 }
+
+/** An order party's name as the other party may see it. The email is mask
+ *  input only. */
+export function partyDisplayName(name: string, email: string | null): string {
+  return maskEmailDerivedHandle(name, emailLocalPart(email), MASKED_DISPLAY_NAME);
+}

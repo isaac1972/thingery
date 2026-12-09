@@ -150,6 +150,7 @@ export interface OrderFlowConfig {
   pickupAutoconfirmDays: number;         // 14
   inTransitStuckDays: number;            // 21
   staleSoldDays: number;                 // 21
+  labelIssuedStaleDays: number;          // 21 (rule 2b: label_issued unwind, THI-2913)
   disputeAutorefundHours: number;        // 72 (rev 3 §11.3 rule 8)
   disputeStaleDays: number;              // 7  (rev 3 §11.3 rule 9)
   stuckMoneyAlertDays: number;           // 7  (sweep rule 7)
@@ -509,6 +510,7 @@ export function orderFlowConfig(): OrderFlowConfig {
     pickupAutoconfirmDays: envInt("PICKUP_AUTOCONFIRM_DAYS", 14),
     inTransitStuckDays: envInt("IN_TRANSIT_STUCK_DAYS", 21),
     staleSoldDays: envInt("STALE_SOLD_DAYS", 21),
+    labelIssuedStaleDays: envInt("LABEL_ISSUED_STALE_DAYS", 21),
     disputeAutorefundHours: envInt("DISPUTE_AUTOREFUND_HOURS", 72),
     disputeStaleDays: envInt("DISPUTE_STALE_DAYS", 7),
     stuckMoneyAlertDays: envInt("STUCK_MONEY_ALERT_DAYS", 7),

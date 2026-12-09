@@ -276,6 +276,20 @@ export async function listAddresses(accountId: string): Promise<AccountAddressRo
   return rows.map(mapRow);
 }
 
+/** The account's default saved address, or null when none is set — the only
+ *  honest source for filling a listing's city at import/create time (spec
+ *  import-shipping-details.md): a city cannot be deduced from photos. The
+ *  partial unique index guarantees at most one default row. Callers may
+ *  surface city + country only; street-level fields stay in this row. */
+export async function defaultAddress(accountId: string): Promise<AccountAddressRow | null> {
+  const { rows } = await pool.query<AccountAddressRow>(
+    `SELECT * FROM account_addresses
+     WHERE account_id = $1 AND is_default`,
+    [accountId],
+  );
+  return rows[0] ? mapRow(rows[0]) : null;
+}
+
 /** Owner-scoped load: a foreign or missing id is AddressNotFoundError,
  *  never a distinct "exists but not yours" signal. */
 export async function getOwnedAddress(accountId: string, addressId: string): Promise<AccountAddressRow> {

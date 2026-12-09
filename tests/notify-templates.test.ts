@@ -27,6 +27,11 @@ import {
   renderSellerDisputeResolved,
   renderSellerPayoutPaid,
   renderOrderEmail,
+  renderDigest,
+  renderSellerReport,
+  renderEmailVerification,
+  renderSellerNotice,
+  EMAIL_TEMPLATE_KEYS,
 } from "../src/notify/templates.js";
 
 const BASE = "https://thingery.dev";
@@ -232,5 +237,159 @@ describe("order email templates (THI-763 PR 2)", () => {
       BASE,
     );
     expect(viaRegistry.html).toContain(`src="${BASE}/assets/email-logo.png"`);
+  });
+
+  it("every inline style survives HTML parsing: one per tag, never cut by a quote", () => {
+    const emails = [
+      renderSellerItemSold(facts),
+      renderEmailVerification({ verifyUrl: "https://thingery.dev/api/verify-email?token=t", ttlHours: 48 }),
+      renderDigest({
+        frequency: "weekly",
+        count: 2,
+        items: [{ eventType: "e", itemTitle: "Pen", url: "https://thingery.dev/item/1" }],
+        unsubscribeUrl: "https://thingery.dev/unsubscribe",
+      }),
+      renderSellerReport({
+        week: "2026-W50",
+        reportHtml: '<table role="presentation" style="width:100%"><tr><td style="font-size:14px">Q</td></tr></table>',
+        textLines: ["Click-outs: 12"],
+        dashboardUrl: "https://thingery.dev/account/reports",
+      }),
+    ];
+    for (const { html } of emails) {
+      for (const tag of html.match(/<[a-z][^>]*>/g) ?? []) {
+        expect(tag.match(/\sstyle="/g)?.length ?? 0).toBeLessThanOrEqual(1);
+        // A well-formed tag is nothing but name="value" pairs.
+        expect(tag).toMatch(/^<[a-z0-9]+(\s+[a-z:-]+="[^"]*")*\s*\/?>$/);
+      }
+    }
+  });
+
+  it("seller report (THI-3119): fragment passes through verbatim, brand canvas around it, text twin readable", () => {
+    const fragment = '<p style="color:#14151A">Report body &amp; numbers — <b>12</b></p>';
+    const { subject, text, html } = renderSellerReport({
+      week: "2026-W50",
+      reportHtml: fragment,
+      textLines: ["Queries matched: 34", "Click-outs: 12"],
+      dashboardUrl: "https://thingery.dev/account/reports",
+    });
+    expect(subject).toContain("2026-W50");
+    // Trusted slot: the job's fragment lands unescaped (it IS our markup).
+    expect(html).toContain(fragment);
+    // Brand canvas still applied around it.
+    expect(html).toContain("Weekly report");
+    expect(html).toContain("Open your dashboard");
+    expect(html).toContain('href="https://thingery.dev/account/reports"');
+    // Plain-text twin carries the same numbers, never an empty shell.
+    expect(text).toContain("Queries matched: 34");
+    expect(text).toContain("Full report: https://thingery.dev/account/reports");
+    expect(text).toContain(CANONICAL);
+  });
+
+  it("seller report via registry (ops.seller_report.v1): payload contract, validation errors dead-letter", () => {
+    const payload = {
+      week: "2026-W50",
+      report_html: "<p style=\"color:#14151A\">body</p>",
+      text_lines: ["Click-outs: 12"],
+      dashboard_url: "https://thingery.dev/account/reports",
+    };
+    const viaRegistry = renderOrderEmail("ops.seller_report.v1", payload, BASE);
+    expect(viaRegistry.html).toContain("body");
+    expect(viaRegistry.subject).toContain("2026-W50");
+    // Missing fragment → validation error (outbox sweep dead-letters), never a blank email.
+    expect(() => renderOrderEmail("ops.seller_report.v1", { week: "w" }, BASE)).toThrow();
+    // Oversized fragment rejected before it reaches the provider.
+    expect(() =>
+      renderOrderEmail("ops.seller_report.v1", { ...payload, report_html: "x".repeat(513 * 1024) }, BASE),
+    ).toThrow();
+  });
+
+  it("declares its own dark mode and leaves ink text on yellow", () => {
+    const { html } = renderSellerItemSold(facts);
+    expect(html).toContain('<meta name="color-scheme" content="light dark" />');
+    const darkCss = html.match(/@media \(prefers-color-scheme:dark\)\{(.*)\}/)?.[1] ?? "";
+    const used = [...html.matchAll(/class="([^"]*)"/g)].flatMap((m) => (m[1] ?? "").split(" "));
+    for (const name of ["th-page", "th-ink", "th-muted", "th-panel", "th-line", "th-rule"]) {
+      expect(used).toContain(name);
+      expect(darkCss).toContain(`.${name}{`);
+    }
+    expect(darkCss).not.toContain(".th-normal{");
+    expect(html).toMatch(/<a href="[^"]*\/order\/[^"]*" style="[^"]*color:#14151A/);
+  });
+});
+
+describe("ops.seller_notice.v1 — generic seller ops notice (THI-3342 PR 3)", () => {
+  const good = {
+    kind: "tier_change_demo",
+    title: "Your shop's listing allowance changed",
+    text: "An operator updated your shop settings.",
+    facts: [
+      { label: "Effective", value: "2027-01-01" },
+      { label: "Detail", value: "See your shop page for the current allowance" },
+    ],
+    button: { label: "Open your shop", url: "https://thingery.dev/account" },
+  };
+
+  it("happy path: approved layout, escaping intact, text twin carries everything", () => {
+    const { subject, text, html } = renderSellerNotice(good);
+    expect(subject).toBe("Your shop's listing allowance changed — Thingery");
+    expect(html).toContain("Your shop's listing allowance changed");
+    expect(html).toContain("An operator updated your shop settings.");
+    expect(html).toContain("Effective");
+    expect(html).toContain('href="https://thingery.dev/account"');
+    expect(html).toContain("Open your shop");
+    expect(html).toContain("Notice");
+    expect(text).toContain("Effective: 2027-01-01");
+    expect(text).toContain("Open your shop: https://thingery.dev/account");
+    expect(text).toContain(CANONICAL);
+  });
+
+  it("registry wiring: both the stored-with-.v1 and delivery-stripped keys render identically", () => {
+    const direct = renderOrderEmail("ops.seller_notice.v1", good, BASE);
+    const stripped = renderOrderEmail("ops.seller_notice", good, BASE); // delivery.ts strips .v1
+    expect(direct.subject).toBe(stripped.subject);
+    expect(direct.html).toBe(stripped.html);
+    expect(EMAIL_TEMPLATE_KEYS.opsSellerNotice).toBe("ops.seller_notice.v1");
+  });
+
+  it("copy is 100% payload-driven — the renderer adds no topic vocabulary (BC-1)", () => {
+    const { subject, text, html } = renderSellerNotice({ kind: "x", title: "Completely arbitrary subject line" });
+    expect(subject).toContain("Completely arbitrary subject line");
+    expect(html).not.toContain("billing");
+    expect(text).not.toContain("billing");
+  });
+
+  it("malformed payload variants all throw (sweep dead-letters, never sends broken mail)", () => {
+    expect(() => renderSellerNotice({ ...good, kind: "BAD KIND" })).toThrow(/kind/);
+    expect(() => renderSellerNotice({ ...good, kind: "" })).toThrow(/kind/);
+    expect(() => renderSellerNotice({ title: "no kind" })).toThrow(/kind/);
+    expect(() => renderSellerNotice({ kind: "x" })).toThrow(/title/);
+    expect(() => renderSellerNotice({ ...good, title: "x".repeat(201) })).toThrow(/title/);
+    expect(() => renderSellerNotice({ ...good, text: "" })).toThrow(/text/);
+    expect(() => renderSellerNotice({ ...good, text: "x".repeat(1001) })).toThrow(/text/);
+    expect(() => renderSellerNotice({ ...good, facts: [] })).toThrow(/facts/);
+    expect(() => renderSellerNotice({ ...good, facts: Array.from({ length: 9 }, () => ({ label: "l", value: "v" })) })).toThrow(/facts/);
+    expect(() => renderSellerNotice({ ...good, facts: [{ label: "", value: "v" }] })).toThrow(/label/);
+    expect(() => renderSellerNotice({ ...good, facts: [{ label: "l", value: "x".repeat(301) }] })).toThrow(/value/);
+    expect(() => renderSellerNotice({ ...good, button: { label: "b", url: "http://thingery.dev/x" } })).toThrow(/https/);
+    expect(() => renderSellerNotice({ ...good, button: { label: "b", url: "javascript:alert(1)" } })).toThrow(/https/);
+    expect(() => renderSellerNotice({ ...good, button: { label: "", url: "https://thingery.dev" } })).toThrow(/label/);
+  });
+
+  it("escaping: hostile payload copy cannot inject markup or header breaks", () => {
+    const { subject, text, html } = renderSellerNotice({
+      kind: "xss_probe",
+      title: '<script>alert("x")</script>',
+      text: 'try <img src=x onerror="alert(1)">',
+      facts: [{ label: "<b>bold</b>", value: "a & b" }],
+    });
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("a &amp; b");
+    // subject is header-safe (subjectSafe strips angle brackets + CR/LF);
+    // the text twin is plain text — raw copy is fine there, it renders as text
+    expect(subject).not.toContain("<");
+    expect(text).toContain('<script>alert("x")</script>');
   });
 });

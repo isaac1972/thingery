@@ -1,0 +1,116 @@
+name: deps-audit-sweep
+
+# THI-2284 — weekly dependency-audit sweep over main's own tree.
+#
+# Detection layer for advisory-DB drift on main between PRs. The CI gate
+# (`npm audit --omit=dev --audit-level=high` in ci.yml) is live-data-dependent:
+# the identical dependency tree passed the audit at 2026-12-01T12:12:20Z and
+# failed at 12:22:42Z (advisory-DB drift), and advisories published against a
+# frozen lockfile on main would otherwise go unnoticed until the next PR that
+# happens to touch dependencies. This workflow re-runs the exact gate command
+# against main on a weekly schedule and on every main lockfile bump, plus a
+# non-gating full-tree audit report and a CycloneDX SBOM artifact.
+#
+# Findings are appended to the "Dependency audit sweep alerts" tracking issue
+# (same mechanism as pipeline-watchdog). Triage: docs/security.md §7 —
+# severity + exploitability (is the package shipped?) + owner per finding;
+# production findings immediate, dev-only findings 30-day SLA; fix PR or
+# documented accept-with-date. Ops tooling only — never deploys.
+on:
+  schedule:
+    - cron: "23 5 * * 1" # weekly Mon 05:23 UTC
+  push:
+    branches: [main]
+    paths:
+      - "package-lock.json" # post-merge drift check on lockfile bumps
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report findings in the run log only, do not write the alert issue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read # checkout; the audit itself needs no write scope
+  issues: write # failure path only: create/append the sweep tracking issue
+
+concurrency:
+  group: deps-audit-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: npm audit gate parity on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20 # same major as ci.yml → same bundled npm audit behavior
+      - name: Gate-parity audit (npm ci + npm audit --omit=dev --audit-level=high)
+        id: audit
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+      - name: Full-tree audit report (non-gating)
+        if: always()
+        run: |
+          npm audit --audit-level=low > /tmp/full-audit.txt || true
+          {
+            echo "## Full-tree npm audit (non-gating report)"
+            echo ""
+            echo '```'
+            cat /tmp/full-audit.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: SBOM baseline (CycloneDX 1.5, lockfile-only)
+        if: always()
+        run: npm sbom --sbom-format=cyclonedx --package-lock-only > sbom-main.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: sbom-main-cyclonedx
+          path: sbom-main.cdx.json
+          retention-days: 30
+      - name: File alert issue on gate failure
+        # Scoped to the gate step's outcome, not job-level failure(): the
+        # always()-conditioned report/SBOM/artifact steps must not trigger a
+        # false "gate FAILED" alert (THI-2820 finding 1).
+        if: steps.audit.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Inputs reach the script as env vars, never as ${{ }} interpolation
+          # inside run: — interpolation text-splices into bash (CWE-78; see
+          # pipeline-watchdog for the same rule).
+          SWEEP_DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          title="Dependency audit sweep alerts"
+          if [ "${SWEEP_DRY_RUN}" = "true" ]; then
+            echo "dry-run: gate FAILED; would create/append the '${title}' tracking issue"
+            exit 0
+          fi
+          body_file="$(mktemp)"
+          {
+            echo "## Dependency-audit sweep: main-tree gate FAILED"
+            echo ""
+            echo "- **Main SHA:** ${REF_SHA}"
+            echo "- **Gate command:** \`npm audit --omit=dev --audit-level=high\` (parity with ci.yml)"
+            echo "- **Sweep run:** ${RUN_URL}"
+            echo ""
+            echo "Main's own audit gate would fail on this tree (advisory-DB drift or a real finding)."
+            echo "Triage per docs/security.md §7: severity + exploitability (is the package shipped?)"
+            echo "+ owner per finding; production findings immediate, dev-only 30-day SLA;"
+            echo "fix PR or documented accept-with-date on this issue."
+          } > "${body_file}"
+          existing="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --body-file "${body_file}"
+          else
+            gh issue create --title "${title}" --body-file "${body_file}"
+          fi

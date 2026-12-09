@@ -20,6 +20,16 @@ services:
       retries: 10
 
   app:
+    # THI-3066: prefer the CI-built image. The public repo's deploy.yml pushes
+    # ghcr.io/thingery/thingery-app:sha-<commit> on every main push, with
+    # GIT_COMMIT/BUILD_TIME baked (THI-68), so the deploy wrapper pulls
+    # instead of building on-box. APP_IMAGE_TAG is exported by
+    # thingery-deploy.sh (default sha-$(git rev-parse HEAD)); unset here →
+    # "sha-local", so a manual self-hoster `up -d --build` resolves a valid
+    # ref and tags the local build. `build:` stays as the fallback: compose
+    # builds locally when the image is missing everywhere (no registry, or a
+    # registry outage), which keeps the documented on-box path working.
+    image: ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG:-sha-local}
     build:
       context: .
       # Baked into the image and surfaced on /healthz + site footer (THI-68).
@@ -95,6 +105,14 @@ services:
       STRIPE_CONNECT_WEBHOOK_SECRET_PREVIOUS: ${STRIPE_CONNECT_WEBHOOK_SECRET_PREVIOUS:-}
       STRIPE_EVENT_DESTINATION_SECRET: ${STRIPE_EVENT_DESTINATION_SECRET:-}
       STRIPE_EVENT_DESTINATION_SECRET_PREVIOUS: ${STRIPE_EVENT_DESTINATION_SECRET_PREVIOUS:-}
+      # Billing job knobs (THI-3342 / platform runbook docs/runbooks/billing-job.md).
+      # Passthrough only, empty by default: the sandbox billing job reads them from
+      # the app container env it execs into. BILLING_METER_CHECK_SELLER_IDS pins the
+      # sellers the accuracy self-check compiles caps for; BILLING_SELF_CHECK_DIST
+      # points the compiled-cap probe at the deployed dist path (/app/dist/items.js —
+      # the engine's default /app/dist/src/items.js assumes the source layout).
+      BILLING_METER_CHECK_SELLER_IDS: ${BILLING_METER_CHECK_SELLER_IDS:-}
+      BILLING_SELF_CHECK_DIST: ${BILLING_SELF_CHECK_DIST:-}
       # Card-only mode (THI-1625, thi1611 spec §B): commercial policy flags,
       # passthrough only — values live in the VPS .env. Empty CARD_ONLY_MODE
       # keeps the default (off: off-platform orders stay available). With the

@@ -22,29 +22,167 @@ concurrency:
   cancel-in-progress: false # never cancel a deploy mid-schema-apply/build (THI-224 F5)
 
 jobs:
+  # THI-3066: build the exact runtime stage the THI-2333 CI gate builds and
+  # push it to ghcr as sha-<commit>, so the VPS deploy pulls the app image
+  # instead of building it on-box (npm ci + tsc memory spikes on the 2 GB
+  # host; build-cache/disk churn). GIT_COMMIT/BUILD_TIME are baked here, so
+  # /healthz build-info semantics are unchanged (THI-68) and the deploy
+  # smoke's EXPECT_COMMIT=github.sha still matches the pulled image. Plain
+  # docker CLI — this repo's Actions allowlist has no docker/* actions; the
+  # runner ships Docker with BuildKit. The registry token stays in a
+  # step-level env entry (THI-2220): never interpolated into a run: string.
+  # Failure here skips the deploy job (`needs`) — visible red, no silent
+  # on-box fallback triggered by a broken image build; the wrapper's own
+  # fallback arm covers registry/auth outages at deploy time instead.
+  # THI-3442: the job also publishes the registry digest of the pushed image
+  # as a job output, and the deploy job hands it to the VPS wrapper so the
+  # deploy pins the image by digest instead of the mutable sha-<commit> tag
+  # (defense-in-depth: a re-pushed tag cannot change what a deploy pulls).
+  build-app-image:
+    name: Build & push app image (ghcr, sha-<commit>)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.image_digest.outputs.digest }}
+    steps:
+      - name: Check out the build context
+        # SHA-pinned (deploy-workflow discipline, THI-224 F2): this workflow
+        # can touch production, so its actions are pinned, not floating tags.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # THI-2225: this job carries the packages write token; do not leave
+          # it persisted in .git/config for any injected/lifecycle code.
+          persist-credentials: false
+      - name: Log in to ghcr (token stays in the step env, not the script)
+        env:
+          GH_USER: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+      - name: Build runtime stage and push sha-<commit> tag
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+          IMAGE: ghcr.io/thingery/thingery-app
+        run: |
+          set -euo pipefail
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          docker build --target runtime \
+            --build-arg GIT_COMMIT="$GIT_COMMIT" \
+            --build-arg BUILD_TIME="$BUILD_TIME" \
+            --tag "$IMAGE:sha-$GIT_COMMIT" .
+          docker push "$IMAGE:sha-$GIT_COMMIT"
+          docker image inspect "$IMAGE:sha-$GIT_COMMIT" > /dev/null
+      - name: Capture the pushed image digest (THI-3442)
+        id: image_digest
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+          IMAGE: ghcr.io/thingery/thingery-app
+        run: |
+          set -euo pipefail
+          # Pull the just-pushed tag back and read the registry digest docker
+          # itself recorded (RepoDigests): the content-addressed ref the VPS
+          # wrapper pins by. Fail closed on an unexpected shape — a bad digest
+          # fails this job and skips the deploy via `needs`, never a deploy
+          # that silently drops back to the mutable tag.
+          docker pull --quiet "$IMAGE:sha-$GIT_COMMIT" >/dev/null
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GIT_COMMIT")
+          digest=${digest#*@}
+          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || {
+            echo "unexpected registry digest shape: $digest" >&2
+            exit 1
+          }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    needs: build-app-image
     if: vars.DEPLOY_ENABLED == 'true'
     steps:
       - name: Check out the smoke script
         # SHA-pinned (deploy-workflow discipline, THI-224 F2): this workflow can
         # touch production, so its actions are pinned, not floating tags.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # THI-2225: deploy job carries secrets; do not leave the job token
           # persisted in .git/config for any injected/lifecycle code to read.
           persist-credentials: false
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@823bd89e131d8d508129f9443cad5855e9ba96f0 # v1.2.4, SHA-pinned (THI-224 F2)
-        with:
-          host: ${{ vars.DEPLOY_HOST }}
-          username: ${{ vars.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
+      - name: Deploy over SSH (checksum-pinned drone-ssh client, THI-3449)
+        # THI-3449 (finding F3 of security review THI-3444): the ssh-action
+        # entrypoint downloaded the drone-ssh release binary at runtime with
+        # NO checksum verification — the action's SHA pin covered the script,
+        # not the binary, so a release-side compromise or TLS-layer failure
+        # would have handed deploy-session execution to attacker code. This
+        # step drops the third-party action and invokes the same client
+        # directly:
+        #   - same drone-ssh v1.8.2 release binary, fetched from the official
+        #     GitHub release URL and verified against the pinned sha256 below
+        #     before any byte of it executes;
+        #   - same INPUT_* bindings drone-ssh reads for config — the
+        #     composite action only mapped inputs to INPUT_* env vars
+        #     (urfave/cli EnvVars) and ran the binary with no CLI args — so
+        #     the session text is unchanged: `export APP_IMAGE_DIGEST='sha256:…'`
+        #     + script line, the exact shape the wrapper's anchored parse
+        #     expects (docs/deploy-vps.md §5.0).
+        # Secrets stay in step env (THI-2220): nothing is interpolated into
+        # this script text; the interpolation guard keeps that invariant.
+        # Blast radius: deploy job only (client swap; the wrapper's Postgres/
+        # Caddy steps are untouched); rollback = revert this commit. An
+        # unknown runner arch, a failed download, or a hash mismatch now
+        # fails the deploy before execution — the supply-chain failure mode
+        # is a red run, not a takeover.
+        env:
+          # THI-3442: digest reaches the wrapper as step env → `export` line
+          # on the SSH session (drone-ssh `envs` forwarding: uppercased name,
+          # single-quoted value; the forced command exposes it as
+          # SSH_ORIGINAL_COMMAND for the wrapper's anchored parse). Never
+          # interpolated into the script text itself (THI-2220 guard).
+          APP_IMAGE_DIGEST: ${{ needs.build-app-image.outputs.image_digest }}
+          # drone-ssh reads its config from INPUT_* env vars (the exact
+          # bindings the appleboy/ssh-action composite wrapper produced).
+          INPUT_HOST: ${{ vars.DEPLOY_HOST }}
+          INPUT_USERNAME: ${{ vars.DEPLOY_USER }}
+          INPUT_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          # THI-3442: forward the digest env into the session.
+          INPUT_ENVS: APP_IMAGE_DIGEST
+          # Defaults the action previously passed (action.yml input defaults):
+          # 30s connect timeout, 10m command timeout — kept for parity.
+          INPUT_TIMEOUT: 30s
+          INPUT_COMMAND_TIMEOUT: 10m
           # The authorized_keys forced command ignores this script and runs the
           # canonical server-side wrapper instead — its output appears below.
-          script: |
+          INPUT_SCRIPT: |
             echo "deploy requested; server-side wrapper /usr/local/bin/thingery-deploy.sh executes the documented steps"
+        run: |
+          set -euo pipefail
+          version=1.8.2
+          # THI-3449: pinned sha256 of the official drone-ssh v1.8.2 release
+          # binaries (github.com/appleboy/drone-ssh). Provenance: derived
+          # 2026-12-09 from the release's checksums.txt and re-verified by an
+          # independent download + sha256sum of each asset. Upgrade rule:
+          # bump `version` AND both pins in the same PR (deploy pipeline =
+          # Security review gate). A re-pushed or mutated release asset now
+          # fails here instead of executing.
+          case "$(uname -m)" in
+            x86_64) arch=amd64 pin=1e10a9972eef167d9ddbc39e1ba80f7d44a011b4a6bc4f6149434154d9b6bb24 ;;
+            aarch64 | arm64) arch=arm64 pin=0265980757623aefdeca428e442665c9384a23800fd91315e64c4036681b5af8 ;;
+            *) echo "THI-3449: no checksum pin for runner arch $(uname -m) — refusing to fetch an unpinned drone-ssh binary" >&2; exit 1 ;;
+          esac
+          client="drone-ssh-${version}-linux-${arch}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 5 --keepalive-time 2 \
+            "https://github.com/appleboy/drone-ssh/releases/download/v${version}/${client}" \
+            -o "${tmp}/${client}"
+          printf '%s  %s\n' "$pin" "${tmp}/${client}" | sha256sum --check --strict -
+          chmod +x "${tmp}/${client}"
+          echo "======= drone-ssh client (sha256-verified, THI-3449) ======="
+          "${tmp}/${client}" --version
+          # Same invocation the composite action ran (no CLI args: drone-ssh
+          # reads the INPUT_* env block above).
+          "${tmp}/${client}"
       - name: Post-deploy functional smoke (a deploy is done only when this passes)
         # THI-909: healthz alone proved a silently degraded tool layer is
         # invisible between Growth's scheduled probes. This exercises the real

@@ -107,6 +107,7 @@ rejected with `400` rather than silently falling back to the full tool set.
 | Claude, ChatGPT, Cursor, VS Code, OpenCode, Pi, stdio, plain HTTP | [Connect a client](https://docs.thingery.dev/connect) |
 | OAuth and API keys | [Authentication](https://docs.thingery.dev/authentication) |
 | Selling, buying, orders, alerts, wanted board | [Guides](https://docs.thingery.dev/guides/selling) |
+| Bulk import from a shop export (CSV/XLSX) | [Import guide](https://docs.thingery.dev/guides/import-cli) |
 | Draft → private inventory → export walkthrough | [Selling guide](https://docs.thingery.dev/guides/selling#single-player-mode) |
 | Every MCP tool and its parameters | [MCP tools](https://docs.thingery.dev/tools/overview) |
 | Self-hosting and environment variables | [Self-hosting](https://docs.thingery.dev/self-hosting/install) |

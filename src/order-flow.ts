@@ -11,10 +11,14 @@
 // RECONCILE-don't-recreate on replay (THI-8 F3). The F2 paid-check refuses
 // to cancel a paid-but-webhook-pending order instead of stranding money.
 
+import { partyDisplayName } from "./display-names.js";
 import { pool } from "./db.js";
 import type { OrderRow, OrderStatus } from "./orders.js";
 import { applyTransition, IllegalTransitionError, settleNothingDueRefund } from "./orders.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
+import { buyerProtectionBaseCents as buyerProtectionBase, buyerProtectionFeeCents as buyerProtectionFee } from "./fees.js";
+import { RateLimiter } from "./rate-limit.js";
+import { logSecurityEvent } from "./security-events.js";
 import { AddressSuggestedError, verifyOrderAddress, type ShippingVerificationRecord } from "./address-verification.js";
 import {
   getSellerDefaultOrigin,
@@ -53,6 +57,9 @@ export type {
 export type OrderView = OrderRow & {
   item_title: string;
   payment_url: string | null;
+  /** Party names as the counterparty may see them; only single-order reads carry them. */
+  buyer_display_name?: string;
+  seller_display_name?: string;
 };
 
 export interface CreateOrderInput {
@@ -153,7 +160,38 @@ export function cardOnlyOrderability(
   return { orderable: true, reason: null, paymentAvailable: true };
 }
 
-export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderView; paymentUrl: string | null }> {
+// Quote-path rate limit (spec docs/specs/order-create-rate-limit.md): every
+// create_order call costs a live carrier shipment creation (the buyer-paid
+// quote probe) plus a Stripe Checkout session, and the quote outcome is a
+// validity oracle for carrier-side address/point validation — so the entry
+// point gets a per-account brake, same token-bucket as the sibling limiters
+// (ordermsg 20/h, quote_shipping 20/h; this path is strictly more expensive).
+// In-memory and per process (single-instance v1 posture, src/rate-limit.ts);
+// the cap is a constant, not env — the review names no knob.
+export const ORDER_CREATE_PER_BUYER_PER_HOUR = 10;
+export const orderCreateLimiter = new RateLimiter(ORDER_CREATE_PER_BUYER_PER_HOUR, 60 * 60_000);
+
+export async function createOrder(
+  input: CreateOrderInput,
+  // Test seam: same injectable-default pattern as sendOrderMessage; callers
+  // in production pass nothing and share the module-global bucket.
+  limiter: RateLimiter = orderCreateLimiter,
+): Promise<{ order: OrderView; paymentUrl: string | null }> {
+  // First thing, before any I/O: a rejected call spends no DB read, no
+  // reservation, no provider shipment, no checkout session. Fail-closed
+  // over-count (the fulfillment quota precedent): a call that later fails
+  // validation (not_found / self_order / item_unavailable) has still spent
+  // its slot — never under-counting. Key is the resolved account id, so the
+  // MCP buyer token and the chat tool-loop share one bucket per identity;
+  // unauthenticated callers are refused at the tool/auth layer and never
+  // reach this function.
+  if (!limiter.allow(`createorder:acct:${input.buyerId}`)) {
+    logSecurityEvent({ type: "rate_limit", route: "/mcp" }, { sellerId: input.buyerId });
+    throw new OrderFlowError(
+      "rate_limited",
+      `Order creation limit reached (${ORDER_CREATE_PER_BUYER_PER_HOUR} per hour per account). Try again later.`,
+    );
+  }
   const cfg = orderFlowConfig();
   const db = await pool.connect();
   try {
@@ -163,7 +201,25 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
       [input.itemId],
     );
     const row = item.rows[0];
-    if (!row || (await db.query("SELECT status FROM items WHERE id = $1", [input.itemId])).rows[0].status === "deleted") {
+    // THI-3122 PR 4 (spec §3.1, fail-closed): a listing our availability
+    // engine has hidden (verify/delisted — sold at the source shop, or under
+    // first-signal verification) is not orderable, exactly like a deleted
+    // one: "Item not found.", before any reservation or payment step, with no
+    // reason leak. items.status stays untouched (availability is a side
+    // table), so this check is what keeps a stale cached id from buying an
+    // already-sold item; it re-rows inside the same transaction as the
+    // reservation, so a relist landing mid-order races the fence, not the
+    // sale.
+    const availability = await db.query<{ hidden: string | null }>(
+      `SELECT a.status AS hidden FROM item_availability a
+        WHERE a.item_id = $1 AND a.status IN ('verify','delisted')`,
+      [input.itemId],
+    );
+    if (
+      !row ||
+      availability.rows[0]?.hidden != null ||
+      (await db.query("SELECT status FROM items WHERE id = $1", [input.itemId])).rows[0].status === "deleted"
+    ) {
       throw new OrderFlowError("not_found", "Item not found.");
     }
     if (row.seller_id === input.buyerId) {
@@ -381,19 +437,32 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     if (mode === "stripe") {
       const stripe = getStripe();
       if (!stripe) throw new OrderFlowError("payments_not_configured", "Stripe payments are not configured on this deployment.");
+      // D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): computed ONCE here via the
+      // single-source constants module, persisted on the row in the same
+      // statement that records the checkout session, and rendered by the
+      // session as ONE extra line inside THIS charge. Quote mode: the base is
+      // item + label line (the buyer's item+shipping spend — shipping_price_
+      // cents is stored 0 there). Off_platform never reaches this branch and
+      // keeps the column default 0. R1: the payout base below is untouched —
+      // the fee never reaches seller net.
+      const buyerProtectionFeeCents = buyerProtectionFee(buyerProtectionBase(order));
       const session = await createCheckoutSession(
         {
           orderId: order.id,
           item: { title: row.title, currency: row.currency, price_cents: row.price_cents },
           shippingPriceCents: order.shipping_price_cents,
           labelQuoteAmountCents: labelQuoteAmountCents,
+          buyerProtectionFeeCents,
           expiresAt: deadline,
           baseUrl: (process.env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, ""),
         },
         stripe,
       );
-      await db.query("UPDATE orders SET checkout_session_id = $2 WHERE id = $1", [order.id, session.id]);
-      order = { ...order, checkout_session_id: session.id };
+      await db.query(
+        "UPDATE orders SET checkout_session_id = $2, buyer_protection_fee_cents = $3 WHERE id = $1",
+        [order.id, session.id, buyerProtectionFeeCents],
+      );
+      order = { ...order, checkout_session_id: session.id, buyer_protection_fee_cents: buyerProtectionFeeCents };
       paymentUrl = session.url;
     }
 
@@ -409,13 +478,22 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
 
 /** Buyer or seller only — outsiders get not_found (no existence leak). */
 export async function getOrderView(orderId: string, viewerId: string): Promise<OrderView | null> {
-  const { rows } = await pool.query<OrderRow & { item_title: string }>(
-    `SELECT o.*, i.title AS item_title FROM orders o JOIN items i ON i.id = o.item_id
+  // The emails are mask input only and are dropped before the view is built.
+  const { rows } = await pool.query<
+    OrderRow & { item_title: string; buyer_name: string; buyer_email: string | null; seller_name: string; seller_email: string | null }
+  >(
+    `SELECT o.*, i.title AS item_title,
+            b.display_name AS buyer_name, b.email AS buyer_email,
+            s.display_name AS seller_name, s.email AS seller_email
+     FROM orders o
+     JOIN items i ON i.id = o.item_id
+     JOIN sellers b ON b.id = o.buyer_id
+     JOIN sellers s ON s.id = o.seller_id
      WHERE o.id = $1 AND (o.buyer_id = $2 OR o.seller_id = $2)`,
     [orderId, viewerId],
   );
-  const order = rows[0];
-  if (!order) return null;
+  if (!rows[0]) return null;
+  const { buyer_name, buyer_email, seller_name, seller_email, ...order } = rows[0];
 
   let paymentUrl: string | null = null;
   if (order.status === "pending" && order.payment_mode === "stripe" && order.checkout_session_id) {
@@ -425,7 +503,12 @@ export async function getOrderView(orderId: string, viewerId: string): Promise<O
       paymentUrl = session?.url ?? null;
     }
   }
-  return { ...order, payment_url: paymentUrl };
+  return {
+    ...order,
+    payment_url: paymentUrl,
+    buyer_display_name: partyDisplayName(buyer_name, buyer_email),
+    seller_display_name: partyDisplayName(seller_name, seller_email),
+  };
 }
 
 /** Checkout-session URL lookup for the order capability page (spec
@@ -462,6 +545,7 @@ export type OrderListEntry = Pick<
   | "id" | "item_id" | "buyer_id" | "status" | "payment_mode" | "price_cents" | "shipping_price_cents" | "currency"
   | "fulfillment" | "carrier" | "tracking_code" | "label_url" | "label_quote" | "payment_deadline" | "dispute_deadline"
   | "status_changed_at" | "created_at" | "updated_at" | "shipping_verification"
+  | "buyer_protection_fee_cents"
 > & { item_title: string };
 
 /**
@@ -486,7 +570,7 @@ export async function listOrdersForAccount(params: {
   const { rows } = await pool.query<OrderListEntry>(
     `SELECT o.id, o.item_id, o.buyer_id, o.status, o.payment_mode, o.price_cents, o.shipping_price_cents, o.currency,
             o.fulfillment, o.carrier, o.tracking_code, o.label_url, o.label_quote, o.payment_deadline, o.dispute_deadline,
-            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, i.title AS item_title
+            o.status_changed_at, o.created_at, o.updated_at, o.shipping_verification, o.buyer_protection_fee_cents, i.title AS item_title
      FROM orders o JOIN items i ON i.id = o.item_id
      WHERE ${ROLE_PREDICATES[role]}
        AND ($2::text IS NULL OR o.status = $2)
@@ -537,6 +621,29 @@ export function shippingAddressForSeller(
   if (!SELLER_SHIPPING_ADDRESS_STATUSES.includes(order.status)) return null;
   if (needsBuyerAddressConsent(order) && !order.shipping_address_shared_at) return null;
   return order.shipping_address;
+}
+
+/** What a buyer-paid label will be bought with: the parcel and the seller's own address, both as
+ *  stored on the quote. Seller only, while the label can still be bought. The quote's sender email
+ *  and the buyer's destination are never part of it. */
+export function labelBasisForSeller(
+  order: Pick<OrderRow, "seller_id" | "status" | "label_quote">,
+  viewerId: string,
+) {
+  if (order.seller_id !== viewerId || order.status !== "sold" || !order.label_quote) return null;
+  const { origin, weight_grams, dimensions_mm } = order.label_quote;
+  return {
+    from_address: {
+      name: origin.name,
+      line1: origin.line1,
+      ...(origin.line2 ? { line2: origin.line2 } : {}),
+      city: origin.city,
+      postal_code: origin.postal_code,
+      country: origin.country,
+    },
+    weight_grams,
+    dimensions_mm,
+  };
 }
 
 // Stripe verifies payment before an order reaches sold. Off-platform, sold only

@@ -54,7 +54,19 @@ export const TOOL_PAGES: ToolPage[] = [
     intro:
       "Search and item reads are public. Publishing needs an account, and a listing stays hidden " +
       "until it has at least one photo. draft_listing turns a photo or one-line description into " +
-      "a proposal you review before publishing — it never creates anything.",
+      "a proposal you review before publishing — it never creates anything.\n\n" +
+      "**Provenance fields (referral listings)** — some listings are referral listings: the shop " +
+      "sells on its own site and Thingery sends buyers there. For these, results carry provenance " +
+      "fields so agents can be honest about who sells what:\n\n" +
+      "| Field | Type | Meaning |\n" +
+      "| --- | --- | --- |\n" +
+      "| `seller_name` | string | The external referral shop's name. On item payloads `seller_*` means the referral shop — not the Thingery seller account used elsewhere. |\n" +
+      "| `seller_url` | string | The shop's https origin (scheme + host only). The same URL `/go/{itemId}` redirects to, with attribution. |\n" +
+      "| `seller_image_badge` | boolean | Always present on referral listings (unlike the other fields, which appear only when meaningful): `true` = an image badge like \"Buy on shop.example\" is welcome; `false` = the shop opted out — keep provenance textual. |\n" +
+      "| `availability_status` | `\"live\" \\| \"verify\" \\| \"delisted\"` | Present only once the availability checker has actually looked: `live` = the shop page answered OK; `verify` = one failure signal, re-checking; `delisted` = confirmed gone (or 72 h without a good answer). |\n" +
+      "| `availability_last_checked` | string (ISO 8601) | When that check ran. Never fabricated — both availability fields are absent until a check exists. |\n\n" +
+      "First-party listings (sold directly on Thingery) carry none of these fields, so absence " +
+      "means \"no referral, no availability data\" — not missing data.",
     tools: [
       "search_items",
       "get_item",
@@ -75,7 +87,9 @@ export const TOOL_PAGES: ToolPage[] = [
     description: "Place an order, pay, ship, confirm delivery, and handle disputes.",
     intro:
       "Every order tool needs an account, and only the two parties of an order can see it. " +
-      "See [Orders](/guides/orders) for the states and deadlines.",
+      "See [Orders](/guides/orders) for the states and deadlines. " +
+      "create_order is rate-limited per account (10 per hour) to protect the carrier quote path — " +
+      "over the limit it refuses with code `rate_limited` and no order is created; the budget self-heals within the hour.",
     tools: [
       "create_order",
       "quote_shipping",
@@ -83,6 +97,7 @@ export const TOOL_PAGES: ToolPage[] = [
       "my_orders",
       "cancel_order",
       "get_payout_setup",
+      "get_seller_balance",
       "confirm_payment",
       "share_shipping_address",
       "record_tracking",
@@ -156,6 +171,26 @@ export function collectTools(): Map<string, ToolConfig> {
     { seller: null },
   );
   return tools;
+}
+
+/**
+ * THI-2294 SB-9 (seller-balance spec §S7/§S8): the registry is deployment-flag
+ * selected (SELLER_MANUAL_PAYOUTS), and the docs must be truthful for both
+ * modes at any commit — static pages cannot flag-select at runtime. This
+ * collects the registry as a flag-on deployment would register it (orderFlowConfig
+ * re-reads env per call, so a scoped env override is enough; restore afterwards
+ * so the process env is never left mutated).
+ */
+export function collectToolsManualPayouts(): Map<string, ToolConfig> {
+  const key = "SELLER_MANUAL_PAYOUTS";
+  const prev = process.env[key];
+  process.env[key] = "1";
+  try {
+    return collectTools();
+  } finally {
+    if (prev === undefined) delete process.env[key];
+    else process.env[key] = prev;
+  }
 }
 
 /** Plain text from the registry must not be read as JSX. */
@@ -241,30 +276,56 @@ function renderParameters(inputSchema: ToolConfig["inputSchema"]): string {
   return ["**Parameters**", "", ...renderFields(schema.properties ?? {}, schema.required ?? [])].join("\n");
 }
 
-function renderTool(name: string, tool: ToolConfig): string {
-  const access = PROTECTED_TOOLS.has(name) ? "Needs an account" : "Public";
+function renderTool(name: string, tool: ToolConfig, modeNote?: string, requiresAccount = false): string {
+  // THI-2294 SB-9/§S8 FLAG_CONDITIONAL carve, mirrored from src/tools.ts: the
+  // flag-conditional get_seller_balance requires seller auth but is
+  // deliberately NOT in PROTECTED_TOOLS (that pin requires unconditional
+  // registration). Flag-on-only tools therefore render as "Needs an account".
+  const access = PROTECTED_TOOLS.has(name) || requiresAccount ? "Needs an account" : "Public";
   const effect = tool.annotations.readOnlyHint
     ? "Read-only"
     : tool.annotations.destructiveHint
       ? "Writes, cannot be undone"
       : "Writes";
-  return [
+  const lines = [
     `## \`${name}\``,
     "",
     `**${escapeMdx(tool.title)}** · ${access} · ${effect}`,
     "",
     escapeMdx(tool.description),
-    "",
-    renderParameters(tool.inputSchema),
-  ].join("\n");
+  ];
+  if (modeNote) lines.push("", `> ${escapeMdx(modeNote)}`);
+  lines.push("", renderParameters(tool.inputSchema));
+  return lines.join("\n");
 }
 
-export function renderToolPages(tools = collectTools()): Map<string, string> {
+const MANUAL_PAYOUTS_LABEL = "deployments with manual payouts (`SELLER_MANUAL_PAYOUTS=1`)";
+const MANUAL_PAYOUTS_ONLY_NOTE =
+  `This tool exists only on ${MANUAL_PAYOUTS_LABEL}; on other deployments it is not offered at all.`;
+
+/** Both mode registries: the committed pages must be truthful for each deployment mode. */
+export function renderToolPages(
+  tools = collectTools(),
+  toolsManualPayouts = collectToolsManualPayouts(),
+): Map<string, string> {
   const pages = new Map<string, string>();
   for (const page of TOOL_PAGES) {
     const sections = page.tools.map((name) => {
       const tool = tools.get(name);
-      if (!tool) throw new Error(`docs lists ${name}, which is not a registered tool`);
+      const flaggedTool = toolsManualPayouts.get(name);
+      if (!tool && !flaggedTool) throw new Error(`docs lists ${name}, which is not a registered tool`);
+      // Flag-on only (get_seller_balance): documented with the explicit mode note.
+      if (!tool) return renderTool(name, flaggedTool!, MANUAL_PAYOUTS_ONLY_NOTE, true);
+      // Registered in both modes with a flag-selected description (get_payout_setup):
+      // show this deployment's (flag-off) text, then the flag-on text as a mode note,
+      // so the static page is truthful for self-hosters in either mode.
+      if (flaggedTool && flaggedTool.description !== tool.description) {
+        return renderTool(
+          name,
+          tool,
+          `On ${MANUAL_PAYOUTS_LABEL} this tool behaves differently — its description there reads: ${flaggedTool.description}`,
+        );
+      }
       return renderTool(name, tool);
     });
     pages.set(

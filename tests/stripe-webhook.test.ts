@@ -130,6 +130,10 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   let buyerId = "";
 
   async function seedOrder(mode: "stripe" | "off_platform" = "stripe"): Promise<OrderRow> {
+    // Stripe seeds go through createOrder, which now also stores the D3
+    // buyer-protection fee: round_to_cent(2% × (10000 + 500)) + €0.40 = 250 →
+    // the charge (and every session amount_total below) is 10750, not 10500.
+    // The seller-side payout base stays 10500 — the fee never touches it.
     n += 1;
     const s = `ws${n}`, b = `wb${n}`;
     await db.query(
@@ -255,7 +259,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_1", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_1", amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev));
     expect(r.status).toBe(200);
@@ -277,7 +281,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     expect(r1.json).toMatchObject({ rejected: expect.stringContaining("mismatch") });
     const processing = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "processing", payment_intent: "pi_3", amount_total: 10500, currency: "eur",
+      payment_status: "processing", payment_intent: "pi_3", amount_total: 10750, currency: "eur",
     });
     const r2 = await post(app, JSON.stringify(processing));
     expect(r2.status).toBe(200);
@@ -291,14 +295,16 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("quote-mode F5 (buyer-paid shipping §3): amount_total = price + label is accepted; price-only is a mismatch", async () => {
     const order = await seedOrder();
     // Turn the seeded order into a quote-mode row exactly as createOrder
-    // would have: label_quote set, flat amount stored 0.
+    // would have: label_quote set, flat amount stored 0 — and the fee
+    // re-based to the quote-mode mint (2% × (10000 + 733) + 40 = 255), since
+    // the fee is computed once on the item+shipping spend at creation.
     await db.query(
-      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0, buyer_protection_fee_cents = 255 WHERE id = $1",
       [order.id, JSON.stringify({ shipment_id: "shp_1", rate_id: "rate_1", carrier: "DPD", service: "Classic", amount_cents: 733, currency: "EUR", weight_grams: 2000, dimensions_mm: null, origin: { name: "S", line1: "1", city: "C", postal_code: "00", country: "IT" }, destination: { name: "B", line1: "1", city: "C", postal_code: "00", country: "IT" }, quoted_at: "2026-11-18T00:00:00Z" })],
     );
     const good = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_q", amount_total: 10733, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_q", amount_total: 10988, currency: "eur",
     });
     const r1 = await post(app, JSON.stringify(good));
     expect(r1.status).toBe(200);
@@ -310,12 +316,12 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("quote-mode F5: a session that omits the label line (price-only amount) is rejected", async () => {
     const order = await seedOrder();
     await db.query(
-      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0 WHERE id = $1",
+      "UPDATE orders SET label_quote = $2::jsonb, shipping_price_cents = 0, buyer_protection_fee_cents = 255 WHERE id = $1",
       [order.id, JSON.stringify({ shipment_id: "shp_1", rate_id: "rate_1", carrier: "DPD", service: "Classic", amount_cents: 733, currency: "EUR", weight_grams: 2000, dimensions_mm: null, origin: { name: "S", line1: "1", city: "C", postal_code: "00", country: "IT" }, destination: { name: "B", line1: "1", city: "C", postal_code: "00", country: "IT" }, quoted_at: "2026-11-18T00:00:00Z" })],
     );
     const bad = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_q2", amount_total: 10000, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_q2", amount_total: 10733, currency: "eur",
     });
     const r1 = await post(app, JSON.stringify(bad));
     expect(r1.status).toBe(200);
@@ -328,7 +334,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_1", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_1", amount_total: 10750, currency: "eur",
     }, "evt_dup");
     await post(app, JSON.stringify(ev));
     const r2 = await post(app, JSON.stringify(ev));
@@ -343,7 +349,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     await applyTransition({ orderId: order.id, trigger: "cancel_order", actor: { type: "buyer", id: buyerId } });
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: "pi_late", amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: "pi_late", amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev));
     expect(r.status).toBe(200);
@@ -714,7 +720,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: `pi_b1_${n}`, amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: `pi_b1_${n}`, amount_total: 10750, currency: "eur",
     });
     const r = await post(app, JSON.stringify(ev), { secret: SECRET });
     expect(r.status).toBe(200);
@@ -740,7 +746,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session",
-      payment_status: "paid", payment_intent: `pi_b3_${n}`, amount_total: 10500, currency: "eur",
+      payment_status: "paid", payment_intent: `pi_b3_${n}`, amount_total: 10750, currency: "eur",
     });
     const errLines: string[] = [];
     const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
@@ -892,7 +898,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     await seedOrder();
     const ev = event("checkout.session.completed", {
       id: "cs_pin", object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_pin", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_pin", amount_total: 10750, currency: "eur",
     });
     // Distinct secret value belonging to the v2 event-destination family only.
     // Real crypto: an HMAC under this key cannot verify under any v1 candidate,
@@ -909,7 +915,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
   it("livemode mismatch is stored redacted and never processed (F5/§6.7)", async () => {
     const ev = event("checkout.session.completed", {
       id: "cs_live_x", object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_live", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_live", amount_total: 10750, currency: "eur",
     });
     const live = { ...ev, livemode: true } as Stripe.Event;
     const r = await post(app, JSON.stringify(live));
@@ -927,7 +933,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session", payment_status: "paid",
-      payment_intent: `pi_gate_${n}`, amount_total: 10500, currency: "eur",
+      payment_intent: `pi_gate_${n}`, amount_total: 10750, currency: "eur",
     });
     const live = { ...ev, livemode: true } as Stripe.Event; // configured mode is "test"
     const cfg = { stripePaymentsEnabled: true, stripeMode: "test" } as unknown as OrderFlowConfig;
@@ -947,7 +953,7 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const order = await seedOrder();
     const ev = event("checkout.session.completed", {
       id: order.checkout_session_id, object: "checkout_session", payment_status: "paid",
-      payment_intent: "pi_r", amount_total: 10500, currency: "eur",
+      payment_intent: "pi_r", amount_total: 10750, currency: "eur",
       customer_details: { email: "buyer@example.com", address: { line1: "1 Privy St" } },
     });
     await post(app, JSON.stringify(ev));
@@ -1060,6 +1066,167 @@ describe.skipIf(!available)("Stripe webhook endpoint (HTTP)", () => {
     const rev = await db.query("SELECT 1 FROM order_events WHERE order_id = $1 AND event_type = 'transfer_reversal'", [order.id]);
     expect(rev.rows.length).toBe(0); // won representment — payout stands
     expect(reversalCalls).toBe(0);
+  });
+
+  // --- THI-3342 PR 2: billing ingest tolerance + BC-2 Option A ids-only
+  // redaction extension (Security verdict THI-3346).
+
+  it("subscription-mode checkout.session.completed: stored + acked, no order side-effects, no process_error (tolerance)", async () => {
+    const ev = event("checkout.session.completed", {
+      id: `cs_sub_${n0}`, object: "checkout_session", mode: "subscription",
+      payment_status: "paid", subscription: `sub_${n0}`, customer: `cus_${n0}`,
+      // PII bait: must never reach the store even though the event is money-adjacent
+      customer_details: { email: "sub.buyer@example.com" },
+      metadata: { seller_email: "sub.seller@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ received: true });
+    const we = await db.query(
+      "SELECT processed_at, process_error, payload FROM webhook_events WHERE external_id = $1",
+      [ev.id],
+    );
+    expect(we.rows[0].processed_at).not.toBeNull();
+    expect(we.rows[0].process_error).toBeNull();
+    expect(we.rows[0].payload.object_ids).toEqual({ subscription: `sub_${n0}`, customer: `cus_${n0}` });
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("example.com");
+    expect(p).not.toContain("metadata");
+    expect(p).not.toContain("customer_details");
+    // the order handler never saw it: no order rows created/changed
+    const orders = await db.query("SELECT count(*)::int AS c FROM orders WHERE checkout_session_id = $1", [`cs_sub_${n0}`]);
+    expect(orders.rows[0].c).toBe(0);
+  });
+
+  it("order-mode checkout.session.completed keeps processing + gains ids-only object_ids (additive, redaction intact)", async () => {
+    const order = await seedOrder();
+    const ev = event("checkout.session.completed", {
+      id: order.checkout_session_id, object: "checkout_session", mode: "payment",
+      payment_status: "paid", payment_intent: `pi_obj_${n0}`, customer: `cus_obj_${n0}`,
+      amount_total: 10750, currency: "eur",
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const o = await db.query("SELECT status, payment_intent_id FROM orders WHERE id = $1", [order.id]);
+    expect(o.rows[0].status).toBe("sold"); // order flow unchanged
+    expect(o.rows[0].payment_intent_id).toBe(`pi_obj_${n0}`);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    // additive keys only — the ids the billing reconciler ignores on order events
+    expect(we.rows[0].payload.object_ids).toEqual({ subscription: null, customer: `cus_obj_${n0}` });
+    expect(Object.keys(we.rows[0].payload).sort()).toEqual([
+      "account_scope", "id", "livemode", "object_id", "object_ids", "object_type", "type",
+    ]);
+  });
+
+  it("billing event object_ids: expanded objects and non-id values drop to null (ids-only forever)", async () => {
+    const ev = event("customer.subscription.updated", {
+      id: `sub_x_${n0}`, object: "subscription",
+      customer: { object: "customer", email: "expanded@example.com" }, // expanded object, not an id
+      latest_invoice: "in_ok", // plain id passes
+      metadata: { seller_email: "never@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: null, latest_invoice: "in_ok" });
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("example.com");
+    expect(p).not.toContain("metadata");
+  });
+
+  it("non-billing types keep the exact pre-THI-3342 payload key set (no object_ids key)", async () => {
+    const ev = event("payout.failed", { id: `po_${n0}`, object: "payout" });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(Object.keys(we.rows[0].payload).sort()).toEqual(["account_scope", "id", "livemode", "object_id", "object_type", "type"]);
+    expect(we.rows[0].payload.object_ids).toBeUndefined();
+  });
+
+  // --- THI-3368: clover-API invoices dropped the top-level `subscription`
+  // field; the generating subscription id now rides lines.data[].subscription.
+
+  it("invoice.payment_failed (clover shape): subscription id derived from lines, no top-level field", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_clv_${n0}`, object: "invoice",
+      customer: `cus_clv_${n0}`,
+      // clover API: NO top-level `subscription` — the id rides the lines;
+      // non-subscription lines (invoice items) carry null there
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_a_${n0}`, object: "line_item", subscription: `sub_clv_${n0}`, amount: 1900 },
+          { id: `il_b_${n0}`, object: "line_item", subscription: null, amount: 500 },
+        ],
+      },
+      // PII bait: hosted url + metadata must never reach the store
+      hosted_invoice_url: "https://pay.example.com/inv/clv",
+      metadata: { seller_email: "dun.seller@example.com" },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_clv_${n0}`, subscription: `sub_clv_${n0}` });
+    // same key set as the PR2 envelope — derivation changed the VALUE source only
+    expect(Object.keys(we.rows[0].payload.object_ids).sort()).toEqual(["customer", "subscription"]);
+    // THI-1711 binding-8 pin: no free-form text, not even an '@' anywhere
+    const p = JSON.stringify(we.rows[0].payload);
+    expect(p).not.toContain("@");
+    expect(p).not.toContain("metadata");
+    expect(p).not.toContain("https");
+  });
+
+  it("invoice.payment_failed (legacy shape): top-level subscription keeps precedence over lines", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_leg_${n0}`, object: "invoice",
+      customer: `cus_leg_${n0}`,
+      subscription: `sub_leg_${n0}`,
+      lines: {
+        object: "list",
+        data: [{ id: `il_c_${n0}`, object: "line_item", subscription: `sub_lineside_${n0}` }],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_leg_${n0}`, subscription: `sub_leg_${n0}` });
+  });
+
+  it("invoice.payment_failed: non-sub_ values in lines drop to null (prefix guard)", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_gbg_${n0}`, object: "invoice",
+      customer: `cus_gbg_${n0}`,
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_d_${n0}`, object: "line_item", subscription: "cus_wrong_prefix" },
+          { id: `il_e_${n0}`, object: "line_item", subscription: { object: "subscription", id: `sub_exp_${n0}` } }, // expanded
+        ],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_gbg_${n0}`, subscription: null });
+    expect(JSON.stringify(we.rows[0].payload)).not.toContain("sub_exp_");
+  });
+
+  it("invoice.payment_failed: ambiguous multi-subscription invoice drops to null (fail-closed)", async () => {
+    const ev = event("invoice.payment_failed", {
+      id: `in_amb_${n0}`, object: "invoice",
+      customer: `cus_amb_${n0}`,
+      lines: {
+        object: "list",
+        data: [
+          { id: `il_f_${n0}`, object: "line_item", subscription: `sub_one_${n0}` },
+          { id: `il_g_${n0}`, object: "line_item", subscription: `sub_two_${n0}` },
+        ],
+      },
+    });
+    const r = await post(app, JSON.stringify(ev));
+    expect(r.status).toBe(200);
+    const we = await db.query("SELECT payload FROM webhook_events WHERE external_id = $1", [ev.id]);
+    expect(we.rows[0].payload.object_ids).toEqual({ customer: `cus_amb_${n0}`, subscription: null });
   });
 });
 

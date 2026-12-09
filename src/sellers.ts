@@ -11,6 +11,7 @@
 // verification state, API keys) ever leaves this module.
 
 import { pool, type ItemRow } from "./db.js";
+import { availabilityVisibleSql } from "./items.js";
 import { sellerPayoutReady } from "./order-flow.js";
 import { orderFlowConfig } from "./config.js";
 import { SOLD_COUNT_STATUSES } from "./orders.js";
@@ -149,18 +150,24 @@ export async function getSellerSummary(
   //    predicate from src/items.ts (status active + photo gate); ships_from
   //    is the modal location over located feed-visible listings with a
   //    deterministic tie-break (count DESC, location ASC).
+  //    THI-3122 PR 4: the availability fence (imported single-source from
+  //    items.ts) applies to the total, the ships_from modal, and the page
+  //    below alike — a verify/delisted listing leaves the seller's public
+  //    card exactly when it leaves search, so counts can never disagree.
   const agg = await pool.query<{
     active_listings_total: number;
     ships_from: string | null;
   }>(
     `SELECT
        COUNT(*) FILTER (WHERE i.status = 'active'
-                        AND (NOT i.photo_required OR cardinality(i.images) > 0))::int
+                        AND (NOT i.photo_required OR cardinality(i.images) > 0)
+                        AND ${availabilityVisibleSql()})::int
          AS active_listings_total,
        (
          SELECT i2.location FROM items i2
           WHERE i2.seller_id = $1 AND i2.status = 'active'
             AND (NOT i2.photo_required OR cardinality(i2.images) > 0)
+            AND ${availabilityVisibleSql("i2")}
             AND i2.location IS NOT NULL AND i2.location <> ''
           GROUP BY i2.location
           ORDER BY count(*) DESC, i2.location ASC
@@ -194,6 +201,7 @@ export async function getSellerSummary(
        FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
       WHERE i.seller_id = $1 AND i.status = 'active'
         AND (NOT i.photo_required OR cardinality(i.images) > 0)
+        AND ${availabilityVisibleSql()}
       ORDER BY i.created_at DESC, i.id
       LIMIT $2 OFFSET $3`,
     [sellerId, limit + 1, offset],

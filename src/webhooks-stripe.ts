@@ -31,9 +31,10 @@ import type Stripe from "stripe";
 import type { PoolClient } from "pg";
 import { pool } from "./db.js";
 import { orderFlowConfig, type OrderFlowConfig } from "./config.js";
-import { getStripe, createRefundForOrder, isNothingDueRefund, chargeTotalCents } from "./stripe.js";
+import { getStripe, createRefundForOrder, isNothingDueRefund, chargeTotalCents, setManualPayoutSchedule, PayoutScheduleNotManualError } from "./stripe.js";
 import { planAccountNotification } from "./notify/items.js";
 import { planOperatorAlert } from "./notify/operator.js";
+import { applyAccountUpdatedSellerSecurity } from "./notify/seller-security.js";
 import { applyTransition, IllegalTransitionError, TERMINAL_STATUSES, type OrderRow, type OrderStatus } from "./orders.js";
 
 /** Spec §6.5 acceptance failure (F5): stored + logged, NO state change, 2xx —
@@ -59,6 +60,54 @@ export function stripeWebhookRouter(cfg: OrderFlowConfig = orderFlowConfig()): R
  *  with the SDK's v2 parseEventNotification (its own destination secret)
  *  and the full account fetched via fetchRelatedObject (thin payloads
  *  carry ids only, F6-friendly: we store ids and statuses, never PII). */
+
+// F6 additive extension (THI-3342 PR 2; Security verdict THI-3346 BC-2
+// Option A): subscription-billing event types whose ingest payload may carry
+// `object_ids` — the related Stripe object ids the billing reconciler fetches
+// authoritative state from the API with (webhooks are triggers, never truth;
+// the store keeps no metadata/emails/URLs, so the reconciler MUST have these
+// ids to resolve anything fail-closed). Deliberately minimal: only relation
+// fields whose values are Stripe ids in unexpanded webhook payloads. The
+// order-side `checkout.session.completed` object_id (the cs_ id) was always
+// stored; these keys add the subscription/customer/invoice handles.
+const BILLING_EVENT_ID_FIELDS: Record<string, string[]> = {
+  "checkout.session.completed": ["subscription", "customer"],
+  "customer.subscription.created": ["customer"],
+  "customer.subscription.updated": ["customer", "latest_invoice"],
+  "customer.subscription.deleted": ["customer"],
+  "invoice.payment_failed": ["customer", "subscription"],
+  "invoice.paid": ["customer", "subscription"],
+};
+
+/** Id-prefix guard for the object_ids extractor: a value qualifies only if it
+ *  is a string that looks like a Stripe id (cs_/cus_/in_/sub_/pi_). This is
+ *  what keeps the extension ids-only forever — an expanded object, an email,
+ *  or any other free-form value drops to null instead of being stored. */
+const STRIPE_ID_PREFIXES = ["cs_", "cus_", "in_", "sub_", "pi_"];
+
+/** THI-3368: clover-API invoice objects (2025-04-30.basil and later) no longer
+ *  carry a top-level `subscription` field — the generating subscription now
+ *  rides each invoice line as `lines.data[].subscription` (an id or null per
+ *  line). Reads ONLY the delivered payload (single-event locality: no
+ *  cross-event correlation, no expansion, no API fetch) and returns the one
+ *  DISTINCT `sub_`-prefixed id found across the lines; null when zero or when
+ *  several distinct subscriptions share the invoice (ambiguous — fail-closed,
+ *  never guess which seller a dunning notice belongs to; the billing engine's
+ *  invoice_missing_notice_parts alert keeps that case visible). The returned
+ *  value passes the same strict `^sub_` guard as every other subscription id,
+ *  so this stays structurally incapable of storing anything but an id. */
+function subscriptionIdFromInvoiceLines(obj: Record<string, unknown>): string | null {
+  const data = (obj.lines as { data?: unknown } | undefined)?.data;
+  if (!Array.isArray(data)) return null;
+  const ids = new Set<string>();
+  for (const line of data) {
+    const value = (line as { subscription?: unknown } | null)?.subscription;
+    if (typeof value === "string" && value.startsWith("sub_")) ids.add(value);
+  }
+  if (ids.size !== 1) return null;
+  return ids.values().next().value ?? null;
+}
+
 export function stripeV2WebhookRouter(cfg: OrderFlowConfig = orderFlowConfig()): Router {
   const router = express.Router();
   router.post(
@@ -187,7 +236,7 @@ async function ingestStripeWebhook(
   // THI-1711: account_scope records the accepted class (additive key, no
   // schema change) — observability of what the binding let through.
   onEventId(event.id);
-  const payload = {
+  const payload: Record<string, unknown> = {
     id: event.id,
     type: event.type,
     livemode: event.livemode,
@@ -196,6 +245,36 @@ async function ingestStripeWebhook(
     account_scope:
       typeof event.account === "string" && event.account.startsWith("acct_") ? "connect" : "platform",
   };
+
+  // F6 additive extension (THI-3342 PR 2; Security verdict THI-3346 BC-2
+  // Option A): for an explicit allowlist of subscription-billing event types,
+  // ALSO store the related object ids the billing reconciler needs to fetch
+  // authoritative state from the Stripe API — the ingest store keeps no
+  // metadata, no emails, no hosted_invoice_url, nothing free-form. Ids only,
+  // and only ids matching the known Stripe id prefixes: anything else (an
+  // expanded object, a changed field type) is dropped to null by the strict
+  // extractor, so this can never widen into PII storage. Non-allowlisted
+  // types keep the exact pre-existing payload key set (pinned by tests).
+  const idFields = BILLING_EVENT_ID_FIELDS[event.type];
+  if (idFields) {
+    const obj = event.data.object as unknown as Record<string, unknown>;
+    const objectIds: Record<string, string | null> = {};
+    for (const field of idFields) {
+      const value = obj[field];
+      objectIds[field] = typeof value === "string" && STRIPE_ID_PREFIXES.some((p) => value.startsWith(p))
+        ? value
+        : null;
+    }
+    // THI-3368: clover-API invoices deliver no top-level `subscription`, so
+    // the direct read above lands null — derive the id from the delivered
+    // lines instead. Only when null: a legacy payload's top-level id keeps
+    // precedence (backward compat), and the helper re-applies the `sub_`
+    // prefix guard on everything it returns.
+    if (event.type === "invoice.payment_failed" && objectIds.subscription === null) {
+      objectIds.subscription = subscriptionIdFromInvoiceLines(obj);
+    }
+    payload.object_ids = objectIds;
+  }
 
   // F5 acceptance: a test-mode event must never touch live orders (§6.7).
   if (event.livemode !== (cfg.stripeMode === "live")) {
@@ -276,12 +355,24 @@ async function ingestStripeWebhook(
  *  gate. Same known-account WHERE as the flip; idempotent under redelivery;
  *  never cleared — an account's country is stable data, unlike the
  *  capability flip. Absent/NULL keeps the stored value (legacy accounts
- *  stay NULL until Stripe delivers their next account event). */
+ *  stay NULL until Stripe delivers their next account event).
+ *  THI-2294 F3 flip gate (spec rev 6, manual payouts flag): before setting
+ *  stripe_onboarded_at, assert the account's balance_settings payout
+ *  schedule is `manual`; if not, attempt EXACTLY ONE repair (set manual);
+ *  if that fails the account does not become payout-ready (no flip) and a
+ *  deduped `schedule_not_manual:{account_id}` opalert fires. This closes
+ *  SB-1's carried crash-window (account-id stored before the schedule was
+ *  set) at the flip itself, for BOTH event generations — the shared writer
+ *  is the one structural place to assert it. Flag-off deployments skip the
+ *  gate entirely (O5: byte-identical). Transient Stripe errors on the
+ *  assert throw (500 → rule-6 reprocess); only a definitive
+ *  PayoutScheduleNotManualError fails the flip closed. */
 async function flipSellerOnboarding(
   db: PoolClient,
   accountId: string,
   active: boolean,
   country?: string | null,
+  cfg?: OrderFlowConfig,
 ): Promise<void> {
   if (country) {
     await db.query(
@@ -289,12 +380,6 @@ async function flipSellerOnboarding(
       [accountId, country],
     );
   }
-  const flipped = await db.query<{ id: string; email: string | null }>(
-    `UPDATE sellers SET stripe_onboarded_at = $2
-      WHERE stripe_account_id = $1 AND $2::timestamptz IS NOT NULL AND stripe_onboarded_at IS NULL
-      RETURNING id, email`,
-    [accountId, active ? new Date() : null],
-  );
   if (!active) {
     await db.query(
       "UPDATE sellers SET stripe_onboarded_at = NULL WHERE stripe_account_id = $1",
@@ -302,6 +387,44 @@ async function flipSellerOnboarding(
     );
     return;
   }
+  if (cfg?.sellerManualPayouts) {
+    const stripe = getStripe();
+    if (!stripe) throw new Error("manual payouts enabled but Stripe is not configured");
+    const settings = await stripe.balanceSettings.retrieve(undefined, { stripeAccount: accountId });
+    if ((settings.payments?.payouts?.schedule?.interval ?? null) !== "manual") {
+      try {
+        await setManualPayoutSchedule(accountId, stripe); // the ONE repair attempt
+      } catch (err) {
+        if (err instanceof PayoutScheduleNotManualError) {
+          // Fail-closed: no payout-ready flip. Deduped opalert — one row
+          // per account, ever, however often Stripe re-asks.
+          await planOperatorAlert({
+            kind: "payout_schedule_not_manual",
+            ref: `schedule_not_manual:${accountId}`,
+            subject: "Payout schedule not manual after repair",
+            payload: {
+              title: "Payout schedule not manual after repair",
+              lines: [
+                `account=${accountId}`,
+                "transfers=active but balance_settings payout schedule is not manual",
+                "one repair attempt failed; account NOT payout-ready (no stripe_onboarded_at)",
+                "check the Stripe dashboard balance_settings before manual intervention",
+              ],
+            },
+            client: db,
+          });
+          return;
+        }
+        throw err; // transient — retryable via rule 6
+      }
+    }
+  }
+  const flipped = await db.query<{ id: string; email: string | null }>(
+    `UPDATE sellers SET stripe_onboarded_at = $2
+      WHERE stripe_account_id = $1 AND $2::timestamptz IS NOT NULL AND stripe_onboarded_at IS NULL
+      RETURNING id, email`,
+    [accountId, active ? new Date() : null],
+  );
   if (flipped.rows[0]) {
     await planAccountNotification({
       recipientId: flipped.rows[0].id,
@@ -434,7 +557,7 @@ async function ingestStripeV2Webhook(
   try {
     await db.query("BEGIN");
     try {
-      await processStripeV2Notification(notif, db);
+      await processStripeV2Notification(notif, db, cfg);
       await db.query("UPDATE webhook_events SET processed_at = now() WHERE id = $1", [storedId]);
       await db.query("COMMIT");
       res.status(200).json({ received: true });
@@ -471,7 +594,11 @@ async function ingestStripeV2Webhook(
 /** Exported for sweep rule 6's v2-aware reprocessor (THI-1698): a stranded
  *  notification is rebuilt from its stored REDACTED payload and re-run
  *  through this exact handler so verify→dedupe semantics cannot drift. */
-export async function processStripeV2Notification(notif: Stripe.V2.Core.EventNotification, db: PoolClient): Promise<void> {
+export async function processStripeV2Notification(
+  notif: Stripe.V2.Core.EventNotification,
+  db: PoolClient,
+  cfg?: OrderFlowConfig,
+): Promise<void> {
   if (notif.type !== "v2.core.account[configuration.recipient].capability_status_updated") return;
   const account = (await notif.fetchRelatedObject()) as
     | {
@@ -487,7 +614,7 @@ export async function processStripeV2Notification(notif: Stripe.V2.Core.EventNot
   if (!account?.id) throw new WebhookRejectError("capability event without a related account");
   const active =
     account.configuration?.recipient?.capabilities?.stripe_balance?.stripe_transfers?.status === "active";
-  await flipSellerOnboarding(db, account.id, active, account.country);
+  await flipSellerOnboarding(db, account.id, active, account.country, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -595,6 +722,14 @@ export async function processStripeEvent(event: Stripe.Event, db: PoolClient, cf
   switch (type) {
     case "checkout.session.completed": {
       const session = event.data.object as unknown as Stripe.Checkout.Session;
+      // THI-3342 PR 2: subscription-mode sessions (the billing tier flow) are
+      // not order money — the billing reconciler owns them via its own
+      // Stripe-API fetch keyed on the stored object ids. Skip cleanly here:
+      // stored + acknowledged with no process_error noise, the order handler
+      // never sees them. (Today it would also no-op — subscription sessions
+      // carry no payment_intent — but the skip is explicit, pinned by test,
+      // and future-proof against handler drift.)
+      if (session.mode !== undefined && session.mode !== "payment") return;
       if (session.payment_status !== "paid") return; // F5: processing ≠ paid
       await handlePaymentSuccess(db, event, cfg, session);
       return;
@@ -727,13 +862,61 @@ export async function processStripeEvent(event: Stripe.Event, db: PoolClient, cf
       });
       return;
     }
+    case "payout.paid": {
+      // THI-2294 §S4 (SB-6): the seller-side bank transfer completed — tell
+      // the seller ("your bank transfer completed", at-most-once per payout
+      // via `payout_paid:{payout_id}` riding the webhook_events dedupe).
+      // A6 posture: the orders are already paid_out and no order transition
+      // applies — no order-row writes. Flag-gated (O5): this notification is
+      // a §S4 behavior; flag-off deployments keep byte-identical handling
+      // (falls through to the unknown-case default).
+      if (!cfg.sellerManualPayouts) return;
+      const paid = object as unknown as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        arrival_date?: number;
+      };
+      if (!paid.id) return;
+      const paidAccountId = event.account ?? null;
+      if (!paidAccountId) return; // platform payout — no seller to notify
+      const seller = await db.query<{ id: string; email: string | null }>(
+        "SELECT id, email FROM sellers WHERE stripe_account_id = $1",
+        [paidAccountId],
+      );
+      const sellerId = seller.rows[0]?.id;
+      if (!sellerId || !seller.rows[0].email) {
+        console.info(`[webhooks:stripe] payout.paid ${paid.id}: no seller match for ${paidAccountId} — nothing to notify`);
+        return;
+      }
+      await planAccountNotification({
+        recipientId: sellerId,
+        toEmail: seller.rows[0].email,
+        eventType: "seller.payout_bank_paid",
+        role: "seller",
+        subject: "Your bank transfer completed — Thingery",
+        payload: {
+          payout_id: paid.id,
+          amount: paid.amount ?? null,
+          currency: paid.currency ?? null,
+        },
+        dedupeKey: `payout_paid:${paid.id}`,
+        client: db,
+      });
+      return;
+    }
     case "account.updated": {
       const account = object as unknown as Stripe.Account & { capabilities?: { transfers?: string } };
       // F5: known connected accounts only — unknown ids change nothing.
       // THI-780 PR 3: badge the seller exactly once per Stripe account on the
       // NULL→set flip (plan §5): re-off cycles never re-badge, and the
-      // notification is idempotent under webhook redelivery.
-      await flipSellerOnboarding(db, account.id, account.capabilities?.transfers === "active", account.country);
+      // notification is idempotent under webhook redelivery. The F3 flip
+      // gate (manual payouts flag) lives inside the shared writer.
+      await flipSellerOnboarding(db, account.id, account.capabilities?.transfers === "active", account.country, cfg);
+      // THI-2294 SB-2: requirements chase + bank-change notice/hold +
+      // connected-email change — flag-gated inside (O5), riding this event's
+      // transaction (commit or roll back with the event).
+      await applyAccountUpdatedSellerSecurity({ db, cfg, event, account });
       return;
     }
     case "charge.dispute.created": {

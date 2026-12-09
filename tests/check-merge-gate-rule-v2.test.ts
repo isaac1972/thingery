@@ -11,8 +11,14 @@
 //   S0 desync     — merge tip != recorded PR head (pull-ref staleness).
 //   --verify-pr   — single-PR pre-merge verdict end-to-end over a stubbed
 //                   fetch seam (exit codes 0/2/3/5/7, drill watermark).
-//   Watermark     — pre-RULE_V2_SINCE merges keep v1 verdicts (no retro
-//                   false positives); the flip only strengthens.
+//   Watermark     — ACTIVATED (THI-3078, 2026-12-06): merges AT/AFTER
+//                   RULE_V2_SINCE are judged by v2 (production default);
+//                   pre-watermark merges keep v1 verdicts (no retro false
+//                   positives). The drill flag only moves the boundary
+//                   earlier (strengthen-only clamp).
+//   Retired       — the retired identity is scoped by merge time on the v2
+//                   path (THI-2774 + THI-3078): post-as-of or open-PR =
+//                   counts as nothing; proven pre-as-of = bot pin path.
 //
 // Pure tests + fetch-seam stubbing: no GitHub access, no DB.
 
@@ -25,6 +31,7 @@ const gate = await import("../scripts/check-merge-gate.mjs");
 const {
   RULE_V2_SINCE,
   RULE_V2_SINCE_MS,
+  RETIRED_SINCE_MS,
   isFullSha,
   bodyPinsHead,
   earliestCheckRunAt,
@@ -74,7 +81,7 @@ const incidentHumanReview = {
 
 const incidentBotReview = {
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: "2026-12-01T15:16:20Z",
   commit_id: TIP, // repainted
   body: `Approved. Head ${OLD_SHA.slice(0, 12)} pinned. Verdict: THI-2287 @ 2026-12-01T15:10:00Z`, // pins the OLD head
@@ -90,7 +97,7 @@ const freshHumanReview = {
 
 const freshBotReview = {
   state: "APPROVED",
-  user: { login: "thingery-review-bot" },
+  user: { login: "thingery-review-machine" },
   submitted_at: "2026-12-01T16:50:00Z",
   commit_id: TIP,
   body: `Approved. Head ${TIP_12} pinned. Verdict: THI-2287 @ 2026-12-01T16:45:00Z`,
@@ -107,10 +114,10 @@ const v2DrillSince = Date.parse("2026-12-01T00:00:00Z");
 
 // ---------------------------------------------------------------- watermark
 
-describe("RULE_V2_SINCE — activation boundary", () => {
-  it("is null until the coordinated flip (THI-2318 step 4) — never activated unilaterally", () => {
-    expect(RULE_V2_SINCE).toBeNull();
-    expect(RULE_V2_SINCE_MS).toBeNull();
+describe("RULE_V2_SINCE — activation boundary (THI-3078 gated flip)", () => {
+  it("is the declared activation instant — the same instant as platform's activation (THI-3071); flip gated: Security review + CEO sign-off", () => {
+    expect(RULE_V2_SINCE).toBe("2026-12-06T12:00:00Z");
+    expect(RULE_V2_SINCE_MS).toBe(Date.parse("2026-12-06T12:00:00Z"));
   });
 });
 
@@ -366,9 +373,90 @@ describe("validApprovals — watermark boundary (expand-only activation)", () =>
     expect(passed).toHaveLength(2);
   });
 
-  it("with the default watermark (null until activation) even fresh merges are judged by v1 — no behavior change before the flip", () => {
-    const valid = validApprovals(mergedPr(), mergedMs, [freshHumanReview], null);
+  it("production default (ACTIVATED, THI-3078) — a merge BEFORE the watermark keeps the v1 verdict: the incident approval still counts (no retro-flagging)", () => {
+    // Merged 2026-12-05, before RULE_V2_SINCE: v1 judged. Check runs are
+    // passed but v1 semantics never consult them — v1-unpinned-bot refsusals
+    // etc. stay exactly as they were at merge time.
+    const valid = validApprovals(
+      mergedPr({ merged_at: "2026-12-05T00:00:00Z" }),
+      Date.parse("2026-12-05T00:00:00Z"),
+      [incidentHumanReview],
+      CHECK_RUNS_TIP,
+    );
     expect(valid).toHaveLength(1);
+    expect(valid[0].user.login).toBe("alice");
+  });
+
+  it("production default — a merge exactly AT the watermark is judged by v2 (inclusive >= boundary): the incident shape refuses", () => {
+    const refused = validApprovals(
+      mergedPr({ merged_at: RULE_V2_SINCE }),
+      RULE_V2_SINCE_MS,
+      [incidentHumanReview],
+      CHECK_RUNS_TIP,
+    );
+    expect(refused).toHaveLength(0);
+  });
+
+  it("production default — a merge AFTER the watermark requires v2 with no injected watermark: the incident shape refuses, fresh approvals count", () => {
+    const mergedAfter = Date.parse("2026-12-06T13:00:00Z");
+    const refused = validApprovals(mergedPr({ merged_at: "2026-12-06T13:00:00Z" }), mergedAfter, [incidentHumanReview], CHECK_RUNS_TIP);
+    expect(refused).toHaveLength(0);
+    const passed = validApprovals(mergedPr({ merged_at: "2026-12-06T13:00:00Z" }), mergedAfter, [freshHumanReview, freshBotReview], CHECK_RUNS_TIP);
+    expect(passed).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------- retired identity under v2
+
+describe("v2ApprovalVerdict — retired identity scoped by merge time (THI-2774 + THI-3078)", () => {
+  // Fresh, pinned, commit_id == tip: would PASS the v2 bot path if the
+  // identity were active. The only thing under test is the identity scoping.
+  const retiredApproval = (over: Record<string, unknown> = {}) => ({
+    state: "APPROVED",
+    user: { login: "thingery-review-bot" },
+    submitted_at: "2026-12-06T13:10:00Z", // postdates the earliest tip run
+    commit_id: TIP,
+    body: `Approved. Head ${TIP_12} pinned. Verdict: THI-3078 @ 2026-12-06T13:05:00Z`,
+    id: 9,
+    ...over,
+  });
+
+  it("open-PR posture (no merge time): a retired identity NEVER satisfies the live gate — even fresh + pinned + commit_id == tip", () => {
+    const v = v2ApprovalVerdict(retiredApproval(), { tip: TIP, checkRuns: CHECK_RUNS_TIP });
+    expect(v.ok).toBe(false);
+    expect(v.failures.some((f: string) => f.startsWith("retired identity"))).toBe(true);
+  });
+
+  it("post-as-of merge: retired identity counts as nothing (inclusive RETIRED_SINCE boundary)", () => {
+    const v = v2ApprovalVerdict(retiredApproval(), { tip: TIP, checkRuns: CHECK_RUNS_TIP, mergedMs: RETIRED_SINCE_MS });
+    expect(v.ok).toBe(false);
+    expect(v.failures.some((f: string) => f.startsWith("retired identity"))).toBe(true);
+  });
+
+  it("proven pre-as-of merge (retrospective): the retired identity takes the bot pin path — S1 + S2 as for the active machine reviewer", () => {
+    const mergedPreAsOf = Date.parse("2026-12-04T15:10:00Z");
+    const fresh = v2ApprovalVerdict(retiredApproval({ submitted_at: "2026-12-04T15:00:00Z" }), {
+      tip: TIP,
+      checkRuns: CHECK_RUNS_TIP,
+      mergedMs: mergedPreAsOf,
+    });
+    expect(fresh.ok).toBe(true);
+    const unpinned = v2ApprovalVerdict(retiredApproval({ submitted_at: "2026-12-04T15:00:00Z", body: "LGTM" }), {
+      tip: TIP,
+      checkRuns: CHECK_RUNS_TIP,
+      mergedMs: mergedPreAsOf,
+    });
+    expect(unpinned.ok).toBe(false);
+    expect(unpinned.failures.some((f: string) => f.startsWith("S2 unpinned"))).toBe(true);
+  });
+
+  it("validApprovals with the production default: a post-watermark merge does not count a retired-identity approval — it cannot ride the human path", () => {
+    const mergedAfter = Date.parse("2026-12-06T13:10:00Z");
+    const pr = mergedPr({ merged_at: "2026-12-06T13:10:00Z" });
+    expect(validApprovals(pr, mergedAfter, [retiredApproval()], CHECK_RUNS_TIP)).toHaveLength(0);
+    // The ACTIVE machine reviewer's otherwise-identical approval counts:
+    const active = retiredApproval({ user: { login: "thingery-review-machine" }, id: 10 });
+    expect(validApprovals(pr, mergedAfter, [active], CHECK_RUNS_TIP)).toHaveLength(1);
   });
 });
 
@@ -378,13 +466,13 @@ describe("headCoverageViolation — v2 grammar counts as coverage in the v2 wind
 
   it("v1 (default): a bare 12-hex token without the `head` keyword does NOT count as coverage", () => {
     const pr = mergedPr({ merged_at: merged });
-    const bot = { state: "APPROVED", user: { login: "thingery-review-bot" }, submitted_at: merged, body: `ok ${TIP_12}` };
+    const bot = { state: "APPROVED", user: { login: "thingery-review-machine" }, submitted_at: merged, body: `ok ${TIP_12}` };
     expect(headCoverageViolation(pr, [bot])).not.toBeNull();
   });
 
   it("v2 window: the same bare token DOES count as coverage (no contradiction with v2ApprovalVerdict)", () => {
     const pr = mergedPr({ merged_at: merged });
-    const bot = { state: "APPROVED", user: { login: "thingery-review-bot" }, submitted_at: merged, body: `ok ${TIP_12}` };
+    const bot = { state: "APPROVED", user: { login: "thingery-review-machine" }, submitted_at: merged, body: `ok ${TIP_12}` };
     expect(headCoverageViolation(pr, [bot], true)).toBeNull();
     // unpinned bots still flag in the v2 window
     expect(headCoverageViolation(pr, [{ ...bot, body: "LGTM" }], true)).not.toBeNull();
@@ -500,19 +588,36 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
     vi.restoreAllMocks();
   });
 
-  it("exit 0 — coverage proven in the default (v1, pre-flip) window: fresh human approval with commit_id == live tip", async () => {
+  it("exit 0 — coverage proven under the ACTIVATED default (rule v2, no drill flag): fresh human approval with commit_id == tip and check runs on the tip", async () => {
     installFetch([
       { pattern: /\/pulls\/485$/, body: OPEN_PR },
       { pattern: /\/branches\/ops%2Fthi-2287-canary-wording$/, body: { commit: { sha: TIP } } },
       { pattern: /\/pulls\/485\/reviews\?/, body: [freshHumanReview] },
+      { pattern: new RegExp(`/commits/${TIP}/check-runs\\?`), body: { check_runs: CHECK_RUNS_TIP, total_count: 3 } },
     ]);
     const logs = capture(["log"]);
     const code = await verifyPullRequest(485);
     expect(code).toBe(0);
     const all = logs.join("\n");
     expect(all).toContain("PROVEN");
+    expect(all).toContain("rule v2");
     expect(all).toContain(TIP.slice(0, 12));
     expect(all).toContain("--match-head-commit");
+  });
+
+  it("exit 3 in the DEFAULT path (post-activation, no drill flag) — the #485 incident shape refuses with S1 stale: the THI-3057 class is closed by default", async () => {
+    installFetch([
+      { pattern: /\/pulls\/485$/, body: OPEN_PR },
+      { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
+      { pattern: /\/pulls\/485\/reviews\?/, body: [incidentHumanReview] },
+      { pattern: new RegExp(`/commits/${TIP}/check-runs\\?`), body: { check_runs: CHECK_RUNS_TIP, total_count: 3 } },
+    ]);
+    const out = capture(["log", "error"]);
+    const code = await verifyPullRequest(485);
+    expect(code).toBe(3);
+    const all = out.join("\n");
+    expect(all).toContain("S1 stale");
+    expect(all).toContain("2026-12-01T15:16:20Z");
   });
 
   it("exit 3 — no approvals on record refuses with the THI-2385 guidance", async () => {
@@ -520,6 +625,7 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
       { pattern: /\/pulls\/485$/, body: OPEN_PR },
       { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
       { pattern: /\/pulls\/485\/reviews\?/, body: [] },
+      { pattern: new RegExp(`/commits/${TIP}/check-runs\\?`), body: { check_runs: CHECK_RUNS_TIP, total_count: 3 } },
     ]);
     const errs = capture(["error"]);
     const code = await verifyPullRequest(485);
@@ -558,11 +664,31 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
     expect(logs.join("\n")).toContain("rule v2");
   });
 
-  it("exit 3 in v1 — repainted-bot #495 base-sync shape: refusal names the body-pin miss, never an equal-values commit_id comparison", async () => {
-    // Live-observed on thingery/thingery PR #495 (THI-2394 base-sync for #494):
+  it("exit 3 under the ACTIVATED default — repainted-bot shape (live-observed on #495, THI-2394): commit_id repaint never rescues a bot; the refusal names the S2 pin miss", async () => {
     // GitHub repainted the bot review's commit_id onto the new merge head, so
     // a naive commit_id-vs-head message would print two identical values with
-    // a "!=" between them. Post-effective bots are decided by body pin alone.
+    // a "!=" between them. Under v2 (the default post-THI-3078) bots are
+    // decided by body pin alone; S1 passes (approval postdates the tip's
+    // earliest run) and S2 refuses on the stale pin.
+    const repaintedBotReview = { ...incidentBotReview, submitted_at: "2026-12-02T02:17:59Z" };
+    installFetch([
+      { pattern: /\/pulls\/485$/, body: OPEN_PR },
+      { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
+      { pattern: /\/pulls\/485\/reviews\?/, body: [repaintedBotReview] },
+      { pattern: new RegExp(`/commits/${TIP}/check-runs\\?`), body: { check_runs: CHECK_RUNS_TIP, total_count: 3 } },
+    ]);
+    const out = capture(["log", "error"]);
+    const code = await verifyPullRequest(485);
+    expect(code).toBe(3);
+    const all = out.join("\n");
+    expect(all).toContain("S2 unpinned");
+    expect(all).not.toContain(`commit_id ${TIP_12} != head ${TIP_12}`);
+  });
+
+  it("exit 3 on the rollback-only v1 branch (explicit null watermark) — the repainted-bot refusal keeps the v1 message discipline: body-pin miss, never an equal-values comparison", async () => {
+    // Post-THI-3078 the v1 verdict path is reachable only via an explicit
+    // null/drill watermark (gated rollback re-nulls RULE_V2_SINCE). The v1
+    // message precision stays protected for that path.
     const repaintedBotReview = { ...incidentBotReview, submitted_at: "2026-12-02T02:17:59Z" };
     installFetch([
       { pattern: /\/pulls\/485$/, body: OPEN_PR },
@@ -570,7 +696,7 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
       { pattern: /\/pulls\/485\/reviews\?/, body: [repaintedBotReview] },
     ]);
     const out = capture(["log", "error"]);
-    const code = await verifyPullRequest(485);
+    const code = await verifyPullRequest(485, { v2SinceMs: null });
     expect(code).toBe(3);
     const all = out.join("\n");
     expect(all).toContain("v1 bot attachment rule not met: review body does not pin head");
@@ -579,7 +705,22 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
     expect(all).not.toContain(`commit_id ${TIP_12} != head ${TIP_12}`);
   });
 
-  it("exit 3 in v1 — legacy human approval with foreign commit_id keeps the commit_id/head message", async () => {
+  it("exit 3 under the ACTIVATED default — human approval with foreign commit_id and no pin: the attachment failure names both the pin miss and the commit_id", async () => {
+    const legacyHuman = { ...freshHumanReview, commit_id: OLD_SHA, body: "LGTM" };
+    installFetch([
+      { pattern: /\/pulls\/485$/, body: OPEN_PR },
+      { pattern: /\/branches\//, body: { commit: { sha: TIP } } },
+      { pattern: /\/pulls\/485\/reviews\?/, body: [legacyHuman] },
+      { pattern: new RegExp(`/commits/${TIP}/check-runs\\?`), body: { check_runs: CHECK_RUNS_TIP, total_count: 3 } },
+    ]);
+    const out = capture(["log", "error"]);
+    const code = await verifyPullRequest(485);
+    expect(code).toBe(3);
+    const all = out.join("\n");
+    expect(all).toContain(`attachment: review neither body-pins head ${TIP_12} nor carries commit_id == head (commit_id ${OLD_SHA.slice(0, 12)})`);
+  });
+
+  it("exit 3 on the rollback-only v1 branch (explicit null watermark) — legacy human approval keeps the commit_id/head message", async () => {
     const legacyHuman = { ...freshHumanReview, commit_id: OLD_SHA, body: "LGTM" };
     installFetch([
       { pattern: /\/pulls\/485$/, body: OPEN_PR },
@@ -587,7 +728,7 @@ describe("verifyPullRequest — end-to-end over the stubbed fetch seam", () => {
       { pattern: /\/pulls\/485\/reviews\?/, body: [legacyHuman] },
     ]);
     const out = capture(["log", "error"]);
-    const code = await verifyPullRequest(485);
+    const code = await verifyPullRequest(485, { v2SinceMs: null });
     expect(code).toBe(3);
     const all = out.join("\n");
     expect(all).toContain(`commit_id ${OLD_SHA.slice(0, 12)} != head ${TIP_12} and no body pin`);

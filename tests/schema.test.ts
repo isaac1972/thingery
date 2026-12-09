@@ -469,4 +469,115 @@ describe.skipIf(!available)("db schema", () => {
       throw err;
     }
   });
+
+// Click-out tracking & attribution event store (spec THI-3117 v2 §3.3,
+// rollout step 1): the per-type state guards make illegal event rows
+// unrepresentable — including the v1-regression class (Security verdict
+// THI-3146): click_out_404 rows for item_malformed_id/item_missing MUST
+// insert with item_id NULL (the FK forces NULL; a blanket NOT NULL guard
+// would make both classes permanently unloggable).
+it("creates tracking_events and enforces the per-type event guards (THI-3117 §3.3)", async () => {
+  // Hermetic fresh apply so every run exercises the real CREATE (atomic
+  // txn — parallel workers must never observe a missing table, THI-31).
+  await client.query("BEGIN");
+  try {
+    await client.query(`DROP TABLE IF EXISTS tracking_events CASCADE`);
+    await client.query(readFileSync(schemaPath, "utf8"));
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  }
+
+  const cols = await client.query<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns
+     WHERE table_name = 'tracking_events' ORDER BY ordinal_position`,
+  );
+  expect(cols.rows.map((r) => r.column_name)).toEqual([
+    "id",
+    "type",
+    "ts",
+    "item_id",
+    "seller_id",
+    "query_id",
+    "channel",
+    "reason",
+    "details",
+  ]);
+
+  const indexes = await client.query<{ indexname: string }>(
+    `SELECT indexname FROM pg_indexes WHERE tablename = 'tracking_events' ORDER BY indexname`,
+  );
+  expect(indexes.rows.map((r) => r.indexname)).toEqual(
+    expect.arrayContaining([
+      "tracking_events_ts_idx",
+      "tracking_events_type_ts_idx",
+      "tracking_events_seller_ts_idx",
+      "tracking_events_item_ts_idx",
+      "tracking_events_query_idx",
+    ]),
+  );
+
+  const seller = await client.query<{ id: string }>(
+    `INSERT INTO sellers (display_name, email) VALUES ($1, $2) RETURNING id`,
+    ["schema-tracking", `schema-tracking-${Date.now()}@test.thingery.dev`],
+  );
+  const sellerId = seller.rows[0].id;
+  const item = await client.query<{ id: string }>(
+    `INSERT INTO items (seller_id, title, price_cents) VALUES ($1, 'Schema tracking fixture', 100) RETURNING id`,
+    [sellerId],
+  );
+  const itemId = item.rows[0].id;
+
+  const insert = (colsSql: string, valuesSql: string, params: unknown[] = []) =>
+    client.query(`INSERT INTO tracking_events (${colsSql}) VALUES (${valuesSql})`, params);
+
+  // Legal rows across the per-type state machine.
+  await insert("type, channel, details", `'query', 'mcp', '{"results":3,"matched_item_ids":[]}'::jsonb`);
+  const queryRow = await client.query<{ id: string }>(
+    `SELECT id FROM tracking_events WHERE type = 'query' LIMIT 1`,
+  );
+  await insert("type, item_id, seller_id, query_id", `'impression', $1, $2, $3`, [itemId, sellerId, queryRow.rows[0].id]);
+  await insert("type, item_id, seller_id, query_id", `'click_out', $1, $2, $3`, [itemId, sellerId, queryRow.rows[0].id]);
+  // The v1-regression pair: malformed/missing ids produce rows with item_id NULL.
+  await insert("type, reason", `'click_out_404', 'item_malformed_id'`);
+  await insert("type, reason", `'click_out_404', 'item_missing'`);
+  await insert("type, item_id, seller_id, reason", `'click_out_404', $1, $2, 'item_not_live'`, [itemId, sellerId]);
+  await insert("type, item_id, seller_id, reason", `'click_out_404', $1, $2, 'no_external_url'`, [itemId, sellerId]);
+  await insert("type, item_id, seller_id, reason", `'click_out_404', $1, $2, 'external_url_invalid'`, [itemId, sellerId]);
+
+  // Illegal states are rejected (CHECK 23514), never undefined behavior.
+  await expect(insert("type, item_id", `'query', $1`, [itemId])).rejects.toThrow(); // query carries no item
+  await expect(insert("type", `'impression'`)).rejects.toThrow(); // impression needs an item
+  await expect(insert("type", `'click_out'`)).rejects.toThrow(); // click_out needs an item
+  await expect(insert("type, reason", `'impression', 'item_missing'`)).rejects.toThrow(); // reason only on 404
+  await expect(insert("type, reason", `'click_out_404', NULL`)).rejects.toThrow(); // 404 needs a reason
+  await expect(insert("type, reason", `'click_out_404', 'made_up_reason'`)).rejects.toThrow(); // fixed enum only
+  await expect(insert("type, channel", `'query', 'carrier'`)).rejects.toThrow(); // unknown channel
+  await expect(insert("type, channel", `'page_view', 'web'`)).rejects.toThrow(); // unknown type
+
+  // FK behavior (spec v2.1): event rows are attached data. Deleting the
+  // seller cascades to its items; item-referencing rows (impression,
+  // click_out, item-referencing 404s) cascade with the item; the query row
+  // and the malformed/missing-id 404 rows carry no item_id and survive
+  // (seller_id SET NULLs everywhere). The insert-time guards are never
+  // violated by a delete.
+  const before = await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM tracking_events`,
+  );
+  expect(before.rows[0].n).toBe(8);
+  await client.query(`DELETE FROM sellers WHERE id = $1`, [sellerId]);
+  const afterSeller = await client.query<{ n: number; dangling: number; live: number }>(
+    `SELECT count(*)::int AS n,
+            count(*) FILTER (WHERE item_id IS NOT NULL OR seller_id IS NOT NULL)::int AS dangling,
+            count(*) FILTER (WHERE type = 'query' OR reason IN ('item_malformed_id','item_missing'))::int AS live
+     FROM tracking_events`,
+  );
+  expect(afterSeller.rows[0].n).toBe(3); // query + the two no-item 404s
+  expect(afterSeller.rows[0].dangling).toBe(0);
+  expect(afterSeller.rows[0].live).toBe(3);
+
+  // Cleanup: the table is dark in production — leave it empty for other tests.
+  await client.query(`DELETE FROM tracking_events`);
+});
 });

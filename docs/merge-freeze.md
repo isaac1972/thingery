@@ -2,7 +2,7 @@
 
 Automation for the standing merge-order rules (ADR 0007, THI-2649; codified
 by THI-2650): **gated-PR-first** — while a PR is under an active bot-approval
-merge gate (a decisional `thingery-review-bot` verdict pinned to a head),
+merge gate (a decisional `thingery-review-machine` verdict pinned to a head),
 other `main`-side merges hold until it lands, and an explicitly authorized
 freeze window supersedes the default ordering; and **`mergeStateStatus:
 BEHIND` is blocking under strict up-to-date branch protection** — the merge
@@ -15,7 +15,7 @@ never deploys and never changes branch protection.
 `node scripts/check-merge-freeze.mjs --verify-pr <n>` right next to the
 standing `check-merge-gate.mjs --verify-pr <n>` coverage check — **a stale
 green check on the PR is not a verdict**; run it fresh at merge time. `VERDICT:
-HOLD` with `rule1` means another PR is gated (`thingery-review-bot` verdict
+HOLD` with `rule1` means another PR is gated (`thingery-review-machine` verdict
 pinned to its live head) or an authorized freeze window is open: hold your
 merge until the gated PR lands or the window closes (the window file can
 allow-list your PR by number); `rule2`/`BEHIND` means branch protection will

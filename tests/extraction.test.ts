@@ -601,6 +601,69 @@ describe("validateModelDraft + draftListing (DB + scripted provider)", () => {
     expect(extractionBudget.usedCalls()).toBe(1);
   });
 
+  // --- parcel_size size estimate (THI-3166, spec import-shipping-details §2) ---
+
+  it("validateModelDraft: accepts the four standard parcel sizes with confidence", async () => {
+    for (const size of ["xs", "s", "m", "l"]) {
+      const core = await validateModelDraft(
+        {
+          title: "Wool sweater, folded",
+          category: "other",
+          condition: "good",
+          parcel_size: size,
+          confidence: { category: 0.8, condition: 0.7, title: 0.9, parcel_size: 0.6 },
+        },
+        undefined,
+        [OTHER],
+      );
+      expect(core.draft.parcel_size).toBe(size);
+      expect(core.confidence.parcel_size).toBe(0.6);
+      expect(core.notes.join(" ")).not.toContain("parcel size");
+    }
+  });
+
+  it("validateModelDraft: a non-enum estimate is dropped with a note, never coerced", async () => {
+    const core = await validateModelDraft(
+      {
+        title: "Old sofa",
+        category: "other",
+        condition: "fair",
+        parcel_size: "pallet-plus",
+        confidence: { category: 0.8, condition: 0.7, title: 0.9, parcel_size: 0.9 },
+      },
+      undefined,
+      [OTHER],
+    );
+    expect(core.draft.parcel_size).toBeUndefined();
+    expect(core.confidence.parcel_size).toBeUndefined();
+    expect(core.notes.join(" ")).toContain("parcel size estimate dropped");
+    expect(core.notes.join(" ")).toContain("xs, s, m, l");
+  });
+
+  it("validateModelDraft: no parcel_size in the reply → absent, no note (golden parity)", async () => {
+    const core = await validateModelDraft(
+      { title: "Mystery gadget", category: "other", condition: "good", confidence: { category: 0.8 } },
+      undefined,
+      [OTHER],
+    );
+    expect(core.draft.parcel_size).toBeUndefined();
+    expect(core.confidence.parcel_size).toBeUndefined();
+    expect(core.notes.join(" ")).not.toContain("parcel size");
+  });
+
+  it("happy path: the scripted provider's parcel_size lands on the validated draft", async () => {
+    const withSize = JSON.stringify({
+      ...JSON.parse(goodDraftJson),
+      parcel_size: "m",
+      confidence: { category: 0.9, condition: 0.8, title: 0.7, parcel_size: 0.55, attributes: { age_range: 0.9 } },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => llmResponse(withSize, { prompt_tokens: 500, completion_tokens: 120 })));
+    const out = await draftListing({ text: "wooden puzzle set for kids", sellerId });
+    expect(out.draft.parcel_size).toBe("m");
+    expect(out.confidence.parcel_size).toBe(0.55);
+    expect(out.notes).toEqual([]);
+  });
+
   it("the provider receives a JSON-mode request with the registry in the prompt (no photo part for text-only)", async () => {
     const fetchMock = vi.fn(async () => llmResponse(goodDraftJson));
     vi.stubGlobal("fetch", fetchMock);

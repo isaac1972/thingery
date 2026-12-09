@@ -21,7 +21,7 @@
  *      tracking issue ("Merge-gate integrity alerts"), deduplicated per PR
  *      and per drift fingerprint so repeated runs never double-report.
  *   5. Since ADR 0007 Decision 7 (THI-1641, effective 2026-11-27T00:00:00Z):
- *      a counted `thingery-review-bot` approval must cite the verdict on the
+ *      a counted `thingery-review-machine` approval must cite the verdict on the
  *      review issue (`Verdict: THI-<n> @ <ISO-8601 UTC>`), the cited
  *      timestamp must not postdate the approval, and every citation in the
  *      body must be parsable (kind `malformed` otherwise — THI-1646 F1: a
@@ -66,11 +66,14 @@
  *      (S0-equivalent, mirrors the platform exit-7 guard as a detector
  *      finding, marker `gate-desync pr=<n>`) flags merges whose merge
  *      commit's second parent differs from the PR's recorded head.sha — the
- *      pull-ref staleness signature. Until RULE_V2_SINCE is set this control
- *      judges every merge by the v1 rules above; the flip happens in the
- *      same gated change as platform's activation (THI-2318 step 4: drills →
- *      desync-runbook → watermark → CEO activation sign-off). Never flip
- *      unilaterally.
+ *      pull-ref staleness signature. ACTIVATED (THI-3078 gated flip,
+ *      2026-12-06; trigger incident THI-3057, public #556): merges AT/AFTER
+ *      RULE_V2_SINCE (2026-12-06T12:00:00Z — the same declared instant as
+ *      platform's activation, THI-3071) are judged by the v2 rules; merges
+ *      BEFORE it keep the v1 verdict they ran under (retro-flagging them
+ *      would be false positives). The flip was gated: Security review +
+ *      CEO sign-off recorded on the change PR, per the THI-2318 step-4
+ *      sequence and ADR 0007's activation amendment.
  *   8. `--verify-pr <n>` (THI-2394): single-PR pre-merge coverage verdict —
  *      the mechanical pre-merge step of the public raw-merge SOP (ADR 0007;
  *      THI-2385 scope ruling: on the public repo the sanctioned path is
@@ -79,8 +82,9 @@
  *      PR head ref (exit 7 otherwise — the THI-2318 stale-pull-ref
  *      signature; never merge through a stale sha). Coverage at the live
  *      branch tip is proven when at least one reviewer's latest decisional
- *      approval satisfies the validity rules — v2 (after the flip, or
- *      pre-flip drills via `--rule-v2-since`): S1 freshness plus a body pin
+ *      approval satisfies the validity rules — v2 (ACTIVATED 2026-12-06,
+ *      THI-3078: the production default; `--rule-v2-since` may only move
+ *      the boundary EARLIER, for drills): S1 freshness plus a body pin
  *      at the tip (bots: pin mandatory — commit_id is never consulted on
  *      the bot path) or, for human approvals, commit_id == tip ("approval
  *      postdating the last push with commit_id == live head", the THI-2385
@@ -89,6 +93,19 @@
  *      check: branch protection owns CI and identity; this verifies approval
  *      COVERAGE at the exact head about to merge. mergeStateStatus CLEAN and
  *      the displayed commit_id are not coverage proof (THI-2385).
+ *
+ *   9. Reviewer-identity retirement + grandfather (THI-2774, ADR 0007
+ *      amendment 2026-12-04): `thingery-review-bot` is retired (mailbox
+ *      unrecoverable, PAT unrotatable). Retrospective reconstruction only —
+ *      the merged-PR scan below — judges a retired-identity approval by the
+ *      rule live at merge time: it counts for merges before RETIRED_SINCE
+ *      (2026-12-04T20:10:14Z, the #522 cutover instant) under the normal
+ *      watermarks, and counts as nothing at/after that instant, where its
+ *      appearance is itself an anomaly (citation-family finding kind
+ *      `retired-identity`). Open-PR paths (`--verify-pr`, item 8) never
+ *      grandfather — a retired identity never satisfies a live gate. The
+ *      retired set lives only in this file; the gate/freeze ACTIVE sets stay
+ *      byte-identical (check-merge-freeze.mjs untouched).
  *
  * Uses only the workflow's built-in GITHUB_TOKEN — no secrets, no PATs.
  *
@@ -124,8 +141,59 @@ const BOT_LOGINS = new Set(["github-actions[bot]"]);
 // sync with the effective time written in docs/adr/0007-merge-gate-review-bot.md
 // (Decision 7).
 const VERDICT_CITATION_EFFECTIVE_MS = Date.parse("2026-11-27T00:00:00Z");
-const BOT_REVIEWER_LOGINS = new Set(["thingery-review-bot", "thingery-review-bot[bot]"]);
+const BOT_REVIEWER_LOGINS = new Set(["thingery-review-machine", "thingery-review-bot[bot]"]);
 const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/gi;
+
+// THI-2774 (ADR 0007 amendment 2026-12-04): reviewer-identity retirement +
+// historical-approval grandfather. `thingery-review-bot` is RETIRED (mailbox
+// unrecoverable, PAT unrotatable — THI-2214): it left the ACTIVE reviewer set
+// above with #522 (merged RETIRED_SINCE). Judged by the rule live at merge
+// time (HEAD_COVERAGE / RULE_V2 precedent): for merges BEFORE the retirement
+// instant, approvals by a retired login count exactly as they counted when the
+// merge landed, under their own watermarks (bot-path body pin per
+// submitted_at vs HEAD_COVERAGE_EFFECTIVE_MS; citations per
+// VERDICT_CITATION_EFFECTIVE_MS). Grandfathered counting exists ONLY in this
+// retrospective detector — the pre-merge paths (--verify-pr, open PRs) never
+// grandfather: an approval by a retired identity never satisfies a live gate.
+// For merges at/after RETIRED_SINCE a retired login counts as nothing, and
+// such an approval is itself an anomaly (verdictCitationViolation kind
+// "retired-identity"). The inert `thingery-review-bot[bot]` App entry
+// (exact-match, THI-449) is a different identity and stays in the active set;
+// check-merge-freeze.mjs keeps the same active set byte-identically — the
+// retired set lives only in this file.
+export const RETIRED_REVIEWER_LOGINS = new Set(["thingery-review-bot"]);
+export const RETIRED_SINCE = "2026-12-04T20:10:14Z";
+export const RETIRED_SINCE_MS = Date.parse(RETIRED_SINCE);
+
+// Pinned verdict-citation exemptions, keyed by PR number. THI-2608
+// adjudication (2026-12-04): the thingery-review-machine approval on #522
+// (review id 6196036052, submitted 2026-12-04T20:08:33Z) cites its verdict in
+// prose ("verdict of record in THI-2608, comment createdAt
+// 2026-12-04T16:13:31.885Z") but not the canonical `Verdict: THI-<n> @ <ISO>`
+// line. Substance is verified — the verdict exists on THI-2608 and precedes
+// the approval (independently confirmed by DevOps pre-merge verification and
+// Security) — and reviews are immutable, so the informational flag is
+// permanently unfixable on that PR. This is NOT a regex loosening: the strict
+// VERDICT_CITATION_RE is what catches racing/fabricated approvals, so it
+// stays untouched; a review is exempt only when BOTH the PR number and the
+// review id match the pinned entry.
+const VERDICT_CITATION_EXEMPT = new Map([
+  [522, { reviewId: 6196036052, reason: "THI-2608 adjudication 2026-12-04: citation substance verified; prose form; reviews immutable" }],
+]);
+
+/** Is `login` on the decisional mechanical-reviewer path for a merge at
+ * `mergedMs`? Active set always; a retired login only for a PROVEN pre-as-of
+ * merge (mergedMs a valid timestamp strictly before RETIRED_SINCE_MS).
+ * Unknown merge times (null/undefined/NaN) fail closed: no grandfather. */
+export function isDecisionalReviewer(login, mergedMs = null) {
+  if (BOT_REVIEWER_LOGINS.has(login)) return true;
+  return (
+    RETIRED_REVIEWER_LOGINS.has(login) &&
+    mergedMs != null &&
+    !Number.isNaN(mergedMs) &&
+    mergedMs < RETIRED_SINCE_MS
+  );
+}
 
 // ADR 0007, Decision 7 (THI-1989, head coverage): bot approvals submitted at
 // or after this time are valid only when their body pins the merged head, and
@@ -136,17 +204,25 @@ const VERDICT_CITATION_RE = /verdict\s*:\s*THI-(\d+)\s*@\s*(\d{4}-\d{2}-\d{2}T[0
 export const HEAD_COVERAGE_EFFECTIVE_MS = Date.parse("2026-11-29T00:00:00Z");
 
 // Rule v2 activation boundary (THI-2394, mirrored from platform
-// scripts/approval-validity.mjs): null = rule v2 NOT active — every merge is
-// judged by the v1 rules above and this file changes no verdict before the
-// gated flip. Activation = setting this constant in the same gated change
-// that flips platform's RULE_V2_SINCE (THI-2318 step 4: rewrite drills →
-// desync runbook → watermark → CEO activation sign-off recorded on
-// THI-2318). Never flip unilaterally. Merges before the instant keep the v1
-// verdict (they were gated by v1; retro-flagging them would be false
-// positives). The retrospective detector reads ONLY this constant — there is
-// deliberately no env/CLI override here, so a drill can never retro-flag
-// history (--verify-pr takes --rule-v2-since for pre-flip drills instead).
-export const RULE_V2_SINCE = null;
+// scripts/approval-validity.mjs). ACTIVATED (THI-3078 gated flip,
+// 2026-12-06; trigger incident THI-3057 — public #556, 2026-12-06Z: a
+// commit-id repaint accepted under v1 by the platform driver, where S2
+// alone would have refused; outcome benign). RULE_V2_SINCE is the DECLARED
+// instant 2026-12-06T12:00:00Z — the same instant the platform flip
+// (THI-3071, platform PR #448) declared, fixed at this flip PR's authoring
+// time: shortly after its planned merge and before the instant itself, so
+// no v1-run merge is retro-judged (the exact merge instant is unknowable
+// pre-merge and a branch-push instant would retro-flag v1-run merges in
+// the sign-off window — both rejected). Merges were held while this gated
+// PR was open (gated-PR-first merge order, ADR 0007), so no merge can land
+// between the instant and this flip. One activation instant across both
+// repos — already Security-reviewed and CEO-signed on the platform change.
+// Merges before the instant keep the v1 verdict they ran under (retro-
+// flagging them would be false positives). The retrospective detector
+// reads ONLY this constant — no env override, so a drill can never
+// retro-flag history (--verify-pr takes --rule-v2-since for drills; it is
+// clamped strengthen-only in main()).
+export const RULE_V2_SINCE = "2026-12-06T12:00:00Z";
 export const RULE_V2_SINCE_MS = RULE_V2_SINCE === null ? null : Date.parse(RULE_V2_SINCE);
 
 // THI-1989 B1 pin extraction. Canonical form first: the review helper emits
@@ -360,7 +436,12 @@ export function validApprovals(pr, mergedMs, reviews, checkRuns = null, v2SinceM
  * to the legacy commit_id rule — the last commit_id read on the bot path. */
 function approvalCounts(review, pr, mergedMs) {
   if (review.state !== "APPROVED") return false;
-  const isBot = BOT_REVIEWER_LOGINS.has(review.user?.login ?? "");
+  const login = review.user?.login ?? "";
+  const isBot = isDecisionalReviewer(login, mergedMs);
+  // THI-2774: a retired identity counts only for proven pre-as-of merges;
+  // post-as-of (or unknown merge time) it counts as NOTHING — it must never
+  // fall through to the human commit_id rule below.
+  if (!isBot && RETIRED_REVIEWER_LOGINS.has(login)) return false;
   const submittedMs = Date.parse(review.submitted_at ?? "");
   if (isBot) {
     if (Number.isNaN(submittedMs)) return false; // THI-2003: fail closed, never commit_id
@@ -463,7 +544,7 @@ export function earliestCheckRunAt(checkRuns, tip) {
  *   which is corroborating only (repaintable, the incident).
  * Every failure names the failed check and the observed values; callers
  * print `failures` verbatim per reviewer. */
-export function v2ApprovalVerdict(review, { tip, checkRuns = null }) {
+export function v2ApprovalVerdict(review, { tip, checkRuns = null, mergedMs = null }) {
   const failures = [];
   const login = review?.user?.login ?? "(none)";
   const submitted = review?.submitted_at ?? "(none)";
@@ -489,7 +570,19 @@ export function v2ApprovalVerdict(review, { tip, checkRuns = null }) {
     }
   }
 
-  const isBot = BOT_REVIEWER_LOGINS.has(login);
+  // Retired identities (THI-2774, scoped by merge time at the THI-3078
+  // activation — the flip note recorded below-activation, now satisfied):
+  // at/after RETIRED_SINCE (inclusive) — or with no merge time at all, the
+  // open-PR posture (verify-pr) — a retired identity counts as NOTHING and
+  // must never fall through to the human commit_id path. Proven pre-as-of
+  // merges (retrospective scan, pre-watermark drill) take the bot pin path.
+  if (RETIRED_REVIEWER_LOGINS.has(login) && !isDecisionalReviewer(login, mergedMs)) {
+    failures.push(
+      `retired identity: ${login} approvals count as nothing at/after RETIRED_SINCE (THI-2774) — coverage must come from the active reviewer set`,
+    );
+    return { ok: false, failures };
+  }
+  const isBot = isDecisionalReviewer(login, mergedMs);
   if (isBot) {
     // S2 — bot body pin (repaint-proof; commit_id never decides the bot path).
     if (!bodyPinsHead(review?.body, tip)) {
@@ -548,7 +641,9 @@ export function headCoverageViolation(pr, botReviews, v2 = false) {
   const head = pr.head?.sha?.toLowerCase();
   if (!head) return null;
   const approved = (botReviews ?? []).filter((r) => {
-    if (!r || !BOT_REVIEWER_LOGINS.has(r.user?.login ?? "")) return false;
+    // THI-2774: decisional by the rule live at merge time — active logins
+    // always, retired logins for pre-as-of merges only.
+    if (!r || !isDecisionalReviewer(r.user?.login ?? "", mergedMs)) return false;
     if (r.state !== "APPROVED") return false;
     const t = Date.parse(r.submitted_at ?? "");
     return !Number.isNaN(t) && t <= mergedMs;
@@ -584,10 +679,39 @@ export function headCoverageViolation(pr, botReviews, v2 = false) {
  * Every citation in the body is scanned: one bad line does not defeat a
  * well-formed citation elsewhere. GitHub-side only: whether the cited verdict
  * actually exists on the review tracker is an agent-audit control, not
- * checkable here. */
-export function verdictCitationViolation(review) {
+ * checkable here.
+ *
+ * THI-2774: `mergedMs` (the PR's merge instant) scopes the decisional set —
+ * retired-identity approvals are decisional only for pre-as-of merges (they
+ * then go through the SAME citation rules). For merges at/after RETIRED_SINCE
+ * a retired-identity approval counts as nothing AND is itself an anomaly:
+ * this function reports it as kind `retired-identity`, naming the retired
+ * login, so a post-as-of approval by a retired credential can never be
+ * silent. `mergedMs` null/NaN (no merge context, e.g. open-PR paths) never
+ * grandfathers — retired logins yield the retired-identity finding only when
+ * the merge instant is known and at/after RETIRED_SINCE. */
+
+/** THI-2608 adjudication: true only when BOTH the PR number and the review id
+ * match the pinned VERDICT_CITATION_EXEMPT entry. A different review on #522,
+ * or the same review id on a different PR, stays subject to the citation
+ * check — the pin exempts exactly one (pr, review) pair, nothing more. */
+export function verdictCitationExempt(prNumber, review) {
+  const pin = VERDICT_CITATION_EXEMPT.get(prNumber);
+  return pin !== undefined && pin.reviewId === review?.id;
+}
+
+export function verdictCitationViolation(review, mergedMs = null) {
   if (!review || review.state !== "APPROVED") return null;
-  if (!BOT_REVIEWER_LOGINS.has(review.user?.login ?? "")) return null;
+  const login = review.user?.login ?? "";
+  if (
+    RETIRED_REVIEWER_LOGINS.has(login) &&
+    mergedMs != null &&
+    !Number.isNaN(mergedMs) &&
+    mergedMs >= RETIRED_SINCE_MS
+  ) {
+    return { kind: "retired-identity", submitted: review.submitted_at, login };
+  }
+  if (!isDecisionalReviewer(login, mergedMs)) return null;
   const submittedMs = Date.parse(review.submitted_at ?? "");
   if (Number.isNaN(submittedMs) || submittedMs < VERDICT_CITATION_EFFECTIVE_MS) return null;
   const matches = [...(review.body ?? "").matchAll(VERDICT_CITATION_RE)];
@@ -657,9 +781,10 @@ function driftEntries(protection) {
  * header). S0 first (always on — a live guard, active before the rule-v2
  * flip exactly like the platform driver's), then coverage at the live
  * branch tip under the validity rules. `v2SinceMs` defaults to the module
- * watermark; `--rule-v2-since` overrides it for pre-flip drills (drills
- * only — it can strengthen, never weaken, and it never touches the
- * retrospective detector). Exit codes: 0 coverage proven, 3 no valid
+ * watermark — ACTIVATED (THI-3078), so the default verdict is rule v2;
+ * `--rule-v2-since` is the drill override, clamped to never postdate the
+ * production watermark (strengthen-only), and it never touches the
+ * retrospective detector. Exit codes: 0 coverage proven, 3 no valid
  * coverage, 5 PR not open / not to main, 7 S0 desync, 2 usage/API error. */
 export async function verifyPullRequest(number, { verbose = false, v2SinceMs = RULE_V2_SINCE_MS } = {}) {
   const prRes = await api(`/repos/${REPO}/pulls/${number}`);
@@ -715,7 +840,9 @@ export async function verifyPullRequest(number, { verbose = false, v2SinceMs = R
   }
   const verdicts = candidates.map((r) => {
     if (v2Active) {
-      const verdict = v2ApprovalVerdict(r, { tip, checkRuns });
+      // mergedMs: null — open-PR paths never grandfather (THI-2774): a
+      // retired identity refuses here regardless of the retirement instant.
+      const verdict = v2ApprovalVerdict(r, { tip, checkRuns, mergedMs: null });
       return { login: r.user?.login ?? "(none)", submitted: r.submitted_at, ok: verdict.ok, failures: verdict.failures };
     }
     const ok = approvalCounts(r, pr, nowMs);
@@ -735,7 +862,7 @@ export async function verifyPullRequest(number, { verbose = false, v2SinceMs = R
       login: r.user?.login ?? "(none)",
       submitted: r.submitted_at,
       ok,
-      failures: ok ? [] : [`${reason} — request fresh review (rule v2 pre-flip drills: re-run with --rule-v2-since <ISO>)`],
+      failures: ok ? [] : [`${reason} — request fresh review (drills: re-run with --rule-v2-since <ISO> to move the boundary earlier)`],
     };
   });
   for (const v of verdicts) {
@@ -859,7 +986,10 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
         " by that reviewer's later review, and attached to the merged head commit. A zero-valid-approval merge" +
         " means the 1-review gate (ADR 0007, Decision 2) was **not in effect at merge time** — the branch-protection" +
         " requirement was bypassed, removed, or relaxed for the window. Owners can always do this; this alert makes it" +
-        " visible. Remediation per ADR 0007: retroactive review of the merged diffs (protected paths first) and an" +
+        " visible. Grandfather rule (ADR 0007 amendment 2026-12-04, THI-2774): approvals by the retired identity" +
+        " `thingery-review-bot` count only for merges before 2026-12-04T20:10:14Z, judged by the rule live at merge" +
+        " time — on a post-as-of merge they count as nothing and surface as `retired-identity` anomalies below." +
+        " Remediation per ADR 0007: retroactive review of the merged diffs (protected paths first) and an" +
         " incident record of the flip window (who, why, exact times, PRs merged under it).",
     );
   }
@@ -925,7 +1055,9 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
             ? "no `Verdict: THI-<n> @ <UTC>` citation in the approval body"
             : f.kind === "malformed"
               ? `cites ${f.issue} @ ${f.cited} — not a parsable timestamp`
-              : `cites ${f.issue} @ ${f.cited}, which postdates the approval`,
+              : f.kind === "retired-identity"
+                ? `approval by retired reviewer identity \`${f.login}\` on a merge at/after the retirement instant (2026-12-04T20:10:14Z) — retired logins count as nothing post-as-of (ADR 0007 amendment, THI-2774); treat as an anomaly: the retired credential must submit no new approvals`
+                : `cites ${f.issue} @ ${f.cited}, which postdates the approval`,
         )
         .join("; ");
       out.push(
@@ -941,7 +1073,10 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
         "worse, an approval with no review behind it. **Treat the approval as suspect: investigate, never auto-trusted.** " +
         "Distinguish a racing duplicate (both records exist, ordering inverted) from a fabricated approval (no verdict " +
         "record anywhere); re-anchor the approval by an explicit investigation record naming both timestamps and the " +
-        "verifying agent. Found after merge, the THI-1065 remediation applies: retroactive review of the merged diff and " +
+        "verifying agent. `retired-identity` rows (THI-2774) are the post-as-of signature of the retired " +
+        "`thingery-review-bot` credential — no valid approval can carry that login after the retirement instant, so a " +
+        "row here means the retired credential (or a name-squatter) submitted an approval: treat as an anomaly. " +
+        "Found after merge, the THI-1065 remediation applies: retroactive review of the merged diff and " +
         "an incident record. Alerts deduplicate per PR marker (`gate-verdict-citation pr=<n>`): a remediation that " +
         "changes the violation kind on the same PR will not raise a second alert — re-check a reported PR directly " +
         "when auditing. The detector reads GitHub only — authenticity of the cited verdict on the review tracker is " +
@@ -1073,7 +1208,13 @@ export async function main(argv = process.argv.slice(2)) {
     try {
       return await verifyPullRequest(args.verifyPr, {
         verbose: args.verbose,
-        v2SinceMs: args.ruleV2Since === null ? RULE_V2_SINCE_MS : Date.parse(args.ruleV2Since),
+        // Drill override (THI-2394), strengthen-only: a drill watermark may
+        // move EARLIER than the production constant, never later (??
+        // Infinity keeps the clamp a no-op if a gated rollback re-nulls it).
+        v2SinceMs:
+          args.ruleV2Since === null
+            ? RULE_V2_SINCE_MS
+            : Math.min(Date.parse(args.ruleV2Since), RULE_V2_SINCE_MS ?? Infinity),
       });
     } catch (err) {
       console.error(`gate-integrity: operational error: ${err.message}`);
@@ -1101,7 +1242,7 @@ export async function main(argv = process.argv.slice(2)) {
         ? await paged(`/repos/${REPO}/commits/${pr.head?.sha}/check-runs`, (j) => j.check_runs)
         : null;
       const valid = validApprovals(pr, mergedMs, reviews, checkRuns);
-      const botReviews = reviews.filter((r) => BOT_REVIEWER_LOGINS.has(r.user?.login ?? ""));
+      const botReviews = reviews.filter((r) => isDecisionalReviewer(r.user?.login ?? "", mergedMs));
       const coverage = headCoverageViolation(pr, botReviews, v2Active);
       if (coverage) headCoverage.push({ number: pr.number, merged_at: pr.merged_at, ...coverage });
       if (v2Active) {
@@ -1109,7 +1250,21 @@ export async function main(argv = process.argv.slice(2)) {
         const d = desyncFinding(pr, mc.ok ? mc.json : null);
         if (d) desync.push({ number: pr.number, merged_at: pr.merged_at, ...d });
       }
-      const citeFindings = valid.map((r) => verdictCitationViolation(r)).filter(Boolean);
+      const citeFindings = valid
+        .map((r) => (verdictCitationExempt(pr.number, r) ? null : verdictCitationViolation(r, mergedMs)))
+        .filter(Boolean);
+      // THI-2774: post-as-of approvals by retired identities are excluded from
+      // `valid` (they count as nothing) — surface them as retired-identity
+      // anomalies so a retired-credential approval after the cutover can never
+      // be silent. Retired logins only: non-counting reviews by other logins
+      // keep their existing (non-)reporting behavior.
+      if (mergedMs >= RETIRED_SINCE_MS) {
+        for (const r of latestDecisional(reviews, mergedMs).values()) {
+          if (r.state !== "APPROVED" || !RETIRED_REVIEWER_LOGINS.has(r.user?.login ?? "")) continue;
+          const f = verdictCitationViolation(r, mergedMs);
+          if (f) citeFindings.push(f);
+        }
+      }
       if (citeFindings.length) citations.push({ number: pr.number, findings: citeFindings });
       details.push({
         number: pr.number,

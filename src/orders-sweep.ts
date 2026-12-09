@@ -24,6 +24,7 @@ import {
   createRefundForOrder,
   createTransferForOrder,
   payoutBaseCents,
+  type OrderRefund,
 } from "./stripe.js";
 import { processCarrierEvent } from "./webhooks-carrier.js";
 import { processStripeEvent, processStripeV2Notification } from "./webhooks-stripe.js";
@@ -32,6 +33,7 @@ import { planOperatorAlert } from "./notify/operator.js";
 import { notifyConfig } from "./config.js";
 import { refundLabelLineForOrder } from "./fulfillment.js";
 import { reverseTransferForOrder } from "./reversal.js";
+import { getShippingProvider } from "./shipping/registry.js";
 
 const SYSTEM = { type: "system" as const };
 
@@ -66,6 +68,49 @@ async function refundFirst(order: OrderRow) {
   if (!stripe) throw new Error("payments_not_configured");
   if (!order.payment_intent_id) throw new Error("inconsistent_state: paid order missing payment intent");
   return createRefundForOrder(order, order.payment_intent_id, stripe, "exclude_label");
+}
+
+/** C1a (Security THI-2921, merge gate for F2/THI-2913 — closes the
+ * TOCTOU refund-vs-payout class across rules 2/3/2b): the refund-first
+ * pattern fires the Stripe refund BEFORE the unwind transition's CAS. If a
+ * concurrent winner (buyer confirm_receipt #6c/#13, carrier event #10/#12)
+ * takes the row to delivered/in_transit, the refund is already irrevocable
+ * while the loser's `refund_id` set is dropped — without this handler the
+ * order would pay out on top (rule 4) and no trace would remain. Detect the
+ * losing race, persist refund_id via a guarded CAS (status-restricted to the
+ * payout-reachable statuses, never overwriting an existing id — the #11
+ * cancel path legitimately sets its own under the same refund:{order_id}
+ * key), and fire one refund_race_orphan operator alert (THI-1660 pattern:
+ * console floor + opalert:{ref} dedupe). Rule 4's refund_id IS NULL filter
+ * plus the fresh-row re-check in attemptPayout (C1b) then hold the payout
+ * off. C1-d (THI-2949) widened the CAS with label_issued: a rule-2 refund
+ * losing to a seller #5 record_tracking leaves the row label_issued, which
+ * is payout-reachable too (carrier #10 → #12/#13, buyer #6c confirm — and
+ * the charge.refunded webhook cannot back-stop it, #21 is legal only from
+ * refunding). Recording an issued refund is truth-preserving on any of
+ * these non-terminal statuses. */
+async function persistRefundRaceOrphan(order: OrderRow, refundId: string, rule: string): Promise<void> {
+  const guarded = await pool.query(
+    "UPDATE orders SET refund_id = $2 WHERE id = $1 AND status IN ('delivered','in_transit','label_issued') AND refund_id IS NULL",
+    [order.id, refundId],
+  );
+  if (guarded.rowCount === 0) return; // winner outside the guarded statuses, or id already recorded
+  console.error(
+    `[sweep:${rule}] operator alert: order ${order.id} refund ${refundId} orphaned by a transition race — refund_id persisted, payout guard applies (refund_race_orphan)`,
+  );
+  await planOperatorAlert({
+    kind: "refund_race_orphan",
+    ref: `refundrace:${order.id}`,
+    subject: `Refund race orphan: order ${order.id} — Thingery`,
+    payload: {
+      title: `Sweep refund orphaned by a delivered/in_transit/label_issued race winner (order ${order.id})`,
+      lines: [
+        `Order: ${order.id}`,
+        `Refund: ${refundId} (already issued to the buyer)`,
+        "Action: reconcile manually — payout is blocked while refund_id is set (on a label_issued row it applies transitively once the order reaches delivered); resolve the undeliverable-order outcome",
+      ],
+    },
+  }).catch(() => undefined);
 }
 
 async function alertEvent(orderId: string, type: string, message: string, dedupeKey?: string) {
@@ -119,13 +164,21 @@ async function rule1(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
 // order per kind (dedupe warn:{kind}:{order_id}) at half the window elapsed;
 // the transition itself still fires at the full window. PII-free payload:
 // item title + order id + the hard deadline.
-async function deadlineWarning(order: OrderRow, kind: "stale_sale" | "stuck_transit", deadline: Date): Promise<void> {
+async function deadlineWarning(
+  order: OrderRow,
+  kind: "stale_sale" | "stuck_transit" | "stale_label",
+  deadline: Date,
+): Promise<void> {
+  const subject =
+    kind === "stale_sale" ? "Action needed: ship your sale — Thingery"
+    : kind === "stale_label" ? "Action needed: ship your sale — the label expires — Thingery"
+    : "Shipping stalled — Thingery";
   await planAccountNotification({
     recipientId: order.seller_id,
     toEmail: await sellerEmail(order.seller_id),
-    eventType: kind === "stale_sale" ? "seller.stale_sale_warning" : "seller.stuck_transit_warning",
+    eventType: kind === "stale_sale" ? "seller.stale_sale_warning" : kind === "stale_label" ? "seller.stale_label_warning" : "seller.stuck_transit_warning",
     role: "seller",
-    subject: kind === "stale_sale" ? "Action needed: ship your sale — Thingery" : "Shipping stalled — Thingery",
+    subject,
     payload: {
       item_title: await itemTitle(order.item_id),
       item_id: order.item_id,
@@ -179,8 +232,9 @@ async function rule2(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
     [new Date(now.getTime() - days(cfg.staleSoldDays))],
   );
   for (const order of rows) {
+    let refund: OrderRefund | null = null;
     try {
-      const refund = order.payment_mode === "stripe" ? await refundFirst(order) : null;
+      refund = order.payment_mode === "stripe" ? await refundFirst(order) : null;
       const sets = refund?.id ? { refund_id: refund.id } : undefined;
       const next = await applyTransition({
         orderId: order.id,
@@ -193,13 +247,77 @@ async function rule2(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
       await settleNothingDueRefund(next, refund); // B1: nothing-due unwinds complete inline
       tally(report, "2-stale-sale", "acted");
     } catch (err) {
-      if (err instanceof IllegalTransitionError) tally(report, "2-stale-sale", "skipped");
-      else if (err instanceof Error && err.message.startsWith("inconsistent_state")) {
+      if (err instanceof IllegalTransitionError) {
+        // C1a (THI-2921): the refund may already be irrevocable — a raced
+        // delivered winner must carry the refund_id, never pay out on top.
+        if (refund?.id) await persistRefundRaceOrphan(order, refund.id, "2").catch((e) => console.error(`[sweep:2] orphan persist order ${order.id}:`, e));
+        tally(report, "2-stale-sale", "skipped");
+      } else if (err instanceof Error && err.message.startsWith("inconsistent_state")) {
         await alertEvent(order.id, "sweep_blocked", "stale-sale refund blocked: missing payment intent", `sweep:2:${order.id}`);
         tally(report, "2-stale-sale", "errored");
       } else {
         console.error(`[sweep:2] order ${order.id}:`, err);
         tally(report, "2-stale-sale", "errored");
+      }
+    }
+  }
+}
+
+// --- Rule 2b (THI-2913 F2, Security THI-2921 C1/C3): label_issued past
+// LABEL_ISSUED_STALE_DAYS → unwind #9c/#9d. The candidate predicate keys on
+// status_changed_at: #10 (the only edge out of label_issued toward delivery)
+// refreshes it, so an old timestamp is a proven carrier-dead label — the
+// carrier never picked up. Same skeleton as rules 2/3 (C3): refund-first
+// under refund:{order_id}, dedupeKey sweep:2b:{order_id},
+// settleNothingDueRefund, skip-on-illegal; stripe → refunding + refund_id,
+// off_platform → cancelled, item freed both arms. NEVER fabricates delivery:
+// there is no auto-payout arm — no handover evidence exists, so the money
+// goes back to the buyer and the item relists. THI-780 pattern: a warning
+// fires at half the window so the seller can still act before the unwind.
+async function rule2b(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
+  open(report, "2b-stale-label");
+  const half = new Date(now.getTime() - days(cfg.labelIssuedStaleDays / 2));
+  // Band [half, full) — same arg order as the THI-1803 rule-2/3 fix.
+  const warnable = await pool.query<OrderRow>(
+    "SELECT * FROM orders WHERE status = 'label_issued' AND status_changed_at < $1 AND status_changed_at >= $2",
+    [half, new Date(now.getTime() - days(cfg.labelIssuedStaleDays))],
+  );
+  for (const order of warnable.rows) {
+    try {
+      await deadlineWarning(order, "stale_label", new Date(order.status_changed_at.getTime() + days(cfg.labelIssuedStaleDays)));
+    } catch (err) {
+      console.error(`[sweep:2b] warning for order ${order.id}:`, err);
+    }
+  }
+  const { rows } = await pool.query<OrderRow>(
+    "SELECT * FROM orders WHERE status = 'label_issued' AND status_changed_at < $1",
+    [new Date(now.getTime() - days(cfg.labelIssuedStaleDays))],
+  );
+  for (const order of rows) {
+    let refund: OrderRefund | null = null;
+    try {
+      refund = order.payment_mode === "stripe" ? await refundFirst(order) : null;
+      const sets = refund?.id ? { refund_id: refund.id } : undefined;
+      const next = await applyTransition({
+        orderId: order.id,
+        trigger: "stale_label",
+        actor: SYSTEM,
+        reason: "label_issued without carrier pickup within LABEL_ISSUED_STALE_DAYS",
+        dedupeKey: `sweep:2b:${order.id}`,
+        ...(sets ? { sets } : {}),
+      });
+      await settleNothingDueRefund(next, refund); // B1: nothing-due unwinds complete inline
+      tally(report, "2b-stale-label", "acted");
+    } catch (err) {
+      if (err instanceof IllegalTransitionError) {
+        // C1a (THI-2921): F2's candidate set is exactly where buyer #6c
+        // confirms and carrier #10 events race the sweep — persist the
+        // orphaned refund and alert; C1b keeps the payout off.
+        if (refund?.id) await persistRefundRaceOrphan(order, refund.id, "2b").catch((e) => console.error(`[sweep:2b] orphan persist order ${order.id}:`, e));
+        tally(report, "2b-stale-label", "skipped");
+      } else {
+        console.error(`[sweep:2b] order ${order.id}:`, err);
+        tally(report, "2b-stale-label", "errored");
       }
     }
   }
@@ -229,8 +347,9 @@ async function rule3(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
     [new Date(now.getTime() - days(cfg.inTransitStuckDays))],
   );
   for (const order of rows) {
+    let refund: OrderRefund | null = null;
     try {
-      const refund = order.payment_mode === "stripe" ? await refundFirst(order) : null;
+      refund = order.payment_mode === "stripe" ? await refundFirst(order) : null;
       const sets = refund?.id ? { refund_id: refund.id } : undefined;
       const next = await applyTransition({
         orderId: order.id,
@@ -243,8 +362,12 @@ async function rule3(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
       await settleNothingDueRefund(next, refund); // B1: nothing-due unwinds complete inline
       tally(report, "3-stuck-transit", "acted");
     } catch (err) {
-      if (err instanceof IllegalTransitionError) tally(report, "3-stuck-transit", "skipped");
-      else {
+      if (err instanceof IllegalTransitionError) {
+        // C1a (THI-2921): same class as rules 2/2b — a confirm/carrier winner
+        // must carry the sweep's already-issued refund, never pay out on top.
+        if (refund?.id) await persistRefundRaceOrphan(order, refund.id, "3").catch((e) => console.error(`[sweep:3] orphan persist order ${order.id}:`, e));
+        tally(report, "3-stuck-transit", "skipped");
+      } else {
         console.error(`[sweep:3] order ${order.id}:`, err);
         tally(report, "3-stuck-transit", "errored");
       }
@@ -253,10 +376,26 @@ async function rule3(report: SweepReport, cfg: OrderFlowConfig, now: Date) {
 }
 
 /** Transfer creation for #16/#17 (and the rule-4 retry arm): reconcile-don't-
- * recreate — payout:{order_id} idempotency; existing transfer_id → retrieve. */
-async function attemptPayout(order: OrderRow): Promise<boolean> {
+ * recreate — payout:{order_id} idempotency; existing transfer_id → retrieve.
+ * Exported for the C1b guard tests (THI-2913) — production callers all go
+ * through rule 4's candidate filters. */
+export async function attemptPayout(order: OrderRow): Promise<boolean> {
   const stripe = getStripe();
   if (!stripe) throw new Error("payments_not_configured");
+  // C1b (Security THI-2921, THI-70 A1(b) mutual exclusion — sweep arm):
+  // fresh-row re-check between candidate selection and transfer creation. An
+  // order carrying a refund (buyer already paid back — including a C1a
+  // race orphan recorded on a delivered row) must never also pay out; the
+  // candidates are pre-filtered refund_id IS NULL, this re-read closes the
+  // gap. Fail-safe refusal: the row stays put and the rule-4 alert path
+  // surfaces it (payout_attempt_failed + rule 7 stuck-money).
+  const fresh = await pool.query<OrderRow>("SELECT * FROM orders WHERE id = $1", [order.id]);
+  const row = fresh.rows[0];
+  if (!row) throw new Error("inconsistent_state: order missing at payout");
+  if (row.refund_id) throw new Error("inconsistent_state: refund-bearing order refused payout (THI-70 A1b / C1b)");
+  if (row.status !== "delivered" && row.status !== "payout_pending") {
+    throw new Error(`inconsistent_state: order left payout-eligible status (${row.status})`);
+  }
   // B1-sibling (Security review THI-1013): a zero payout base (free
   // listing) settles here — this rule's retry arm is the convergence point
   // for every payout entry path (release, admin, sweep). No transfer exists
@@ -329,8 +468,11 @@ async function attemptPayout(order: OrderRow): Promise<boolean> {
 // stay payout_pending, retry — rule 7 alerts if it persists).
 async function rule4(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
   open(report, "4-payout");
+  // C1b (THI-2921): refund-bearing orders are excluded up front — a delivered
+  // order whose buyer was already refunded (raced sweep refund, C1a orphan)
+  // must never enter the payout pipeline.
   const delivered = await pool.query<OrderRow>(
-    "SELECT * FROM orders WHERE status = 'delivered' AND dispute_deadline < $1",
+    "SELECT * FROM orders WHERE status = 'delivered' AND dispute_deadline < $1 AND refund_id IS NULL",
     [now],
   );
   for (const order of delivered.rows) {
@@ -354,7 +496,7 @@ async function rule4(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
   }
 
   const pending = await pool.query<OrderRow>(
-    "SELECT * FROM orders WHERE status = 'payout_pending' AND payment_mode = 'stripe' AND transfer_id IS NULL",
+    "SELECT * FROM orders WHERE status = 'payout_pending' AND payment_mode = 'stripe' AND transfer_id IS NULL AND refund_id IS NULL",
   );
   for (const order of pending.rows) {
     try {
@@ -597,7 +739,11 @@ async function reprocessStripeV2Events(report: SweepReport, cfg: OrderFlowConfig
     }
     await reprocessWebhookEvent(report, ev, now, async (client) => {
       if (!stripe) throw new Error("payments_not_configured");
-      await processStripeV2Notification(rebuildV2Notification(payload, stripe), client);
+      // cfg is REQUIRED here (SB-2 F3 / review F1): processStripeV2Notification's
+      // cfg is optional and its default is fail-open — dropping it would let a
+      // stranded v2 capability notification re-flip the seller without the
+      // manual-payout-schedule assert on this recovery path.
+      await processStripeV2Notification(rebuildV2Notification(payload, stripe), client, cfg);
     });
   }
 }
@@ -780,13 +926,99 @@ async function rule11(report: SweepReport, _cfg: OrderFlowConfig, now: Date) {
   }
 }
 
+/** THI-2914 (fix F3, Security C4): automated tracker-registration attempts
+ *  are capped at 3 per (order, tracking_code) — inline record_tracking +
+ *  sweep retries combined; a #23 correction to a new code opens a fresh
+ *  budget. Never unbounded, never more than one provider call per sweep
+ *  pass (the backoff IS the sweep cadence). */
+export const MAX_TRACKER_REGISTRATION_ATTEMPTS = 3;
+
+// --- Rule 12 (THI-2914, Security C4): bounded tracker-registration retry.
+// A failed carrier tracker registration (record_tracking's best-effort path)
+// leaves the order with tracking recorded but no tracker — no carrier events
+// ever arrive, so label_issued / in_transit stall forever (observed live:
+// Shippo /tracks HTTP 400 during the THI-2909 drive). The sweep retries
+// registration sweep-driven: exactly ONE attempt per pass, candidates
+// filtered to fewer than MAX_TRACKER_REGISTRATION_ATTEMPTS prior
+// tracker_registration_failed events whose payload matches the CURRENT
+// tracking_code (inline failures count — their payload carries
+// tracking_code + source since THI-2914). Every failure keeps the
+// tracker_registration_failed event; success stores tracker_id under a CAS
+// against a racing #23 correction and logs tracker_registered once per
+// (order, tracking_code). Payloads stay parameterized JSONB — no
+// user-controlled text in events or notes (Security C4).
+async function rule12(report: SweepReport, cfg: OrderFlowConfig) {
+  open(report, "12-tracker-retry");
+  if (!cfg.shippingEnabled) return; // tracking automation off — degraded mode, as before
+  const provider = getShippingProvider(cfg);
+  if (!provider.isConfigured()) return; // no provider key — nothing to register, no event spam
+  const { rows } = await pool.query<OrderRow>(
+    `SELECT o.* FROM orders o
+      WHERE o.fulfillment = 'shipping'
+        AND o.status IN ('label_issued','in_transit')
+        AND o.carrier IS NOT NULL AND o.tracking_code IS NOT NULL
+        AND o.tracker_id IS NULL
+        AND (SELECT count(*) FROM order_events e
+              WHERE e.order_id = o.id
+                AND e.event_type = 'tracker_registration_failed'
+                AND e.payload->>'tracking_code' = o.tracking_code) < $1
+      ORDER BY o.updated_at LIMIT 100`,
+    [MAX_TRACKER_REGISTRATION_ATTEMPTS],
+  );
+  for (const order of rows) {
+    const carrier = order.carrier as string;
+    const code = order.tracking_code as string;
+    try {
+      const tracker = await provider.registerTracker(carrier, code, `thingery:${order.id}`);
+      if (!tracker) {
+        // Degraded mid-flight (key unset since the pre-check): skip silently,
+        // as record_tracking does — null is stored-without-automation, not a
+        // failure, so it must not count against the retry budget.
+        tally(report, "12-tracker-retry", "skipped");
+        continue;
+      }
+      // CAS: store the tracker only if the order still carries the exact
+      // carrier/code we registered (a racing #23 correction must not be
+      // overwritten with a stale tracker).
+      const upd = await pool.query(
+        `UPDATE orders SET tracker_id = $2 WHERE id = $1 AND carrier = $3 AND tracking_code = $4 AND tracker_id IS NULL`,
+        [order.id, tracker.id, carrier, code],
+      );
+      if (upd.rowCount === 0) {
+        tally(report, "12-tracker-retry", "skipped");
+        continue;
+      }
+      await pool.query(
+        `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload, dedupe_key)
+         VALUES ($1, 'tracker_registered', 'system', NULL, 'sweep retry registered the carrier tracker', $2::jsonb, $3)
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [order.id, JSON.stringify({ carrier, tracking_code: code }), `sweep:12:${order.id}:${code}`],
+      );
+      tally(report, "12-tracker-retry", "acted");
+    } catch (err) {
+      const prior = await pool.query<{ c: number }>(
+        `SELECT count(*)::int AS c FROM order_events
+          WHERE order_id = $1 AND event_type = 'tracker_registration_failed'
+            AND payload->>'tracking_code' = $2`,
+        [order.id, code],
+      );
+      await pool.query(
+        `INSERT INTO order_events (order_id, event_type, actor_type, actor_id, reason, payload)
+         VALUES ($1, 'tracker_registration_failed', 'system', NULL, $2, $3::jsonb)`,
+        [order.id, (err as Error).message.slice(0, 500), JSON.stringify({ carrier, tracking_code: code, attempt: prior.rows[0].c + 1, source: "sweep" })],
+      );
+      tally(report, "12-tracker-retry", "errored");
+    }
+  }
+}
+
 /** One pass of every rule. A rule failure never blocks the others. */
 export async function runSweeps(cfg: OrderFlowConfig = orderFlowConfig(), now: Date = new Date()): Promise<SweepReport> {
   const report: SweepReport = {};
   const rules: Array<[string, (r: SweepReport, c: OrderFlowConfig, n: Date) => Promise<void>]> = [
-    ["1", rule1], ["2", rule2], ["3", rule3], ["4", rule4],
+    ["1", rule1], ["2", rule2], ["2b", rule2b], ["3", rule3], ["4", rule4],
     ["5", rule5], ["6", rule6], ["7", rule7], ["8", rule8], ["9", rule9], ["10", rule10],
-    ["11", rule11],
+    ["11", rule11], ["12", rule12],
   ];
   for (const [name, fn] of rules) {
     try {

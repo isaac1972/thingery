@@ -1,4 +1,5 @@
 import { pool, CREATE_ITEM_STATUSES, type ItemRow } from "./db.js";
+import { envValue } from "./config.js";
 import { categoryFilterNames, resolveCategory } from "./categories.js";
 import { embedText, itemEmbeddingText } from "./embed.js";
 import { evaluateListingForIntents } from "./intents.js";
@@ -75,6 +76,37 @@ export const NEW_SELLER_RAMP_DAYS = 7;
 export const NEW_SELLER_MAX_LISTING_CREATES_PER_DAY = 10;
 export const NEW_SELLER_MAX_ACTIVE_LISTINGS = 20;
 
+// Deployment-configurable active-listing cap default (THI-3342 PR 1). An
+// ops-config channel for deployments that must run a tighter default than
+// the module constant above. Deliberately generic vocabulary — this is a
+// listing-cap knob, not tied to any deployment's commercial model (each
+// deployment keeps its own reasons ops-side). Unset ⇒ MAX_ACTIVE_LISTINGS
+// _PER_SELLER: today's behavior, so self-hosters and registry installs see
+// no change. Parsed as digits, clamped to [1, MAX_ACTIVE_LISTINGS_PER_SELLER]:
+// a default below 1 would freeze every seller platform-wide (config self-DoS
+// — the floor is 1; per-seller freezes use the profile key below, where 0 is
+// meaningful), above the constant cannot widen the hard ceiling. Malformed
+// values fall back to the constant, never to 0.
+export function activeItemCapDefault(): number {
+  const raw = envValue("SELLER_ACTIVE_ITEM_CAP");
+  if (raw === undefined) return MAX_ACTIVE_LISTINGS_PER_SELLER;
+  if (!/^\d+$/.test(raw)) return MAX_ACTIVE_LISTINGS_PER_SELLER;
+  return Math.min(MAX_ACTIVE_LISTINGS_PER_SELLER, Math.max(1, Number(raw)));
+}
+
+/** Parse a stored per-seller override, `sellers.profile`
+ *  `.limits.active_item_cap` (ops-written JSONB; the established ops config
+ *  channel). Strict contract: digits only, clamped to
+ *  [0, MAX_ACTIVE_LISTINGS_PER_SELLER]; null/undefined or anything else →
+ *  null = "no override" (the env default applies). 0 is meaningful here —
+ *  an ops-set freeze of this one seller — unlike the env default, whose
+ *  floor is 1. The override can tighten but never widen the cap: the caller
+ *  takes min(ramp ceiling, this ?? env default). */
+export function parseProfileActiveCap(value: string | null | undefined): number | null {
+  if (value === null || value === undefined || !/^\d+$/.test(value)) return null;
+  return Math.min(MAX_ACTIVE_LISTINGS_PER_SELLER, Number(value));
+}
+
 /** Thrown by createItem when the seller is over either cap. `code`
  *  is the MCP error code create_listing reports — `rate_limited`, the
  *  documented choice (THI-113): the rejection is quota-shaped, and agents
@@ -92,7 +124,11 @@ export class ListingLimitError extends Error {
           `${NEW_SELLER_MAX_ACTIVE_LISTINGS} active during your first ${NEW_SELLER_RAMP_DAYS} days). ` +
           `Full limits unlock automatically after ${NEW_SELLER_RAMP_DAYS} days.`
         : `Listing limit reached (max ${MAX_LISTING_CREATES_PER_SELLER_PER_DAY} creates/day, ` +
-          `${MAX_ACTIVE_LISTINGS_PER_SELLER} active). Contact support if you need more.`,
+          // The active number is the deployment's effective default (env may
+          // tighten it; THI-3342 PR 1) — the message must not claim a cap the
+          // seller was not held to. Unset env ⇒ the module constant, string
+          // identical to the pre-env message.
+          `${activeItemCapDefault()} active). Contact support if you need more.`,
     );
     this.name = "ListingLimitError";
     this.limit = limit;
@@ -134,6 +170,47 @@ export function buyerShippingCents(item: Pick<ItemRow, "shipping_price_cents" | 
   return item.shipping_tier === "local" ? 0 : item.shipping_price_cents;
 }
 
+// --- parcel sizes + the end-of-import missing report (spec
+// --- import-shipping-details.md, THI-3166) ----------------------------------
+
+/** The standard parcel sizes a listing's size suggestion can name. xs–m
+ *  follow Vinted Go's parcel sizes, l is ours; the packed dimensions live in
+ *  the extraction prompt (src/extraction.ts) and the web's delivery picker
+ *  maps them to concrete weight/dimensions on acceptance. A stored
+ *  `parcel_size_suggestion` attribute outside this set is treated as absent. */
+export const PARCEL_SIZES = ["xs", "s", "m", "l"] as const;
+
+/** Machine report of what an active listing still misses for buyer-paid
+ *  shipping and a pickup place — the stable vocabulary the import summary and
+ *  the web ask-flow consume (create_listing/update_listing responses and each
+ *  my_listings item). Distinct from missing_details (PR #563): that one is
+ *  agent-facing prose guidance; this one is a fixed token set for machines.
+ *
+ *  - city: no location stored.
+ *  - shipping_tier: still the `unknown` default.
+ *  - parcel_size: the tier needs a box (unknown or parcel) and neither
+ *    explicit dimensions nor an accepted-shape `parcel_size_suggestion`
+ *    attribute names one. Locker/pickup/bulky listings need no box.
+ *
+ *  Non-active listings report nothing (not shippable yet), mirroring
+ *  missingListingDetails' posture. */
+export function missingShippingDetails(
+  item: Pick<ItemRow, "status" | "shipping_tier" | "location" | "dimensions_mm" | "attributes">,
+): string[] {
+  if (item.status !== "active") return [];
+  const missing: string[] = [];
+  if (!item.location?.trim()) missing.push("city");
+  if (item.shipping_tier === "unknown") missing.push("shipping_tier");
+  const suggestion = item.attributes?.parcel_size_suggestion;
+  const hasSize =
+    Boolean(item.dimensions_mm?.trim()) ||
+    (typeof suggestion === "string" && (PARCEL_SIZES as readonly string[]).includes(suggestion));
+  if (!hasSize && (item.shipping_tier === "unknown" || item.shipping_tier === "parcel")) {
+    missing.push("parcel_size");
+  }
+  return missing;
+}
+
 /** THI-112: listing_write event action — a status update to 'deleted' is the
  * delete path (listings are never row-deleted); everything else is an update. */
 function writeAction(status: string | undefined): "update" | "delete" {
@@ -166,10 +243,13 @@ export async function listingQuota(sellerId: string): Promise<ListingQuota> {
     creates_24h: string;
     active: string;
     seller_created_at: Date | null;
+    profile_active_cap: string | null;
   }>(
     `SELECT COUNT(*) FILTER (WHERE created_at > now() - interval '24 hours') AS creates_24h,
             COUNT(*) FILTER (WHERE status = 'active') AS active,
-            (SELECT created_at FROM sellers WHERE id = $1) AS seller_created_at
+            (SELECT created_at FROM sellers WHERE id = $1) AS seller_created_at,
+            (SELECT profile->'limits'->>'active_item_cap' FROM sellers WHERE id = $1)
+              AS profile_active_cap
      FROM items WHERE seller_id = $1`,
     [sellerId],
   );
@@ -183,7 +263,15 @@ export async function listingQuota(sellerId: string): Promise<ListingQuota> {
   const sellerAgeMs = createdAt ? Date.now() - createdAt.getTime() : Number.NaN;
   const ramped = !(sellerAgeMs >= rampMs);
   const dailyLimit = ramped ? NEW_SELLER_MAX_LISTING_CREATES_PER_DAY : MAX_LISTING_CREATES_PER_SELLER_PER_DAY;
-  const activeLimit = ramped ? NEW_SELLER_MAX_ACTIVE_LISTINGS : MAX_ACTIVE_LISTINGS_PER_SELLER;
+  // THI-3342 PR 1: effective active limit = min(ramp ceiling, per-seller
+  // profile override ?? env-configurable default). The ramp and the module
+  // constant stay the un-exceedable ceilings — no profile value, and no env
+  // value, can lift the limit above them. Invalid/absent override ⇒ env
+  // default ⇒ module constant, in that order.
+  const activeLimit = Math.min(
+    ramped ? NEW_SELLER_MAX_ACTIVE_LISTINGS : MAX_ACTIVE_LISTINGS_PER_SELLER,
+    parseProfileActiveCap(rows[0].profile_active_cap) ?? activeItemCapDefault(),
+  );
   const createdLast24h = Number(rows[0].creates_24h);
   const active = Number(rows[0].active);
   return {
@@ -328,6 +416,40 @@ export async function getCategory(name: string): Promise<CategoryRow | null> {
  *  direct URLs render pending items and owners see their own. */
 const FEED_VISIBLE = `(NOT i.photo_required OR cardinality(i.images) > 0)`;
 
+/** THI-3122 PR 4 (spec §3.1): availability fence for every public/agent read.
+ *  One failed signal flips item_availability to 'verify' — the item leaves ALL
+ *  public/agent surfaces immediately (fail-closed); a second signal or the 72 h
+ *  TTL makes it 'delisted'; an OK or reappearance relists and the item returns.
+ *  No availability row = never synced = visible, so the fence is a no-op until
+ *  the first sync run writes a row (spec §6 step 3: "gates activate, but are
+ *  no-ops until the first availability row exists"). ERRORs never touch the
+ *  table (SIGNAL vs ERROR split): an outage at a shop never mass-hides its
+ *  catalog. `alias` is the SQL alias of the items row being fenced (sellers.ts
+ *  composes it into the seller-summary aggregates under `i2` — drift here
+ *  would let a hidden item resurface on a seller page while search hides it).
+ *  Internal reads (getItem/myItems) stay unfiltered: owners manage their own
+ *  hidden listings; the public single-item read is getPublicItem. */
+export function availabilityVisibleSql(alias = "i"): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM item_availability a
+     WHERE a.item_id = ${alias}.id AND a.status IN ('verify','delisted'))`;
+}
+
+/** THI-3120 provenance aliases, projected in every feed/detail query that
+ *  already joins sellers (searchItems ×3, getItem). Read-path only: ops-set
+ *  sellers.profile.shop config + engine-owned item_availability (THI-3122).
+ *  The badge alias uses -> (not ->>) on purpose (THI-3210 amendment A): a
+ *  JSONB boolean decodes to a real JS boolean, so "absent" (= badge allowed)
+ *  and false (shop opt-out) can never be confused by truthiness — a text
+ *  "false" would be truthy and silently re-badge an opted-out shop.
+ *  item_availability is PK'd on item_id, so the join never multiplies rows. */
+const PROVENANCE_SELECT = `s.profile->'shop'->>'name' AS shop_name,
+        s.profile->'shop'->>'url' AS shop_url,
+        (s.profile->'shop'->'badge') AS shop_badge_raw,
+        ia.status AS availability_status,
+        ia.last_checked_at AS availability_checked_at`;
+const PROVENANCE_JOIN = `LEFT JOIN item_availability ia ON ia.item_id = i.id`;
+
 /** JS twin of FEED_VISIBLE (THI-308 PR 2): the same derived predicate,
  *  applied to a row. create_listing reports it at create time (status is
  *  always 'active' on insert, so it reduces to the photo gate) and
@@ -342,6 +464,7 @@ export async function listCategories(): Promise<Array<Pick<CategoryRow, "name" |
     `SELECT c.name, c.description, c.parent, COUNT(i.id)::int AS listing_count
      FROM categories c
      LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+       AND ${availabilityVisibleSql()}
      GROUP BY c.name, c.description, c.parent
      ORDER BY listing_count DESC, c.name ASC`,
   );
@@ -358,6 +481,7 @@ export async function categoryChildren(
     `SELECT c.name, c.description, COUNT(i.id)::int AS listing_count
      FROM categories c
      LEFT JOIN items i ON i.category = c.name AND i.status = 'active' AND ${FEED_VISIBLE}
+       AND ${availabilityVisibleSql()}
      WHERE c.parent = $1
      GROUP BY c.name, c.description
      ORDER BY listing_count DESC, c.name ASC`,
@@ -402,7 +526,11 @@ const SEARCH_RANK_WINDOW = SEARCH_MAX_OFFSET + SEARCH_MAX_LIMIT + 1;
 export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow & { score: number }>> {
   // THI-308: searchItems is the single feed choke point (browse grid + MCP
   // search_items) — pending zero-photo items are excluded here.
-  const where: string[] = [`i.status = 'active'`, FEED_VISIBLE];
+  // THI-3122 PR 4: availability-hidden (verify/delisted) items are excluded
+  // too — the fence applies identically to all three query shapes below
+  // (embedding rank, keyword fallback, no-q browse) because they share this
+  // `where` array, so result counts and category counts can never disagree.
+  const where: string[] = [`i.status = 'active'`, FEED_VISIBLE, availabilityVisibleSql()];
   const params: unknown[] = [];
   const add = (value: unknown): string => {
     params.push(value);
@@ -447,8 +575,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
         `SELECT * FROM (
            SELECT i.*, 1 - (i.embedding <=> ${vecParam}::vector) AS score,
                   (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-                    s.stripe_account_country AS seller_stripe_country
+                    s.stripe_account_country AS seller_stripe_country,
+                    ${PROVENANCE_SELECT}
            FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+           ${PROVENANCE_JOIN}
            WHERE ${where.join(" AND ")}
              AND i.embedding IS NOT NULL
              AND (i.title ILIKE ${keywordParam} OR i.description ILIKE ${keywordParam}
@@ -467,8 +597,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
     const { rows } = await pool.query<ItemRow & { score: number }>(
       `SELECT i.*, 0 AS score,
               (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-                s.stripe_account_country AS seller_stripe_country
+                s.stripe_account_country AS seller_stripe_country,
+                ${PROVENANCE_SELECT}
        FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+       ${PROVENANCE_JOIN}
        WHERE ${where.join(" AND ")}
          AND (i.title ILIKE ${keywordParam} OR i.description ILIKE ${keywordParam})
        ORDER BY i.created_at DESC, i.id
@@ -481,8 +613,10 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
   const { rows } = await pool.query<ItemRow & { score: number }>(
     `SELECT i.*, 0 AS score,
             (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-              s.stripe_account_country AS seller_stripe_country
+              s.stripe_account_country AS seller_stripe_country,
+              ${PROVENANCE_SELECT}
      FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
      WHERE ${where.join(" AND ")}
      ORDER BY i.created_at DESC, i.id
      LIMIT ${add(limit)} OFFSET ${add(offset)}`,
@@ -494,8 +628,38 @@ export async function searchItems(filters: SearchFilters): Promise<Array<ItemRow
 export async function getItem(id: string): Promise<ItemRow | null> {
   const { rows } = await pool.query<ItemRow>(
     `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
-      s.stripe_account_country AS seller_stripe_country
-     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id WHERE i.id = $1`,
+      s.stripe_account_country AS seller_stripe_country,
+      ${PROVENANCE_SELECT}
+     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
+     WHERE i.id = $1`,
+    [id],
+  );
+  return rows[0] ?? null;
+}
+
+/** THI-3122 PR 4 (spec §3.1): the public/agent single-item read — exactly
+ *  getItem's row shape, but availability-hidden (verify/delisted) items come
+ *  back null so every caller maps them to the standard not_found (same
+ *  treatment as deleted/suspended — no reason leak). Owner flows (update
+ *  gates, destructive-update cards, seller summaries for the owner's own
+ *  management) keep using getItem; the MCP get_item handler and its chat twin
+ *  use THIS.
+ *  THI-3361: PR 4's rewrite of this query dropped PROVENANCE_SELECT and the
+ *  item_availability join while the docstring kept promising getItem's row
+ *  shape — get_item payloads for referral items lost seller_name/seller_url/
+ *  seller_image_badge and the availability_* pair (the P3 contract that had
+ *  already shipped and been verified live). The aliases ride the row again;
+ *  the fence stays on availabilityVisibleSql() (NOT EXISTS form), so it does
+ *  not depend on the join. */
+export async function getPublicItem(id: string): Promise<ItemRow | null> {
+  const { rows } = await pool.query<ItemRow>(
+    `SELECT i.*, (s.stripe_account_id IS NOT NULL AND s.stripe_onboarded_at IS NOT NULL) AS seller_payout_ready,
+      s.stripe_account_country AS seller_stripe_country,
+      ${PROVENANCE_SELECT}
+     FROM items i LEFT JOIN sellers s ON s.id = i.seller_id
+     ${PROVENANCE_JOIN}
+     WHERE i.id = $1 AND ${availabilityVisibleSql()}`,
     [id],
   );
   return rows[0] ?? null;
@@ -531,6 +695,10 @@ export interface ItemUpdate {
   description?: string;
   condition?: string;
   attributes?: Attributes;
+  location?: string;
+  weight_grams?: number;
+  dimensions_mm?: string;
+  shipping_tier?: string;
 }
 
 /** Reads the item's current status for the ADR-0010 transition check. One
@@ -606,21 +774,33 @@ export async function updateItem(
   let fromStatus: string | null = null;
   if (update.status !== undefined) sets.push(`status = ${add(update.status)}`);
   if (update.price_cents !== undefined) sets.push(`price_cents = ${add(update.price_cents)}`);
-  if (update.shipping_price_cents !== undefined) {
-    // shipping_tier has no update path, so this read cannot go stale. A row
-    // that is missing or not owned falls through to the UPDATE's not-found.
-    const { rows: tierRows } = await pool.query<Pick<ItemRow, "shipping_tier">>(
-      "SELECT shipping_tier FROM items WHERE id = $1 AND seller_id = $2",
+  if (update.shipping_price_cents !== undefined || update.shipping_tier !== undefined) {
+    // The tier and the price are checked together, as they will be stored: a switch to
+    // pickup-only must not leave a shipping charge behind. A row that is missing or not
+    // owned falls through to the UPDATE's not-found.
+    const { rows: shippingRows } = await pool.query<Pick<ItemRow, "shipping_tier" | "shipping_price_cents">>(
+      "SELECT shipping_tier, shipping_price_cents FROM items WHERE id = $1 AND seller_id = $2",
       [id, sellerId],
     );
+    const stored = shippingRows[0];
     try {
-      assertValidShippingPrice(update.shipping_price_cents, tierRows[0]?.shipping_tier ?? "unknown");
+      assertValidShippingPrice(
+        update.shipping_price_cents ?? stored?.shipping_price_cents ?? 0,
+        update.shipping_tier ?? stored?.shipping_tier ?? "unknown",
+      );
     } catch (err) {
       logSecurityEvent({ type: "listing_write", action: writeAction(update.status), outcome: "rejected" }, { sellerId });
       throw err;
     }
-    sets.push(`shipping_price_cents = ${add(update.shipping_price_cents)}`);
+    if (update.shipping_price_cents !== undefined) {
+      sets.push(`shipping_price_cents = ${add(update.shipping_price_cents)}`);
+    }
   }
+  // The shipping_tier CHECK constraint is the backstop; callers validate against SHIPPING_TIERS first.
+  if (update.shipping_tier !== undefined) sets.push(`shipping_tier = ${add(update.shipping_tier)}`);
+  if (update.location !== undefined) sets.push(`location = ${add(update.location)}`);
+  if (update.weight_grams !== undefined) sets.push(`weight_grams = ${add(update.weight_grams)}`);
+  if (update.dimensions_mm !== undefined) sets.push(`dimensions_mm = ${add(update.dimensions_mm)}`);
   if (update.title !== undefined) sets.push(`title = ${add(update.title)}`);
   if (update.description !== undefined) sets.push(`description = ${add(update.description)}`);
   // The items.condition CHECK constraint is the backstop; both callers
@@ -668,6 +848,30 @@ export async function updateItem(
     fromStatus = await itemStatusForTransition(id, sellerId);
     if (fromStatus) {
       assertItemTransition(fromStatus, update.status);
+      // THI-3342 PR 1 (docs/security.md §H4 completeness, Security verdict
+      // THI-3346 BC-3): every seller-reachable write path that ENTERS
+      // 'active' re-checks the active cap. createItem always did (before the
+      // embeddings call); the stored → active relist does now — the bypass
+      // where 200 stored items could be flipped active is closed. Only the
+      // active-slot arithmetic gates this path: the daily-create half of the
+      // quota is for creates, and a relist is an update. Deliberate
+      // exemptions, documented in §H4: order-flow restores and the dispute
+      // restoreTo (a buyer-paid item returning to sale must never be
+      // cap-blocked — over-cap states from restores/grandfathering are
+      // tolerated and metered, not rejected) and the operator reinstate path
+      // (trusted ops). Same ListingLimitError + rejected listing_write event
+      // shape as createItem, regime named the same way.
+      if (update.status === "active" && fromStatus !== "active") {
+        const quota = await listingQuota(sellerId);
+        if (quota.active >= quota.active_limit) {
+          const limit: ListingWriteLimit = quota.new_account_ramp ? "new_seller_ramp" : "seller_cap";
+          logSecurityEvent(
+            { type: "listing_write", action: writeAction(update.status), outcome: "rejected", limit },
+            { sellerId },
+          );
+          throw new ListingLimitError(limit);
+        }
+      }
       if (update.status === "stored" && fromStatus !== "stored") {
         // active → stored with a live order on the item (the
         // one_live_order_per_item status set) would pull a buyable listing

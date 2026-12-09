@@ -512,6 +512,78 @@ require the new columns; applying first avoids a window where authenticated traf
 ADR 0009) live in `docs/db-migrations.md`. It also exports `GIT_COMMIT`/`BUILD_TIME` before
 building, so `/healthz` reports the deployed commit.
 
+Since THI-3066 the app image is built **off-box** whenever possible: before the SSH step,
+the same workflow builds the `runtime` stage (the exact stage the THI-2333 CI gate builds)
+and pushes it to `ghcr.io/thingery/thingery-app:sha-<commit>`, with `GIT_COMMIT`/`BUILD_TIME`
+baked at CI time so `/healthz` build-info semantics are unchanged (THI-68) and the deploy
+smoke's `EXPECT_COMMIT=github.sha` still matches. The wrapper then pulls that image only
+when the local store cannot satisfy the resolved reference (the THI-751 pattern), and falls
+back to the documented on-box build when the image is missing everywhere — a ghcr outage,
+a missing registry login, or a compose file from before this change degrades deploy speed,
+not availability. Two sharp edges worth knowing: compose v2 `pull` exits 0 **without
+pulling** for a service that has no `image:` key (the pre-THI-3066 compose), so the wrapper
+re-inspects the reference after the pull and treats a no-show as missing-everywhere; and
+the package is registry-private by default, so an anonymous/self-hoster pull needs
+`docker login ghcr.io` first (as the user running compose) — otherwise the fallback build
+covers it. `APP_IMAGE_TAG` in the VPS `.env` pins an arbitrary existing tag (e.g. the
+previous commit's `sha-…`) for an outage-style rollback without a git revert.
+
+**Digest-pinned deploys (THI-3442, review finding 8 on THI-3440).** Tags are mutable:
+anything with `packages: write` on the package can re-push `sha-<commit>` with different
+content. So the build job reads back the registry digest of the image it just pushed and
+the deploy job forwards it to the wrapper (step env → `envs` export on the SSH session;
+the forced command parses one anchored `export APP_IMAGE_DIGEST='sha256:…'` line out of
+`SSH_ORIGINAL_COMMAND` — every other byte of the session text is ignored). The wrapper
+then pulls `ghcr.io/thingery/thingery-app@sha256:…` and retags it to the expected
+`sha-<commit>` ref, so the compose file keeps its single `image:` line. A digest that was
+captured in the trusted, reviewed build job pins the content even if the tag is re-pointed
+later; an explicit `.env` `APP_IMAGE_TAG` pin still wins (operator rollback intent, with
+the THI-3441 caveat above), and a missing digest or failed digest pull degrades to the
+documented tag/on-box arms — availability unchanged. The `EXPECT_COMMIT` smoke remains
+the fail-closed backstop on top (THI-68).
+
+**Checksum-pinned deploy client (THI-3449, THI-3444 finding F3).** The deploy job no
+longer consumes `appleboy/ssh-action`: its entrypoint downloaded the drone-ssh release
+binary at runtime with no checksum verification (the action's SHA pin covered the
+script, not the binary — a release-side compromise or TLS-layer failure would have
+executed attacker code as the deploy session). Since THI-3449 the deploy step fetches
+the same drone-ssh v1.8.2 binary directly from the official release URL, verifies it
+against pinned sha256 literals (linux-amd64 and linux-arm64; any other runner arch
+fails loudly rather than fetching unpinned), and then runs it with the same `INPUT_*`
+env bindings the action used internally — so the SSH session text (the
+`export APP_IMAGE_DIGEST='sha256:…'` line + script, §5.0 wrapper parse) is unchanged.
+Secrets stay in step `env:` (THI-2220). Upgrade rule: bump the `version` variable and
+both sha256 pins in the same PR — a deploy-pipeline change needs Security review
+before merge. Historical note: THI-224 originally shipped `appleboy/ssh-action`
+SHA-pinned to `823bd89e131d8d508129f9443cad5855e9ba96f0` (v1.2.4) alongside
+`permissions: contents: read` and the non-canceling `deploy` concurrency group; the
+action reference is gone, the other two controls remain.
+
+**Strict-digest opt-in (THI-3448, THI-3444 finding F2).** The default degrade above keeps
+availability first; its documented residual (LOW) is the corner case where a failed digest
+pull coincides with a poisoned re-pushed `sha-<commit>` tag already cached on-box — the tag
+arm then serves that cached image. Operators who prefer integrity over deploy availability
+can set `DEPLOY_STRICT_DIGEST=1` in `/opt/thingery/.env`: when a session digest is present
+but the digest pull fails, the wrapper exits non-zero **before** any `up -d` — the running
+release stays up, the Actions run goes red, and the deploy waits for the registry to
+recover (undo by clearing the variable and re-dispatching). Unset/other values keep the
+availability-first fallback; a missing session digest is not affected either way.
+
+**Pinned-rollback caveat (THI-3441, review finding 7 on THI-3440).** A pinned-tag deploy
+reports the **pinned (older) commit** in `/healthz`, so the workflow's
+`EXPECT_COMMIT=github.sha` deploy smoke fails by design — that red run is the intended
+fail-closed signal for an intentional rollback, not a broken deploy. Verify manually
+against the pinned commit instead (the commit is the tag suffix):
+
+```bash
+EXPECT_COMMIT=$(sed -n 's/^APP_IMAGE_TAG=sha-//p' /opt/thingery/.env | tail -n1) bash scripts/prod-smoke.sh
+```
+
+The pin also **persists** in `/opt/thingery/.env` across later deploys until removed: a
+forgotten pin keeps every subsequent deploy on the old image, and the repeatedly failing
+commit smoke is the tripwire that catches it. Clear `APP_IMAGE_TAG` (comment it out)
+once the incident is over to resume tracking `sha-<commit>`.
+
 One-time upgrade note (THI-1706): since the compose network went IPv6-enabled
 (see the `networks:` block in `docker-compose.prod.yml`), the first
 `docker compose up -d` after pulling this change recreates the network and
@@ -640,10 +712,24 @@ Setup:
    ```
 
 2. **VPS: the deploy wrapper** (canonical deploy steps, root-owned so only the
-   operator can change them):
+   operator can change them) **and the build-serialization lock** (THI-3067 — the
+   wrapper and the platform web build engine share one `flock` file so an
+   overlapping build waits instead of thrashing the host; provision the lock in
+   the same breath as the wrapper):
 
    ```bash
    sudo install -o root -g root -m 0755 thingery-deploy.sh /usr/local/bin/thingery-deploy.sh
+   # Build-serialization lock (THI-3067): /run is root-owned tmpfs cleared at
+   # boot, so systemd-tmpfiles must (re)create it with fixed ownership —
+   # root:deploy 0664 — for the deploy user to flock(2) it. Idempotent.
+   sudo tee /usr/lib/tmpfiles.d/thingery-build.conf >/dev/null <<'CONF'
+# THI-3067: build-serialization lock shared by the on-box build engines
+# (/usr/local/bin/thingery-deploy.sh and the platform web build engine
+# /usr/local/bin/thingery-build-web.sh).
+f /run/thingery-build.lock 0664 root deploy -
+CONF
+   sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/thingery-build.conf
+   ls -l /run/thingery-build.lock   # expect: -rw-rw-r-- root deploy
    ```
 
    Contents — the same steps as the manual equivalent in §5, ending with a
@@ -659,7 +745,83 @@ Setup:
      psql -U thingery -d thingery -v ON_ERROR_STOP=1 < db/schema.sql
    export GIT_COMMIT=$(git rev-parse HEAD)
    export BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-   docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-3067: serialize the build behind the shared lock (same file the
+   # platform web build engine uses) so an overlapping train waits instead of
+   # two parallel builds thrashing a small host into swap — the THI-3049
+   # probe-outage mode. The degrade guard keeps an unprovisioned host working
+   # (lockless, with a loud warning) instead of failing every deploy.
+   build_lock=/run/thingery-build.lock
+   if [ ! -e "$build_lock" ]; then
+     echo "thingery-deploy: WARNING $build_lock missing (tmpfiles.d not provisioned? §5.0 step 2); builds run WITHOUT serialization (THI-3067)" >&2
+     build_lock=/dev/null
+   fi
+   # THI-3066: prefer the CI-built app image. The workflow above pushes
+   # ghcr.io/thingery/thingery-app:sha-<commit> (runtime stage, GIT_COMMIT/
+   # BUILD_TIME baked) before the SSH step; pull only when the local store
+   # cannot satisfy the resolved reference (THI-751 pattern). The pull arm
+   # re-inspects after `pull app`: compose v2 pull exits 0 WITHOUT pulling
+   # for a service that has no image: key yet (compose predating this
+   # change) — a no-show is treated as missing-everywhere. Missing-
+   # everywhere falls back to the on-box build below, so a ghcr outage or a
+   # missing registry login (the package is private) never turns a deploy
+   # red. APP_IMAGE_TAG in /opt/thingery/.env pins an existing tag (e.g. the
+   # previous commit's sha-…) for an outage-style rollback.
+   # THI-3442: the build job also hands the deploy the registry digest of the
+   # exact image it built (tags are mutable; digests are content-addressed),
+   # forwarded on the SSH session the forced command exposes as
+   # SSH_ORIGINAL_COMMAND. Parse it with an anchored regex — every other byte
+   # of the session text is ignored. An explicit APP_IMAGE_TAG pin in .env
+   # (operator rollback intent, THI-3441 caveat) wins over the automatic
+   # digest; no digest on the session or a failed digest pull falls through
+   # to the documented tag/on-box arms below, so availability is unchanged.
+   # THI-3448 (THI-3444 finding F2): DEPLOY_STRICT_DIGEST=1 in
+   # /opt/thingery/.env opts out of that fall-through — a session digest
+   # whose pull fails aborts the deploy (exit before any `up -d`, running
+   # release untouched) instead of risking the tag/on-box arms during a
+   # registry incident. Default unset keeps the availability-first degrade.
+   # The digest pull retags the verified content to the expected sha-<commit>
+   # ref, so docker-compose.prod.yml keeps its single documented image line;
+   # a re-pushed malicious tag cannot change what a deploy runs, and the
+   # EXPECT_COMMIT smoke stays the fail-closed backstop on top (THI-68).
+   app_tag=$(sed -n 's/^APP_IMAGE_TAG=//p' /opt/thingery/.env | tail -n 1)
+   export APP_IMAGE_TAG="${app_tag:-sha-$GIT_COMMIT}"
+   strict_digest=$(sed -n 's/^DEPLOY_STRICT_DIGEST=//p' /opt/thingery/.env | tail -n 1)
+   app_image="ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG}"
+   compose="docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml"
+   app_digest=$(printf '%s\n' "${SSH_ORIGINAL_COMMAND:-}" \
+     | sed -n 's/^[[:space:]]*export[[:space:]]\+APP_IMAGE_DIGEST=.\(sha256:[0-9a-f]\{64\}\).[[:space:]]*$/\1/p' \
+     | head -n 1)
+   digest_pinned=0
+   if [ -n "$app_digest" ] && [ -z "$app_tag" ]; then
+     echo "thingery-deploy: pinning app image to $app_digest (THI-3442)"
+     local_digest=$(docker image inspect "$app_image" --format '{{index .RepoDigests 0}}' 2>/dev/null || true)
+     if [ "$local_digest" = "ghcr.io/thingery/thingery-app@$app_digest" ]; then
+       echo "thingery-deploy: local $app_image already matches $app_digest, skipping pull (THI-3442)"
+       digest_pinned=1
+     elif docker pull "ghcr.io/thingery/thingery-app@$app_digest" \
+       && docker tag "ghcr.io/thingery/thingery-app@$app_digest" "$app_image"; then
+       echo "thingery-deploy: pulled by digest $app_digest, tagged $app_image (THI-3442)"
+       digest_pinned=1
+     else
+       if [ "$strict_digest" = "1" ]; then
+         echo "thingery-deploy: DEPLOY_STRICT_DIGEST=1 and digest pull failed for $app_digest - failing the deploy instead of falling through; running release untouched, clear the variable to restore the availability fallback (THI-3448)" >&2
+         exit 1
+       fi
+       echo "thingery-deploy: digest pull failed; falling back to the tag/on-box arms (THI-3442)" >&2
+     fi
+   fi
+   if [ "$digest_pinned" = 1 ]; then
+     $compose up -d
+   elif docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image is local, skipping pull (THI-3066)"
+     $compose up -d
+   elif $compose pull app && docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image pulled from ghcr (THI-3066)"
+     $compose up -d
+   else
+     echo "thingery-deploy: $app_image missing everywhere, falling back to on-box build (THI-3066)"
+     flock -w 900 "$build_lock" $compose up -d --build
+   fi
    # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
    # overlay; if it did, run the documented restore immediately, then fail the run.
    caddy_label=$(docker inspect thingery-caddy-1 \
@@ -673,6 +835,10 @@ Setup:
      exit 1
    fi
    docker image prune -f
+   # §6d count-based retention: keep the 7 newest sha- pins, delete older ones.
+   # Safe even before the post-deploy smoke: in-use images are exempt and the
+   # keep set always covers the running release plus rollback depth.
+   /usr/local/bin/thingery-web-image-retention.sh 7
    echo "thingery-deploy: done at $GIT_COMMIT"
    ```
 
@@ -685,6 +851,21 @@ Setup:
    signature between deploys, and since THI-2305 its first-occurrence alerts and
    recovery notices also POST to the ops alert webhook (runbook in the private
    platform repo) instead of landing in the log only.
+
+   **Build serialization semantics (THI-3067).** `flock -w 900` waits up to **15 minutes** for a
+   concurrent build (a manual engine run or another deploy's build) to finish, then proceeds with
+   a warm(er) cache; if the lock is still held after that, `flock` exits non-zero and the deploy
+   fails visibly — nothing half-built, no lock left held; retry with a `workflow_dispatch` (or
+   re-push). Deploys that don't build (everything except the `up -d --build` step) are never
+   serialized — container lifecycle never queues behind the lock, keeping the blast radius at
+   build-step timing only. The same lock file is used by the platform repo's web build engine
+   (`/usr/local/bin/thingery-build-web.sh`, docs/deploy-web.md "Build serialization" in the
+   private repo), which also degrades to `/dev/null` with a warning if the file is missing.
+   Rollback: revert the wrapper's lock lines (the `build_lock=` guard and the `flock -w 900`
+   invocation) — the §5 restore path above is unchanged; the tmpfiles conf can stay (it only
+   maintains an empty file). Verify serialization live: start a long build, fire a second deploy
+   — its Actions log shows it waiting on the lock and proceeding (or failing red after 15 min)
+   instead of two builds interleaving.
 
 3. **Operator machine: dedicated keypair** (never a personal key). The private key
    goes straight into the `production` environment secret and the local copy is
@@ -710,8 +891,8 @@ Setup:
 
 4. **VPS: install the public key with `restrict` + the forced command** — `restrict`
    disables PTY, agent/X11/port forwarding and user-rc; exec-channel only, which is
-   exactly what `appleboy/ssh-action` uses. Verified in prod: exec works and runs the
-   wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
+   exactly what the deploy session uses (the drone-ssh client, §5). Verified in prod:
+   exec works and runs the wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
 
    ```bash
    echo "restrict,command=\"/usr/local/bin/thingery-deploy.sh\" $(cat thingery_deploy.pub)" \
@@ -1489,6 +1670,67 @@ inherent — the reset only moves to already-published main history and the
 re-deploy is the standard wrapper steps (schema apply is idempotent; blast
 radius: db + app + Caddy exactly as any deploy).
 
+### 5.7 Seller payout automation: `SELLER_MANUAL_PAYOUTS` + `PAYOUT_*` env (THI-2294 §S4, SB-6)
+
+Everything in this section is inert unless `SELLER_MANUAL_PAYOUTS=true`.
+With the flag off, deployments keep byte-identical behavior: the sweep
+timer self-gates and returns without touching Stripe or the database (O5).
+
+**Environment variables** (read + boot-validated only when the flag is on;
+defaults in parentheses; dimensional violations per RA6):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SELLER_MANUAL_PAYOUTS` | unset | Master flag: manual payouts mode (endpoints, sweep, §S1 chase). Off = legacy Stripe-managed payouts. |
+| `PAYOUT_HOLDING_LIMIT_DAYS` | 90 | Stripe's holding period for the deployment's countries. Boot validation (F5) requires `AUTO < HOLDING − HOLD − BUFFER`. |
+| `PAYOUT_AUTO_TRANSFER_DAYS` | 75 | Sweep trigger: balance dwell anchor age (§S1) ≥ this → whole-balance payout, ignoring `PAYOUT_MANUAL_MIN_EUR`. |
+| `PAYOUT_LIMIT_WARN_DAYS` | 82 | Invariant arm (F6): balance stuck with no payout ≥ this → `holding_limit:{account}` operator alert, re-armed every 24h while the condition holds. |
+| `PAYOUT_BANK_CHANGE_HOLD_HOURS` | 72 | Pause after a seller bank-detail change (F4); the deferred payout runs at hold expiry (N3 immediate pass). |
+| `PAYOUT_REAUTH_WINDOW_MINUTES` | 15 | Step-up re-auth window after credential changes (SB-2). |
+| `PAYOUT_MANUAL_MIN_EUR` | 0 | Minimum for SELLER-INITIATED transfers only — **never** gates the automatic holding-limit transfer (owner decision 2026-12-01). RA6-validated in its own unit. |
+| `PAYOUT_SETTLE_BUFFER_DAYS` | 2 | Boot-validation buffer: room for money to settle between auto-transfer day and the hard limit. |
+| `PAYOUT_ESCALATION_DAYS` | 7 | N3 ladder arm: `HOLDING − anchor age ≤ this` → `deadline_risk` alert (daily re-arm); T−72h → ops escalation + second seller email; T−24h → RA5 rule. |
+
+**F5 fail-closed:** if any boot predicate fails (bad dimensionality, `AUTO`
+not strictly below `HOLDING − HOLD − BUFFER`, country/period mismatch with
+`SELLER_COUNTRY_ALLOWLIST`), the config logs the violations at boot and
+`payout.sweepEnabled=false` keeps the whole sweep off. Never loosen a limit
+to make the sweep run — fix the values.
+
+**Sweep mechanics (SB-6):** daily in-process pass, oldest dwell anchor
+first, 200 accounts per run; the remainder waits for the next run (a
+persistent backlog alerts daily — `balance_sweep_backlog`). The sweep
+sends the seller's whole available balance to their bank automatically;
+failed payouts alert via the existing `payout.failed` handler and retry
+on the next daily run. `payout.paid` notifies the seller that the bank
+transfer completed (at-most-once per payout). Both webhook events arrive
+on the Connect-scoped endpoint already configured in §5.3.
+
+**RA5 operational contract (T−72h → T−24h):** when the ladder escalates
+(`deadline_escalation`, <72h to the holding limit during an active bank
+change), verify the pending bank change out-of-band with the seller. If
+the verification fails, is contradicted, or the seller/support reports an
+unauthorized change, set a fraud indicator on the connected account
+BEFORE the deadline: `metadata.payout_fraud_hold = "1"` on the
+connected account (Stripe dashboard or API). At T−24h the sweep then
+**withholds** — the payout is held 7 more days past the Stripe period
+(extended on every withholding run) with a `deadline_withhold` audit
+alert; engage Stripe support about the bank change. Money stays on the
+seller's balance and is recoverable. Clearing the flag (and letting the
+hold lapse) resumes automatic payouts — recovery is automatic, never a
+silent drop. With **no** fraud indicator at T−24h the sweep applies the
+documented override: the payout is released despite the hold, paid to
+the credential-auth verified bank on file, audited in `holding_override`
+(actor, reason, ladder alert ids). Ops never judges inside the 24h
+window — the flag set during the 72h verification is the only input.
+
+**Runbook check:** `docker logs thingery-app 2>&1 | grep balance-sweep`
+shows one `run complete` line per day with per-account classifications
+(`paid`, `bank_change_hold`, `warned`, `no_bank`,
+`requirements_past_due`, `nothing_to_transfer`, ladder tiers). Missing
+daily lines for a flag-on deployment means the timer died with the
+process — redeploy (the boot run self-heals).
+
 ## 6. LLM guard: provider balance/failure detection
 
 If the LLM provider account balance hits zero, chat fails SILENTLY without a
@@ -1637,19 +1879,21 @@ summary block + `metrics/week-*.json`), and for a previous full week
 stops; existing snapshots stay. Read-only like §6b: journal + DB reads, writes
 under `metrics/` only; no app/db/caddy service is touched.
 
-## 6c. Weekly docker builder prune
+## 6c. Daily docker builder prune
 
 Every image build (deploys rebuild the app image — §5) leaves daemon-global
 build cache behind, and it grows without bound: on a small VPS it can quietly
-eat gigabytes between `df -h` checks (§8). Bound it with a weekly prune of
-**build cache only**:
+eat gigabytes between `df -h` checks (§8). Bound it with a daily prune of
+**build cache only** (at several deploys a day the cache refills within a
+week; scale the cadence down to weekly `47 4 * * 0` if you deploy rarely):
 
 ```bash
 sudo tee /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
-# weekly build-cache prune (Sunday 04:47 UTC). docker builder prune touches
-# ONLY build-cache records — never images, containers, or volumes — and is a
-# no-op (Total: 0B, exit 0) when there is nothing to reclaim.
-47 4 * * 0 deploy docker builder prune -f >> /var/log/thingery-docker-prune.log 2>&1
+# daily build-cache prune (04:47 UTC). `builder prune -af` touches ONLY
+# build-cache records — never images, containers, or volumes — and is a
+# no-op (Total: 0B, exit 0) when there is nothing to reclaim. 04:47 sits
+# outside deploy windows; don't run -a while a build is in progress.
+47 4 * * * deploy docker builder prune -af >> /var/log/thingery-docker-prune.log 2>&1
 CRON
 sudo chmod 644 /etc/cron.d/thingery-docker-prune
 sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/log/thingery-docker-prune.log
@@ -1658,25 +1902,150 @@ sudo touch /var/log/thingery-docker-prune.log && sudo chown deploy:deploy /var/l
 (`deploy` is in the `docker` group — same posture as §6b. The build cache is
 daemon-global, so any docker-group user can prune it; no root needed.)
 
+Why `-af` and not plain `-f`: without `-a`, `docker builder prune` only removes
+**dangling** cache records, and with BuildKit effectively nothing dangles —
+the daemon keeps every record reachable until it is explicitly pruned as
+unused. The dangling-only pass lists the cache it found (`Total: 4.1GB`) but
+reclaims `0B`, run after run — observed daily against 4.675GB of reclaimable
+cache (ACTIVE=0, no builds running) before a single `builder prune -af` on the
+same box freed 4.6GB. `-a` means "all unused cache"; it still has exactly one
+target class: build-cache records. Named/tagged images, running containers, and
+volumes are untouched, so rollbacks and data survive every run.
+
 Why `docker builder prune` and not `docker system prune`: the latter also
 removes stopped containers, unused networks, and dangling images — including
 the previous release image you keep for rollback — and its `--volumes` variant
-goes further still. `builder prune` has exactly one target: build-cache
-records. Named/tagged images, running containers, and volumes are untouched, so
-rollbacks and data survive every run.
+goes further still.
 
 **Verify / drill** (any time; a manual run is safe and idempotent):
 
 ```bash
-docker builder df          # cache size before
-docker builder prune -f    # run 1: per-record lines + Total reclaimed
-docker builder prune -f    # run 2, immediately: Total: 0B, exit 0 — idempotent
+docker system df          # Build Cache row: SIZE / RECLAIMABLE before
+# (there is no `docker builder df`; buildx never grew one — use system df)
+docker builder prune -af   # run 1: per-record lines + Total reclaimed space
+docker builder prune -af   # run 2, immediately: Total: 0B, exit 0 — idempotent
 docker volume ls && docker images   # unchanged by the runs above
 df -h /                    # Avail grew by ~the reclaimed size
 ```
 
+A reclaim that reports a large `Total:` but `Total reclaimed space: 0B` is the
+dangling-only trap — if you ever see it, your prune lost its `-a`.
+
 **Rollback:** `sudo rm /etc/cron.d/thingery-docker-prune` — the prune stops and
 the next rebuild starts filling the cache again; nothing else depends on it.
+(If you also installed §6d, remove its lines/script separately — §6d lives in
+the same cron file plus its own script.)
+
+## 6d. Web image retention: count-based, rate-proof
+
+Every web deploy leaves the previous release image on the box for rollback.
+§5's `docker image prune -f` never touches it — a tagged previous release is
+not dangling — so the pins accumulate. The tempting fix, an age-based prune of
+unused images, keeps a rolling window:
+
+```bash
+docker image prune -a --filter "until=168h" -f   # keep unused images younger than 7d
+```
+
+A 7-day window is rate-proof in deploy **count** but not in deploy **rate**:
+its ceiling is deploys-per-day × image-size × window-days, so it silently
+re-breaks at the next deploy-rate increase. Observed on the flagship box:
+at the normal 2–4 deploys/day of a ~413MB image the window held ~6–11GB at
+steady state; during a burst of **9 distinct sha-pinned web images in 29h** it
+held ~3.7GB of unused pins on top of steady state and helped drive the disk to
+82% (3.5G free) — the same incident class that motivated §6c. Count-based
+retention bounds the ceiling regardless of rate:
+
+- the running deployed image (never deletable — in-use images are exempt from
+  every `docker image prune`),
+- the immediately-replaced image (the pin you would roll back to first),
+- the 5 newest sha-pinned web images,
+
+implemented as "**keep the 7 newest** `ghcr.io/thingery/platform-web:sha-*`
+images, delete older sha- pins" (the running image is always among the newest;
+the in-use exemption is a second, independent guard). Ceiling: 7 × 413MB plus
+the `:main` tag ≈ **3.3GB whatever the deploy rate**. The age filter above
+stays as a **backstop** for images the count-guard does not name (old app
+images etc.) — it just can no longer grow the web-pin set without bound.
+
+### Install (on the VPS, one-time)
+
+```bash
+sudo tee /usr/local/bin/thingery-web-image-retention.sh >/dev/null <<'SCRIPT'
+#!/bin/sh
+# thingery-web-image-retention.sh — count-based retention for sha-pinned web
+# images (docs/deploy-vps.md §6d). Keeps the KEEP_N newest sha- pins of the web
+# repo; older pins are removed. Containers (running or stopped) referencing an
+# image win: the in-use check runs even in apply mode. REPORT_ONLY=1 prints the
+# plan and deletes nothing. Re-running after an apply is a no-op (idempotent).
+set -eu
+KEEP_N="${1:-7}"
+REPO='ghcr.io/thingery/platform-web'
+DRY="${REPORT_ONLY:-0}"
+
+# newest-first list of sha-pinned images (CreatedAt sorts lexically; all rows
+# share the daemon's format). grep exits 1 on no match — keep that survivable.
+pins=$(docker images --format '{{.CreatedAt}}|{{.Repository}}:{{.Tag}}' "$REPO" \
+  | grep -E '\|'"$REPO"':sha-[0-9a-f]{40}$' | sort -r | cut -d'|' -f2 || true)
+if [ -z "$pins" ]; then echo "retention: no sha- pins; nothing to do"; exit 0; fi
+
+n_total=$(printf '%s\n' "$pins" | wc -l)
+if [ "$n_total" -le "$KEEP_N" ]; then
+  echo "retention: $n_total pins <= keep $KEEP_N; nothing to do"; exit 0
+fi
+
+echo "retention: $n_total pins, keep $KEEP_N, deleting oldest $((n_total - KEEP_N))"
+printf '%s\n' "$pins" | sed -n "$((KEEP_N + 1)),\$p" | while IFS= read -r img; do
+  if [ "$DRY" = "1" ]; then echo "retention: would rmi $img"; continue; fi
+  if docker ps -a --filter "ancestor=$img" --format '{{.ID}}' | grep -q .; then
+    echo "retention: SKIP in-use $img"; continue
+  fi
+  echo "retention: rmi $img"
+  docker rmi "$img" >/dev/null
+done
+SCRIPT
+sudo chown root:root /usr/local/bin/thingery-web-image-retention.sh
+sudo chmod 0755 /usr/local/bin/thingery-web-image-retention.sh
+```
+
+Wire it into the §6c cron file — **append** with `tee -a`; re-running §6c's
+full-file `tee` afterwards would drop this line:
+
+```bash
+sudo tee -a /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
+# count-based web image retention (§6d): keep the 7 newest sha- pins
+# (~3.3GB ceiling), delete older pins. The until=168h line above stays
+# as the backstop for images this guard does not name.
+37 5 * * * deploy /usr/local/bin/thingery-web-image-retention.sh 7 >> /var/log/thingery-docker-prune.log 2>&1
+CRON
+```
+
+**Post-deploy invocation (the burst fix):** a daily cron lets a deploy burst
+grow the pin set between runs — the 82% spike was 9 deploys in one day. Run
+the script right after the deploy completes (§5/§5.0 wrapper, next to
+`docker image prune -f`); peak web-image disk is then bounded at ceiling + 1
+in-flight image. It is safe even if the new release later fails its smoke:
+in-use images are exempt and the keep set covers rollback depth.
+
+### Verify / drill (any time; dry-run first)
+
+```bash
+REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # plan: would-rmi lines
+df -h / && docker system df                                     # before
+/usr/local/bin/thingery-web-image-retention.sh 7                # apply
+docker images ghcr.io/thingery/platform-web --format '{{.Repository}}:{{.Tag}}' | wc -l
+REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # "nothing to do" — idempotent
+docker ps --format '{{.Names}} {{.Image}}'                      # running set unchanged
+```
+
+The in-use check and the newest-first ordering make the apply safe to re-run at
+any time; a container exited but still referencing a pin (e.g. a staging stack)
+skips instead of deleting.
+
+**Rollback:** remove the cron line (`sudo sed -i '/thingery-web-image-retention/d' /etc/cron.d/thingery-docker-prune`)
+and the §5.0 wrapper line; the script without wiring is inert. Deleted pins are
+recoverable by re-pull from the registry (while the registry retains them —
+keep registry retention ≥ local keep depth) or rebuild from the git SHA.
 
 ## 7. Logs: Caddy access log + container output
 
@@ -1732,4 +2101,5 @@ method, path, status, and User-Agent as one JSON line.
 - Watch disk: `df -h` — item images are blobs stored in the app container's
   `/app/uploads` (nightly backup in section 4), so disk grows with uploads;
   the DB itself stays small. Build cache grows with every rebuild too — bound
-  it with the weekly prune cron (§6c).
+  it with the daily prune cron (§6c). Sha-pinned rollback images grow with
+  every deploy — bound them with the count-based retention (§6d).

@@ -71,12 +71,12 @@ const itemRow = (overrides: Partial<ItemRow> = {}): ItemRow => ({
 });
 
 /** Routes pool.query by statement; `tier: null` models a missing/non-owned row. */
-function fakePool(tier: string | null = "parcel") {
+function fakePool(tier: string | null = "parcel", storedShippingCents = 0) {
   const queries: { text: string; params: unknown[] }[] = [];
   vi.spyOn(pool, "query").mockImplementation((async (text: string, params: unknown[] = []) => {
     queries.push({ text, params });
     if (text.includes("COUNT(*) FILTER")) return { rows: [{ creates_24h: "0", active: "0" }] };
-    if (text.startsWith("SELECT shipping_tier")) return { rows: tier ? [{ shipping_tier: tier }] : [] };
+    if (text.startsWith("SELECT shipping_tier")) return { rows: tier ? [{ shipping_tier: tier, shipping_price_cents: storedShippingCents }] : [] };
     if (text.includes("FROM categories")) return { rows: [{ name: "other", description: "", attribute_definitions: [] }] };
     if (text.includes("FROM wanted_items")) {
       return { rows: [{ id: "w1", buyer_id: "buyer-1", status: "active", expires_at: new Date(Date.now() + 3_600_000) }] };
@@ -180,6 +180,76 @@ describe("updateItem shipping_price_cents", () => {
   it("a missing or non-owned listing stays not-found, with no pickup error to leak its tier", async () => {
     fakePool(null);
     await expect(updateItem("item-1", "seller-1", { shipping_price_cents: 500 })).resolves.toBeNull();
+  });
+});
+
+describe("updateItem location and shipping details", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("writes location, tier, weight and dimensions through parameters", async () => {
+    const queries = fakePool("unknown");
+    await updateItem("item-1", "seller-1", {
+      location: "Lisboa, PT",
+      shipping_tier: "parcel",
+      weight_grams: 1000,
+      dimensions_mm: "380x300x180",
+    });
+    const [update] = writes(queries);
+    expect(update.text).toMatch(/shipping_tier = \$1, location = \$2, weight_grams = \$3, dimensions_mm = \$4/);
+    expect(queries.at(-1)?.params.slice(0, 4)).toEqual(["parcel", "Lisboa, PT", 1000, "380x300x180"]);
+  });
+
+  it("refuses to switch to pickup-only while a shipping charge is stored", async () => {
+    const queries = fakePool("parcel", 500);
+    await expect(updateItem("item-1", "seller-1", { shipping_tier: "local" })).rejects.toBeInstanceOf(ShippingPriceError);
+    expect(writes(queries)).toHaveLength(0);
+  });
+
+  it("allows the switch to pickup-only when the charge is cleared in the same update", async () => {
+    fakePool("parcel", 500);
+    await expect(updateItem("item-1", "seller-1", { shipping_tier: "local", shipping_price_cents: 0 })).resolves.toBeTruthy();
+  });
+
+  it("a missing or non-owned listing stays not-found when only the tier changes", async () => {
+    fakePool(null);
+    await expect(updateItem("item-1", "seller-1", { shipping_tier: "parcel" })).resolves.toBeNull();
+  });
+});
+
+describe("update_listing tool details", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const seller = { id: "seller-1", display_name: "Fede" };
+
+  it("accepts the new fields and rejects an unknown tier", async () => {
+    fakePool("unknown");
+    const tools = toolsFor(seller);
+    const id = "00000000-0000-4000-8000-000000000001";
+    const ok = await callTool(tools, "update_listing", { id, location: "Lisboa, PT", shipping_tier: "parcel" });
+    expect(ok.isError).toBe(false);
+    expect(() => z.object(tools.get("update_listing")!.schema).parse({ id, shipping_tier: "drone" })).toThrow();
+  });
+
+  it("names what an active listing still lacks, and stays silent once complete", async () => {
+    fakePool("unknown");
+    const base = vi.mocked(pool.query).getMockImplementation()!;
+    const stored = { current: itemRow({ shipping_tier: "unknown", location: null }) };
+    vi.spyOn(pool, "query").mockImplementation((async (text: string, params: unknown[] = []) =>
+      text.startsWith("UPDATE items") ? { rows: [stored.current] } : base(text, params)) as never);
+    const tools = toolsFor(seller);
+    const id = "00000000-0000-4000-8000-000000000001";
+    const incomplete = await callTool(tools, "update_listing", { id, title: "Oak desk" });
+    expect(incomplete.body.missing_details).toEqual(["shipping_tier", "location"]);
+    expect(incomplete.body.details_note).toMatch(/Ask the seller/);
+    stored.current = itemRow({ shipping_tier: "parcel", location: "Lisboa, PT" });
+    const complete = await callTool(tools, "update_listing", { id, title: "Oak desk" });
+    expect(complete.body.missing_details).toBeUndefined();
   });
 });
 
@@ -554,7 +624,8 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
       checkout: { sessions: { create: async (p: Stripe.Checkout.SessionCreateParams) => { session = p; return { id: "cs_ship", url: "https://pay.test/ship" }; } } },
       paymentIntents: {
         retrieve: async () => ({
-          latest_charge: { id: "ch_1", status: "succeeded", amount: 12700, currency: "eur", balance_transaction: { amount: 12700, currency: "eur", fee: 216 } },
+          // The mint now presents item + shipping + stored fee (2% × 12700 + 40 = 294).
+          latest_charge: { id: "ch_1", status: "succeeded", amount: 12994, currency: "eur", balance_transaction: { amount: 12994, currency: "eur", fee: 216 } },
         }),
       },
       transfers: { create: async (p: { amount: number }) => { transferred = p.amount; return { id: "tr_ship" }; } },
@@ -565,8 +636,8 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
     const item = await list();
     const ordered = await callTool(buyerTools, "create_order", { item_id: item.id, shipping_address: address });
     expect(ordered.body.payment_url).toBe("https://pay.test/ship");
-    expect(ordered.body.order).toMatchObject({ payment_mode: "stripe", shipping_price_cents: 700, total_price_cents: 12700 });
-    expect(session!.line_items!.map((line) => line.price_data!.unit_amount)).toEqual([12000, 700]);
+    expect(ordered.body.order).toMatchObject({ payment_mode: "stripe", shipping_price_cents: 700, buyer_protection_fee_cents: 294, total_price_cents: 12994 });
+    expect(session!.line_items!.map((line) => line.price_data!.unit_amount)).toEqual([12000, 700, 294]);
 
     // The seller raises shipping after the buyer ordered: money still follows the snapshot.
     await callTool(sellerTools, "update_listing", { id: item.id, shipping_price_cents: 1500 });
@@ -576,10 +647,10 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
 
     const snapshot = (await db.query("SELECT * FROM orders WHERE id = $1", [orderId])).rows[0];
     await createTransferForOrder(snapshot, "acct_x", client);
-    expect(transferred).toBe(12700); // full gross — the platform covers the fee (THI-2130)
+    expect(transferred).toBe(12700); // full gross — R1: the fee never touches seller net (THI-2130)
 
     await cancelOrder(orderId, buyerId, "changed mind");
-    expect(refunded).toBe(12700);
+    expect(refunded).toBe(12994); // full charge back — fee line included
   });
 
   it("B1 regression (THI-1013): free item + bought label — cancel settles the zero remainder without a Stripe refund", async () => {
@@ -606,12 +677,16 @@ describe.skipIf(!available)("shipping price through the order flow (DB)", () => 
     // Free listing in the quote-mode shape: price 0, flat shipping stored 0 —
     // the buyer's charge is the label line only (snapshot the label purchase
     // onto the row below, as the §5 flow leaves it after buying the label).
+    // The row keeps buyer_protection_fee_cents = 0 (explicit here): post-D3 a
+    // minted zero-base order would carry the €0.40 floor, so the zero-
+    // remainder branch this regression guards is exactly the pre-fee
+    // population — label line == whole charge → remainder 0 → no refund call.
     const item = await list({ price_cents: 0, shipping_price_cents: 0 });
     const ordered = await callTool(buyerTools, "create_order", { item_id: item.id, shipping_address: address });
     expect(ordered.body.order).toMatchObject({ payment_mode: "stripe" });
     const orderId = ordered.body.order.id as string;
     await db.query(
-      `UPDATE orders SET status = 'sold', payment_intent_id = 'pi_b1', status_changed_at = now(),
+      `UPDATE orders SET status = 'sold', payment_intent_id = 'pi_b1', status_changed_at = now(), buyer_protection_fee_cents = 0,
          label_quote = '{"amount_cents":733}', label_purchase = '{"shipment_id":"shp_1"}' WHERE id = $1`,
       [orderId],
     );

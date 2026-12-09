@@ -221,7 +221,7 @@ FROM (
    NULL::text, '{}'::text[]),
   ('kids', 'Baby and kids: gear, clothing, toys (leaf unspecified)', '[]',
    NULL::text, '{}'::text[]),
-  ('electronics', 'Consumer electronics (misc; see phones, computers, cameras, games, pc-components, networking, nas)',
+  ('electronics', 'Consumer electronics (misc; see phones, computers, cameras, games, pc-components, networking, nas, camera-lenses, camera-accessories)',
    '[{"key":"model","type":"string","description":"Model name/number"},
      {"key":"warranty_months","type":"number"}]',
    NULL::text, '{}'::text[]),
@@ -299,9 +299,16 @@ FROM (
      {"key":"form_factor","type":"string","enum":["tower","desktop","sff","all_in_one","rack","laptop","other"]},
      {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount chassis"}]',
    'electronics', '{"laptop"}'::text[]),
-  ('cameras', 'Cameras, lenses, drones',
+  ('cameras', 'Camera bodies (lenses → camera-lenses, accessories → camera-accessories)',
    '[{"key":"model","type":"string"},
-     {"key":"shutter_count","type":"number"}]',
+     {"key":"shutter_count","type":"number"},
+     {"key":"type","type":"string","enum":["dslr","mirrorless","compact","film","instant","action","drone","other"]},
+     {"key":"sensor_format","type":"string","enum":["full_frame","aps_c","micro_four_thirds","1_inch","medium_format","other"]},
+     {"key":"lens_mount","type":"string","description":"body mount, e.g. Canon RF, Sony E, Nikon Z, MFT"},
+     {"key":"megapixels","type":"number"},
+     {"key":"video_max_res","type":"string","enum":["720p","1080p","4k","6k","8k","other"]},
+     {"key":"ibis","type":"boolean","description":"in-body image stabilization"},
+     {"key":"weather_sealed","type":"boolean"}]',
    'electronics', '{}'::text[]),
   ('games', 'Video games and consoles (tabletop → board-games)',
    '[{"key":"platform","type":"string","enum":["nintendo_switch","ps4","ps5","xbox_one","xbox_series","pc","other"],"required":true}]',
@@ -334,6 +341,22 @@ FROM (
      {"key":"cpu_model","type":"string","description":"internal CPU, e.g. Ryzen V1500B"},
      {"key":"rack_units","type":"number","description":"rack units (U) for rack-mount NAS"}]',
    'electronics', '{"storage-server","network-storage","diskstation"}'::text[]),
+  ('camera-lenses', 'Interchangeable lenses for camera bodies: primes and zooms',
+   '[{"key":"lens_mount","type":"string","required":true,"description":"e.g. Canon EF, Sony E, Nikon F, MFT"},
+     {"key":"focal_length_mm","type":"string","description":"focal length or range, e.g. 50, 24-70"},
+     {"key":"max_aperture","type":"string","description":"e.g. f/1.8, f/2.8-4"},
+     {"key":"zoom","type":"boolean"},
+     {"key":"image_stabilization","type":"boolean"},
+     {"key":"filter_thread_mm","type":"number"},
+     {"key":"series","type":"string","description":"e.g. Canon L, Sony G Master, Sigma Art"}]',
+   'electronics', '{"lens","lenses"}'::text[]),
+  ('camera-accessories', 'Camera gear accessories: flashes, tripods, filters, bags',
+   '[{"key":"type","type":"string","enum":["flash","tripod","filter","battery","grip","strap","bag","memory_card","light","remote","cable","cleaning","other"],"required":true},
+     {"key":"compatible_mount","type":"string","description":"mount the accessory fits, e.g. Sony E"},
+     {"key":"filter_size_mm","type":"number"},
+     {"key":"capacity_mah","type":"number","description":"battery capacity"},
+     {"key":"load_kg","type":"number","description":"tripod max load"}]',
+   'electronics', '{"tripod","speedlight","camera-bag"}'::text[]),
   -- home leaves
   ('tools', 'DIY, power tools, garden',
    '[{"key":"type","type":"string","enum":["power","hand","garden","other"]}]',
@@ -512,6 +535,16 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address_shared_at TIMESTAMP
 -- unchanged. bought_at (ISO UTC) is the A2 daily-budget aggregation key.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS label_purchase JSONB;
 -- {shipment_id, rate_id, carrier, service, cost_cents, currency, bought_at}
+-- D3 buyer-protection fee (spec docs/specs/buyer-protection-fee.md): the single extra line charged to
+-- buyers on card-native Stripe orders — round_to_cent(2% × (item + shipping))
+-- + €0.40, computed ONCE in src/fees.ts (the only place the constants live)
+-- and stored at order creation. 0 = no fee line: off_platform orders, and
+-- every order minted before the fee shipped (their real charges carry no fee
+-- line, so webhook amount checks and refunds stay exact). Downstream code
+-- reads the STORED value, never a recompute — an order's charge composition
+-- is frozen at mint time even if the constants later change.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_protection_fee_cents INTEGER NOT NULL DEFAULT 0
+  CHECK (buyer_protection_fee_cents >= 0);
 -- Order-time address verification (docs/specs/order-address-verification.md):
 -- the advisory EasyPost delivery-check outcome, stored once at creation (the
 -- createOrder INSERT) and never transition-set. NULL = not_checked: every
@@ -624,20 +657,29 @@ ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_onboarded_at TIMESTAMPTZ;  -
 -- reads it fail-closed (NULL ⇒ not allowed when an allowlist is set).
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS stripe_account_country CHAR(2);
 
--- THI-2294 seller-balance payout-security columns (additive, nullable, no
--- backfill — expand-safe). SB-3 carries them so its endpoints can read both:
+-- Seller-balance security (THI-2294 seller-balance payout-security columns):
+-- additive nullable columns — expand-safe, no backfill, no defaults (O5).
+-- SB-3 carries the first two so its endpoints can read both; SB-2 (spec rev 6)
+-- adds prev_email and starts WRITING the hold:
 -- • last_credential_auth_at (RA1): the time of the last ACTUAL password
 --   verification, written only by the credential-verification path in
 --   src/auth.ts (never on token validation or cookie refresh). Read by the
---   account-session mint gate (§S2): fresh credential auth unlocks the
---   bank-editing component set. NULL ⇒ stale ⇒ reauth_required (fail closed
---   against a stolen long-lived stateless cookie — RA1).
--- • payout_hold_until (O4): 72-hour payout hold after a bank-detail mutation.
---   Written (idempotently, RA4) by SB-2's account.updated bank-diff path;
---   read by the whole-balance endpoint and the sweep. NULL ⇒ no active hold
---   (correct until SB-2's bank-change detection starts writing it).
+--   SB-3 account-session mint gate (§S2): fresh credential auth unlocks the
+--   bank-editing component set; it also arms SB-2's email-change step-up
+--   clock. NULL ⇒ stale ⇒ reauth_required (fail closed against a stolen
+--   long-lived stateless cookie — RA1).
+-- • payout_hold_until (O4/F4): 72h payout pause after a bank add/replace.
+--   Written only inside SB-2's account.updated bank-diff event transaction
+--   (src/notify/seller-security.ts), idempotently — webhook redelivery
+--   (deduped) and failed attempts (rolled back) can never extend a running
+--   hold (RA4). Read by the SB-3 whole-balance endpoint and the sweep;
+--   SB-2's payout path honors it too. NULL ⇒ no active hold.
+-- • prev_email (N4): the previous sign-in address, kept when a
+--   platform-account email change goes through SB-2's RA1 step-up path;
+--   security notices go to BOTH addresses.
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS last_credential_auth_at TIMESTAMPTZ;
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS payout_hold_until TIMESTAMPTZ;
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS prev_email TEXT;
 
 -- Seller upload quota (THI-110 / docs/security.md §6 H3): per-seller daily
 -- count + byte caps for item-image uploads. The upload path upsert-increments
@@ -846,6 +888,19 @@ CREATE INDEX IF NOT EXISTS order_messages_order_created_idx
 -- Per-account abuse review / retention sweeps scan by sender.
 CREATE INDEX IF NOT EXISTS order_messages_sender_created_idx
   ON order_messages (sender_id, created_at);
+
+-- Per-party read position for one order's message thread: the newest
+-- message the reader has listed (spec docs/specs/order-reads-and-party-names.md).
+-- PK (order_id, reader_account_id): one position per reader per order;
+-- written only by a party-scoped list, read back only for the viewer —
+-- never exposed to the counterparty (no read receipts).
+CREATE TABLE IF NOT EXISTS order_reads (
+  order_id             UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  reader_account_id    UUID NOT NULL REFERENCES sellers(id) ON DELETE CASCADE,
+  last_read_message_id UUID NOT NULL REFERENCES order_messages(id) ON DELETE CASCADE,
+  last_read_at         TIMESTAMPTZ NOT NULL DEFAULT now(),  -- when the marker last advanced
+  PRIMARY KEY (order_id, reader_account_id)
+);
 
 -- ---------------------------------------------------------------------------
 -- THI-760 plan Phase 1 / THI-763 (board-approved plan revision aad0e354):
@@ -1128,3 +1183,180 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS chat_messages_seller_id_idx
   ON chat_messages (seller_id, id DESC);
+
+-- Inventory sync & auto-delist engine (THI-3122 spec §4; rollout PR 1 — dark:
+-- nothing reads or writes these tables until the engine PRs land behind
+-- SYNC_ENABLED=false and ops onboards the first shop). Expand-only: `items` is
+-- never ALTERed — availability is a side table with its own fail-closed state
+-- machine (live → verify → delisted → relisted), so the marketplace `status`
+-- enum and every MCP payload shape stay untouched. All guards are local-column
+-- and FK-consistent (the THI-3146 defect class — CHECKs contradicting FK
+-- reality — is regression-tested in tests/availability-schema.test.ts).
+
+-- Per-item availability state. Signal reasons: out_of_stock | qty_zero
+-- (tier 1), deleted_feed | sitemap_missing (tier 2), http_404 | http_410 |
+-- sold_out_marker | schema_oos (tier 3). One SIGNAL hides the item from all
+-- public/agent reads (verify); a second signal or the 72 h staleness TTL
+-- (verify_since) makes it delisted; an OK or reappearance relists. Rows only
+-- exist after the first check — no row means "never synced", not hidden.
+-- ERRORs (network/5xx/robots/blocked) never touch this table: a shop outage
+-- must not mass-delist a catalog (SIGNAL vs ERROR split, spec §3.1).
+CREATE TABLE IF NOT EXISTS item_availability (
+  item_id         UUID PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  status          TEXT NOT NULL DEFAULT 'live'
+                  CHECK (status IN ('live','verify','delisted')),
+  last_checked_at TIMESTAMPTZ,
+  verify_since    TIMESTAMPTZ,
+  signal_count    INT  NOT NULL DEFAULT 0 CHECK (signal_count BETWEEN 0 AND 2),
+  last_signal     TEXT CHECK (last_signal IN ('out_of_stock','qty_zero','deleted_feed',
+                    'sitemap_missing','http_404','http_410','sold_out_marker','schema_oos')),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Explicit state machine; illegal transitions are unrepresentable.
+  CHECK (status <> 'verify' OR verify_since IS NOT NULL),
+  CHECK (status <> 'verify' OR signal_count >= 1),
+  CHECK (status = 'live' OR signal_count >= 1),
+  CHECK (status <> 'delisted' OR signal_count = 2 OR last_signal IS NOT NULL), -- TTL path keeps its one signal
+  CHECK (signal_count = 0 OR last_signal IS NOT NULL)
+);
+-- TTL sweep scan: verify rows past their staleness deadline (spec §3.3 tick 1).
+CREATE INDEX IF NOT EXISTS item_availability_verify_ttl_idx
+  ON item_availability (verify_since) WHERE status = 'verify';
+
+-- Per-shop sync runtime state (due-queue + health). The tier/cadence/URL
+-- *config* stays in sellers.profile.shop.sync (JSONB, ops-written at
+-- onboarding — never seller-writable); this table is engine-owned scheduling
+-- state plus the config snapshot the health endpoint reads. jitter_bps is the
+-- per-shop stable ±20 % cadence offset drawn at row creation (randomized
+-- offsets without per-run clumping, spec §3.3). 'suspended' after
+-- SYNC_SUSPEND_AFTER_ERRORS consecutive errored runs (health-visible, no item
+-- state change); 'disabled' is ops' off switch.
+CREATE TABLE IF NOT EXISTS shop_sync_state (
+  seller_id          UUID PRIMARY KEY REFERENCES sellers(id) ON DELETE CASCADE,
+  tier               INT NOT NULL CHECK (tier IN (1,2,3)),
+  cadence_minutes    INT NOT NULL CHECK (cadence_minutes BETWEEN 30 AND 1440),
+  jitter_bps         INT NOT NULL DEFAULT 0 CHECK (jitter_bps BETWEEN -2000 AND 2000),
+  next_check_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  status             TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active','suspended','disabled')),
+  consecutive_errors INT NOT NULL DEFAULT 0,
+  last_success_at    TIMESTAMPTZ,
+  last_run_at        TIMESTAMPTZ,
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS shop_sync_state_due_idx
+  ON shop_sync_state (next_check_at) WHERE status = 'active';
+
+-- One row per shop run: the SLA + run-history record (per-shop ≤6 h tier 1 /
+-- ≤24 h tiers 2–3 targets; GET /api/admin/sync/health and the P2 report read
+-- these). outcome stays NULL while a run is in flight. details is fixed-shape
+-- engine bookkeeping (counts, truncated fetch outcomes) capped at 4 KB — never
+-- request data, never credential-bearing URLs (redacted at the source).
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seller_id     UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  tier          INT CHECK (tier IN (1,2,3)),
+  trigger       TEXT NOT NULL CHECK (trigger IN ('scheduled','click_404','manual')),
+  started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at   TIMESTAMPTZ,
+  outcome       TEXT CHECK (outcome IN ('ok','partial','error')),  -- NULL while running
+  items_checked INT NOT NULL DEFAULT 0,
+  signals       INT NOT NULL DEFAULT 0,
+  transitions   INT NOT NULL DEFAULT 0,
+  errors        INT NOT NULL DEFAULT 0,
+  details       JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS sync_runs_seller_started_idx
+  ON sync_runs (seller_id, started_at DESC);
+
+-- Transition audit log ("all transitions logged", spec done-when): one row per
+-- real transition (from ≠ to; OK no-ops and ERRORs are not transitions). The
+-- CHECKs encode the machine: delist must pass through verify (one signal hides,
+-- a second confirms), delisted can only return to live via reappearance or the
+-- admin manual_reset rollback, and reappearance/ttl/manual_reset cannot mint a
+-- verify row. ON DELETE SET NULL keeps history readable after an item, shop or
+-- run row is deleted (audit outlives the referenced row).
+CREATE TABLE IF NOT EXISTS availability_events (
+  id            BIGSERIAL PRIMARY KEY,
+  item_id       UUID REFERENCES items(id) ON DELETE SET NULL,
+  seller_id     UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  run_id        UUID REFERENCES sync_runs(id) ON DELETE SET NULL,
+  from_status   TEXT NOT NULL CHECK (from_status IN ('live','verify','delisted')),
+  to_status     TEXT NOT NULL CHECK (to_status IN ('live','verify','delisted')),
+  reason        TEXT NOT NULL CHECK (reason IN ('out_of_stock','qty_zero','deleted_feed',
+                  'sitemap_missing','http_404','http_410','sold_out_marker','schema_oos',
+                  'ttl_expired','reappearance','manual_reset')),
+  signal_detail JSONB NOT NULL DEFAULT '{}'::jsonb,  -- fixed shape (http status, feed name), ≤1 KB
+  ts            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (from_status <> to_status),
+  CHECK (to_status <> 'live'    OR reason IN ('reappearance','manual_reset')),
+  CHECK (to_status <> 'verify'  OR reason NOT IN ('reappearance','ttl_expired','manual_reset')),
+  CHECK (to_status <> 'delisted' OR reason <> 'reappearance'),
+  CHECK (from_status <> 'live' OR to_status <> 'delisted')  -- delist must pass through verify
+);
+CREATE INDEX IF NOT EXISTS availability_events_item_ts_idx ON availability_events (item_id, ts DESC);
+CREATE INDEX IF NOT EXISTS availability_events_seller_ts_idx ON availability_events (seller_id, ts DESC);
+-- Click-out tracking & attribution event store (spec THI-3117 v2 §3.3;
+-- rollout step 1 — dark table until the core-routes PR wires producers).
+-- One pseudonymous row per tracked event: query (a search via MCP tool or
+-- the web /browse; carries no item_id), impression (item-detail page
+-- render), click_out (successful /go/{itemId} redirect) and click_out_404
+-- (a /go click that failed closed). Privacy contract (docs/metrics.md):
+-- UUIDs, timestamps, counts and the fixed reason enum only — no IPs, no
+-- user agents, no query text, no free-form content (`details` is built from
+-- per-type fixed shapes in src/tracking-events.ts).
+-- Per-type state machine (explicit — illegal states rejected, not
+-- undefined; Security verdict THI-3146): query rows carry no item_id;
+-- impression and click_out rows must carry one; click_out_404 item_id is
+-- nullable — NULL for item_malformed_id/item_missing (the FK forces NULL:
+-- no items row exists or the input isn't a UUID), NOT NULL for
+-- item_not_live/no_external_url/external_url_invalid. A blanket
+-- `item_id IS NOT NULL` guard (spec v1) made the first two classes
+-- permanently unloggable. reason is the fixed enum on click_out_404 rows
+-- and NULL everywhere else (three-valued logic: `reason IN (...)` alone
+-- cannot reject NULL — NULL IN (...) is NULL and CHECK passes on NULL — so
+-- the 404-needs-reason side is an explicit IS NOT NULL guard; spec v2.1).
+-- query_id self-references the query row that produced the event (the
+-- emitter inserts the query row first and uses its id; read paths validate
+-- the type — a plain FK keeps the schema simple). The sync engine (P7)
+-- consumes click_out_404 via a documented watermark query (spec §3.5) to
+-- force availability re-checks; item_malformed_id/shop_not_onboarded are
+-- deliberately outside that contract (not availability signals).
+-- FK behavior (spec v2.1): item_id is ON DELETE CASCADE — event rows are
+-- attached data (repo convention: 'reviews are attached data, not
+-- archives'): a click/impression row for a hard-purged item has nothing
+-- left to attribute or re-check, CASCADE is the only behavior consistent
+-- with the impression/click_out NOT NULL guards (SET NULL fires the CHECK
+-- on the updated row → the DELETE itself fails) and with the existing
+-- sellers→items ON DELETE CASCADE (account deletion must not 500 on a
+-- RESTRICT), and it keeps the guards verbatim. Query rows and
+-- malformed/missing-id 404 rows carry no item_id and survive the purge.
+-- In product, items are never row-deleted except via that account-deletion
+-- cascade (moderation soft-deletes, src/routes.ts). seller_id keeps ON
+-- DELETE SET NULL (no guard touches it — seller rows unlink without
+-- losing their rows).
+CREATE TABLE IF NOT EXISTS tracking_events (
+  id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  type      TEXT NOT NULL CHECK (type IN ('query','impression','click_out','click_out_404')),
+  ts        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  item_id   UUID REFERENCES items(id) ON DELETE CASCADE,
+  seller_id UUID REFERENCES sellers(id) ON DELETE SET NULL,
+  query_id  UUID REFERENCES tracking_events(id) ON DELETE SET NULL,
+  channel   TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web','mcp','api')),
+  reason    TEXT,                                -- click_out_404 only
+  details   JSONB NOT NULL DEFAULT '{}'::jsonb,
+  -- Note: `reason IN (...)` alone cannot reject NULL (three-valued logic —
+  -- NULL IN (...) is NULL and CHECK passes on NULL), so the 404-needs-reason
+  -- side is split into an explicit IS NOT NULL guard (spec v2.1).
+  CONSTRAINT tracking_events_reason_enum_check CHECK (type <> 'click_out_404' OR reason IN
+    ('item_malformed_id','item_missing','item_not_live',
+     'shop_not_onboarded','no_external_url','external_url_invalid')),
+  CONSTRAINT tracking_events_reason_required_check CHECK (type <> 'click_out_404' OR reason IS NOT NULL),
+  CONSTRAINT tracking_events_reason_null_check CHECK (type = 'click_out_404' OR reason IS NULL),
+  CONSTRAINT tracking_events_query_no_item_check CHECK (type <> 'query' OR item_id IS NULL),
+  CONSTRAINT tracking_events_click_item_check CHECK (type NOT IN ('impression','click_out') OR item_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS tracking_events_ts_idx        ON tracking_events (ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_type_ts_idx   ON tracking_events (type, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_seller_ts_idx ON tracking_events (seller_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_item_ts_idx   ON tracking_events (item_id, ts DESC);
+CREATE INDEX IF NOT EXISTS tracking_events_query_idx     ON tracking_events (query_id);
