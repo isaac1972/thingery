@@ -26,16 +26,6 @@ export function apiKeyPrefix(key: string): string {
   return key.slice(0, API_KEY_PREFIX_LENGTH);
 }
 
-export async function createSeller(displayName: string, apiKey: string): Promise<SellerRow> {
-  // THI-158 contract: hash-only insert — the plaintext column is gone.
-  const { rows } = await pool.query<SellerRow>(
-    `INSERT INTO sellers (api_key_hash, api_key_prefix, api_key_created_at, display_name)
-     VALUES ($1, $2, now(), $3) RETURNING id, display_name`,
-    [apiKeyHash(apiKey), apiKeyPrefix(apiKey), displayName],
-  );
-  return rows[0];
-}
-
 /** Resolves a seller by API key — hash-only lookup (THI-114 expand, THI-158
  * contract). The expand-phase plaintext fallback was removed together with
  * the column: a key that has no hash match never authenticates.
