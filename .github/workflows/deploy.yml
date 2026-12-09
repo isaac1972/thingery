@@ -22,9 +22,83 @@ concurrency:
   cancel-in-progress: false # never cancel a deploy mid-schema-apply/build (THI-224 F5)
 
 jobs:
+  # THI-3066: build the exact runtime stage the THI-2333 CI gate builds and
+  # push it to ghcr as sha-<commit>, so the VPS deploy pulls the app image
+  # instead of building it on-box (npm ci + tsc memory spikes on the 2 GB
+  # host; build-cache/disk churn). GIT_COMMIT/BUILD_TIME are baked here, so
+  # /healthz build-info semantics are unchanged (THI-68) and the deploy
+  # smoke's EXPECT_COMMIT=github.sha still matches the pulled image. Plain
+  # docker CLI — this repo's Actions allowlist has no docker/* actions; the
+  # runner ships Docker with BuildKit. The registry token stays in a
+  # step-level env entry (THI-2220): never interpolated into a run: string.
+  # Failure here skips the deploy job (`needs`) — visible red, no silent
+  # on-box fallback triggered by a broken image build; the wrapper's own
+  # fallback arm covers registry/auth outages at deploy time instead.
+  # THI-3442: the job also publishes the registry digest of the pushed image
+  # as a job output, and the deploy job hands it to the VPS wrapper so the
+  # deploy pins the image by digest instead of the mutable sha-<commit> tag
+  # (defense-in-depth: a re-pushed tag cannot change what a deploy pulls).
+  build-app-image:
+    name: Build & push app image (ghcr, sha-<commit>)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.image_digest.outputs.digest }}
+    steps:
+      - name: Check out the build context
+        # SHA-pinned (deploy-workflow discipline, THI-224 F2): this workflow
+        # can touch production, so its actions are pinned, not floating tags.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # THI-2225: this job carries the packages write token; do not leave
+          # it persisted in .git/config for any injected/lifecycle code.
+          persist-credentials: false
+      - name: Log in to ghcr (token stays in the step env, not the script)
+        env:
+          GH_USER: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+      - name: Build runtime stage and push sha-<commit> tag
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+          IMAGE: ghcr.io/thingery/thingery-app
+        run: |
+          set -euo pipefail
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          docker build --target runtime \
+            --build-arg GIT_COMMIT="$GIT_COMMIT" \
+            --build-arg BUILD_TIME="$BUILD_TIME" \
+            --tag "$IMAGE:sha-$GIT_COMMIT" .
+          docker push "$IMAGE:sha-$GIT_COMMIT"
+          docker image inspect "$IMAGE:sha-$GIT_COMMIT" > /dev/null
+      - name: Capture the pushed image digest (THI-3442)
+        id: image_digest
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+          IMAGE: ghcr.io/thingery/thingery-app
+        run: |
+          set -euo pipefail
+          # Pull the just-pushed tag back and read the registry digest docker
+          # itself recorded (RepoDigests): the content-addressed ref the VPS
+          # wrapper pins by. Fail closed on an unexpected shape — a bad digest
+          # fails this job and skips the deploy via `needs`, never a deploy
+          # that silently drops back to the mutable tag.
+          docker pull --quiet "$IMAGE:sha-$GIT_COMMIT" >/dev/null
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$GIT_COMMIT")
+          digest=${digest#*@}
+          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || {
+            echo "unexpected registry digest shape: $digest" >&2
+            exit 1
+          }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    needs: build-app-image
     if: vars.DEPLOY_ENABLED == 'true'
     steps:
       - name: Check out the smoke script
@@ -37,10 +111,18 @@ jobs:
           persist-credentials: false
       - name: Deploy over SSH
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.4, SHA-pinned (THI-224 F2)
+        env:
+          # THI-3442: digest reaches the wrapper as step env → `envs` export on
+          # the SSH session (the forced command exposes it as
+          # SSH_ORIGINAL_COMMAND for the wrapper's anchored parse). Never
+          # interpolated into the script text itself (THI-2220 guard).
+          APP_IMAGE_DIGEST: ${{ needs.build-app-image.outputs.image_digest }}
         with:
           host: ${{ vars.DEPLOY_HOST }}
           username: ${{ vars.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
+          # THI-3442: forward the digest env into the session.
+          envs: APP_IMAGE_DIGEST
           # The authorized_keys forced command ignores this script and runs the
           # canonical server-side wrapper instead — its output appears below.
           script: |

@@ -20,6 +20,16 @@ services:
       retries: 10
 
   app:
+    # THI-3066: prefer the CI-built image. The public repo's deploy.yml pushes
+    # ghcr.io/thingery/thingery-app:sha-<commit> on every main push, with
+    # GIT_COMMIT/BUILD_TIME baked (THI-68), so the deploy wrapper pulls
+    # instead of building on-box. APP_IMAGE_TAG is exported by
+    # thingery-deploy.sh (default sha-$(git rev-parse HEAD)); unset here →
+    # "sha-local", so a manual self-hoster `up -d --build` resolves a valid
+    # ref and tags the local build. `build:` stays as the fallback: compose
+    # builds locally when the image is missing everywhere (no registry, or a
+    # registry outage), which keeps the documented on-box path working.
+    image: ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG:-sha-local}
     build:
       context: .
       # Baked into the image and surfaced on /healthz + site footer (THI-68).
