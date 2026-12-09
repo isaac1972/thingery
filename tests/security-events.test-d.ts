@@ -186,6 +186,18 @@ describe("moderation_action event (report-moderation spec PR-5)", () => {
   });
 });
 
+describe("payout_fraud_hold_block event (THI-2662 / THI-2659 F2)", () => {
+  it("accepts the fixed whole-balance route literal only", () => {
+    const event: SecurityEvent = { type: "payout_fraud_hold_block", route: "/api/payouts/whole-balance" };
+    expectTypeOf(event).toBeObject();
+  });
+
+  it("no free-text fields — the route slug is the whole event (no flag value, no reason)", () => {
+    // @ts-expect-error excess property: hold causes never reach the log
+    logSecurityEvent({ type: "payout_fraud_hold_block", route: "/api/payouts/whole-balance", reason: "bank_change" });
+  });
+});
+
 describe("chatgpt_oauth_error reason union (THI-193 §3.3)", () => {
   it("accepts only the fixed terminal-refresh slugs", () => {
     expectTypeOf<ChatgptOauthErrorReason>().toEqualTypeOf<

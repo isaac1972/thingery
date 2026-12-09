@@ -465,6 +465,79 @@ describe.skipIf(!available)("SB-3 payout REST endpoints", () => {
     expect(fake.of("payouts.create")).toHaveLength(1); // never two full-balance payouts
   });
 
+  // --- F2 fraud-hold choke point (THI-2662) ---------------------------------
+
+  it("F2: flagged account → 409 payout_hold_active, neutral body, zero payouts + audit event (fails on old code)", async () => {
+    const s = await mkSeller({ onboarded: true });
+    const fake = fakeStripe({
+      "accounts.retrieve": () => ({
+        id: "acct_snap", type: "none", country: "EE", capabilities: {},
+        metadata: { payout_fraud_hold: "1" },
+      }),
+      "balance.retrieve": () => ({ available: [{ amount: 5000, currency: "eur" }], pending: [] }),
+    });
+    setStripeForTests(fake.client);
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const res = await post("/api/payouts/whole-balance", { authorization: s.bearer, origin: ORIGIN });
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.code).toBe("payout_hold_active");
+    // Neutral refusal: no hold-cadence leak, no fraud wording, no extras.
+    expect(body.hold_until).toBeUndefined();
+    expect(JSON.stringify(body)).not.toMatch(/fraud/i);
+    expect(fake.of("payouts.create")).toHaveLength(0); // money never moved — old code paid out here
+    expect(fake.of("balance.retrieve")).toHaveLength(0); // gate precedes the balance read
+    const event = JSON.parse(String(
+      spy.mock.calls.map((c) => String(c[0])).find((l) => l.includes("payout_fraud_hold_block")),
+    ));
+    expect(event).toMatchObject({ type: "payout_fraud_hold_block", route: "/api/payouts/whole-balance" });
+    expect(event.sellerId).toBe(s.id);
+    spy.mockRestore();
+  });
+
+  it("F2: flag-off variants never block (no false positive)", async () => {
+    for (const metadata of [undefined, { payout_fraud_hold: "0" }, { payout_fraud_hold: "false" }]) {
+      const s = await mkSeller({ onboarded: true });
+      const fake = fakeStripe({
+        "accounts.retrieve": () => ({ id: "acct_snap", type: "none", country: "EE", capabilities: {}, metadata }),
+        "balance.retrieve": () => ({ available: [{ amount: 100, currency: "eur" }], pending: [] }),
+      });
+      setStripeForTests(fake.client);
+      const res = await post("/api/payouts/whole-balance", { authorization: s.bearer, origin: ORIGIN });
+      expect(res.status).toBe(200);
+      expect(fake.of("payouts.create")).toHaveLength(1);
+    }
+  });
+
+  it("F2 precedence: flagged + active bank-change hold → payout_hold_bank_change (O4 stays first)", async () => {
+    const s = await mkSeller({ onboarded: true, hold: new Date(Date.now() + 3600_000) });
+    const fake = fakeStripe({
+      "accounts.retrieve": () => ({
+        id: "acct_snap", type: "none", country: "EE", capabilities: {},
+        metadata: { payout_fraud_hold: "1" },
+      }),
+    });
+    setStripeForTests(fake.client);
+    const res = await post("/api/payouts/whole-balance", { authorization: s.bearer, origin: ORIGIN });
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("payout_hold_bank_change");
+    expect(fake.of("accounts.retrieve")).toHaveLength(0); // O4 short-circuits before any Stripe read
+  });
+
+  it("F2 fail closed: gate read failure → 500, zero payouts", async () => {
+    const s = await mkSeller({ onboarded: true });
+    const fake = fakeStripe({
+      "accounts.retrieve": () => { throw new Error("stripe unavailable"); },
+      "balance.retrieve": () => ({ available: [{ amount: 5000, currency: "eur" }], pending: [] }),
+    });
+    setStripeForTests(fake.client);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = await post("/api/payouts/whole-balance", { authorization: s.bearer, origin: ORIGIN });
+    errSpy.mockRestore();
+    expect(res.status).toBe(500);
+    expect(fake.of("payouts.create")).toHaveLength(0);
+  });
+
   // --- §S8 snapshot ---------------------------------------------------------
 
   it("balance snapshot: merged currencies, payouts, §S4 estimate + config + url", async () => {

@@ -212,6 +212,66 @@ demo listing|for review(er)?s?|openai|\bTHI-\d+\b|test item|smoke|spot-check|fix
 Embed the creating ticket id in the title or description: `DevOps Smoke Test Gizmo
 (THI-136)` is the model citizen for naming — and the cautionary tale for cleanup.
 
+## 5. Report: display names carrying contact channels (report-only)
+
+Since THI-3462, `POST /api/signup` **rejects** a display name that trips the contact-scrub
+rule set (url → email → phone ≥ 7 digits → @handle → service words — `screenDisplayName`
+in `src/contact-scrub.ts`), and every public name-bearing surface masks a tripping name at
+read time (`maskPublicName` in `src/display-names.ts`). Accounts created **before** that
+change can still carry a contact-bearing `display_name` in the database — masked on every
+public surface, but still stored.
+
+This step is **report-only**: it counts and lists those rows so moderation can decide
+(seller-disable via [step 3](#3-disable-a-seller-without-deleting-their-data) is the
+enforcement path for bad-faith accounts). **Never rewrite stored display names** — the
+read-time mask already protects the public surfaces, and a silent rewrite would contradict
+the reject-never-rewrite decision (THI-439). There is no backfill.
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T db psql -U thingery -d thingery -v ON_ERROR_STOP=1 <<'SQL'
+WITH flagged AS (
+  SELECT s.id, s.email, s.display_name, s.created_at,
+         CASE
+           WHEN s.display_name ~* '(https?://|www\.)'                                          THEN 'url'
+           WHEN s.display_name ~ '[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}'               THEN 'email'
+           WHEN EXISTS (
+             SELECT 1 FROM regexp_matches(s.display_name, '\+?[0-9][0-9\s().-]{5,}[0-9]', 'g') AS m
+              WHERE length(regexp_replace(m[1], '\D', '', 'g')) >= 7
+           )                                                                                  THEN 'phone'
+           WHEN s.display_name ~ '(^|[^@[:alnum:]_])@[[:alnum:]_]{2,30}($|[^[:alnum:]_])'     THEN 'handle'
+           WHEN s.display_name ~* '\m(whatsapp|telegram|signal|viber|discord|snapchat|dm me|text me|call me)\M' THEN 'service_word'
+         END AS matched_rule
+    FROM sellers s
+)
+SELECT id, matched_rule, created_at::date, display_name
+  FROM flagged
+ WHERE matched_rule IS NOT NULL
+ ORDER BY created_at;
+SQL
+```
+
+Read the output as triage, not verdict: the SQL is an approximation of the authoritative
+rule set in `src/contact-scrub.ts` (`screenDisplayName` — e.g. the TS word-boundary rules
+are slightly stricter than PG's `\m`/`\M`), so a name listed here may be clean in the app's
+own screening, and the mask still fires on the code's rules at read time regardless.
+
+The same rider exists for order-review first-name snapshots (also re-masked at read time):
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T db psql -U thingery -d thingery -v ON_ERROR_STOP=1 <<'SQL'
+SELECT r.seller_id, r.buyer_id, r.buyer_first_name, r.created_at::date
+  FROM order_reviews r
+ WHERE r.buyer_first_name ~* '(https?://|www\.)'
+    OR r.buyer_first_name ~ '[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}'
+    OR EXISTS (
+      SELECT 1 FROM regexp_matches(r.buyer_first_name, '\+?[0-9][0-9\s().-]{5,}[0-9]', 'g') AS m
+       WHERE length(regexp_replace(m[1], '\D', '', 'g')) >= 7
+    )
+    OR r.buyer_first_name ~ '(^|[^@[:alnum:]_])@[[:alnum:]_]{2,30}($|[^[:alnum:]_])'
+    OR r.buyer_first_name ~* '\m(whatsapp|telegram|signal|viber|discord|snapchat|dm me|text me|call me)\M';
+SQL
+```
+
 ## What never to do
 
 - **Never `DELETE FROM items` or `DELETE FROM sellers`.** Hard-delete destroys evidence
@@ -220,6 +280,10 @@ Embed the creating ticket id in the title or description: `DevOps Smoke Test Giz
   email matches, nothing fuzzy on the write path.
 - **Never moderate without a snapshot** taken in step 1, first.
 - **Never end a run with its fixture still active** — see [step 4](#4-ops-fixtures-delete-them-in-the-same-run-that-created-them).
+- **Never rewrite stored display names or review snapshots** (THI-3462 §5 is report-only):
+  the read-time mask already protects every public surface, and silent rewrites contradict
+  the reject-never-rewrite decision (THI-439). Enforcement for a bad-faith account is
+  [step 3](#3-disable-a-seller-without-deleting-their-data), not an `UPDATE sellers`.
 - **Never rotate or paste real `thg_...` keys into issues, chats, or PRs.** If you need to
   reference one in a report, the seller UUID is enough.
 

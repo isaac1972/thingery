@@ -16,7 +16,7 @@ import { sellerPayoutReady } from "./order-flow.js";
 import { orderFlowConfig } from "./config.js";
 import { SOLD_COUNT_STATUSES } from "./orders.js";
 import { sellerReviewSummary, type SellerReviewSummary } from "./reviews.js";
-import { emailLocalPart, maskEmailDerivedHandle, MASKED_DISPLAY_NAME } from "./display-names.js";
+import { emailLocalPart, maskPublicName, MASKED_DISPLAY_NAME } from "./display-names.js";
 
 // The F1 mask rule and its seller-surface constant live in src/display-names.ts
 // (one rule, one home — reviews mask through the same helper). Re-exported so
@@ -94,12 +94,15 @@ export function sellerToPublic(
     reviews: SellerReviewSummary;
   },
 ): SellerSummarySeller {
-  // F1 guard via the shared helper: an email-derived handle is never
-  // published silently. The email exists only as mask input — the object
-  // literal below cannot include it (allowlist construction, not spread).
+  // F1 guard + THI-3462 contact backstop via the shared helper: an
+  // email-derived handle and any contact-channel content are never
+  // published silently (legacy rows and future write paths that forget
+  // validation fail closed here). The email exists only as mask input — the
+  // object literal below cannot include it (allowlist construction, not
+  // spread).
   return {
     id: row.id,
-    display_name: maskEmailDerivedHandle(row.display_name, emailLocalPart(row.email), MASKED_DISPLAY_NAME),
+    display_name: maskPublicName(row.display_name, emailLocalPart(row.email), MASKED_DISPLAY_NAME),
     joined_month: row.joined_month,
     ships_from: aggregates.ships_from,
     sold_count: aggregates.sold_count,

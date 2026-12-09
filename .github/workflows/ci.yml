@@ -85,7 +85,8 @@ jobs:
           persist-credentials: false
       # Plain docker CLI — no buildx/build-push Actions. This repo's Actions
       # policy is a strict allowlist (selected actions: actions/checkout@*,
-      # actions/setup-node@*, appleboy/ssh-action@*;
+      # actions/setup-node@*, appleboy/ssh-action@* — unused since THI-3449
+      # removed its last consumer, still on the settings allowlist;
       # github_owned_allowed: false), and any workflow using
       # docker/setup-buildx-action startup-fails before a single job runs
       # (THI-2333 bisect: the identical workflow with only the `uses:` line
