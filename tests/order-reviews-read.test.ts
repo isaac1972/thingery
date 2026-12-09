@@ -333,6 +333,46 @@ describe.skipIf(!available)("order reviews — public read (spec docs/specs/orde
     expect(toolById.get(prefix)).toBe(MASKED_BUYER_FIRST_NAME);
   });
 
+  // THI-3462 (L2 rider on the review read): rows can also carry a contact
+  // channel in the stored snapshot — a single-token smuggle ("first word" of
+  // a one-word pre-screening name is the whole name) or a multi-word name
+  // whose first token is contact-shaped ("call 555 1234567 …"). The public
+  // read re-masks through the shared contact rule (maskPublicName), exactly
+  // like the F1 arm above. Fails against old code, which published the
+  // stored snapshot verbatim.
+  it("masks contact-bearing first names on already-stored rows at read time (THI-3462)", async () => {
+    const t0 = new Date("2026-04-02T08:00:00Z");
+    const legacySeller = await mkSeller("Contact Legacy Seller");
+    const contactBuyer = await mkSeller("call 555 1234567"); // multi-word contact name
+    const handleBuyer = await mkSeller("@best_deals"); // single-token smuggle
+    const aliceBuyer = await mkSeller("Alice"); // clean control
+
+    const phone = await seedReview({ buyer: contactBuyer, rating: 5, createdAt: t0, seller: legacySeller, firstName: "call 555 1234567" });
+    const smuggle = await seedReview({ buyer: handleBuyer, rating: 4, createdAt: t0, seller: legacySeller, firstName: "@best_deals" });
+    const chosen = await seedReview({ buyer: aliceBuyer, rating: 5, createdAt: t0, seller: legacySeller, firstName: "Alice" });
+
+    const r = await get("?limit=50", legacySeller);
+    expect(r.status).toBe(200);
+    const byId = new Map<string, string>(
+      r.json.reviews.map((x: { id: string; first_name: string }) => [x.id, x.first_name]),
+    );
+    expect(byId.get(phone)).toBe(MASKED_BUYER_FIRST_NAME);
+    expect(byId.get(smuggle)).toBe(MASKED_BUYER_FIRST_NAME);
+    expect(byId.get(chosen)).toBe("Alice");
+    expect(r.text).not.toContain("555 1234567");
+    expect(r.text).not.toContain("@best_deals");
+
+    // The MCP tool shares the read, so it masks identically.
+    const mcp = mcpTools();
+    const tool = await mcp.call("get_seller_reviews", { seller_id: legacySeller, limit: 50 });
+    expect(tool.isError).toBe(false);
+    const toolById = new Map<string, string>(
+      (tool.payload.reviews as Array<{ id: string; first_name: string }>).map((x) => [x.id, x.first_name]),
+    );
+    expect(toolById.get(phone)).toBe(MASKED_BUYER_FIRST_NAME);
+    expect(toolById.get(smuggle)).toBe(MASKED_BUYER_FIRST_NAME);
+  });
+
   // Test 11 — the MCP tool: identical shape and rules (capped summary,
   // ordering, cursor), plus exactly one added field, content_provenance.
   it("get_seller_reviews serves the same read anonymously with content_provenance stamped", async () => {
