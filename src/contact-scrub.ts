@@ -22,7 +22,7 @@ export type ContactScrubRule =
   | "service_word"
   | "contact_link";
 
-export type ScreenedField = "title" | "notes" | "reference_images" | "review";
+export type ScreenedField = "title" | "notes" | "reference_images" | "review" | "display_name";
 
 export interface ContactScrubHit {
   rule: ContactScrubRule;
@@ -105,6 +105,30 @@ export function screenContactInfo(fields: { title: string; notes: string }): Con
 export function screenReviewText(text: string): ContactScrubHit | null {
   return screenText(text, "review");
 }
+
+// Display names (THI-980, CEO-approved proposal on THI-980): a display_name
+// publishes on every name-bearing public surface (seller profiles/cards via
+// sellerToPublic, order-review first names, order party names), and a
+// deliberately chosen name can smuggle the same contact content the wanted
+// and review screens already block — an unguarded second channel for
+// off-platform luring (ADR 0007), plus third-party PII publication (a name
+// can carry someone else's email/phone). Same reject-never-rewrite posture
+// at the write path (L1: signup) and a read-time mask backstop (L2) for
+// legacy rows and future write paths that forget validation. The rejection
+// message below is fully generic — it never names which rule tripped, so a
+// hit cannot be used as an oracle to evade the screening one rule at a time
+// (same anti-oracle discipline as reviews).
+
+/** Screens one display name; returns the first hit or null. */
+export function screenDisplayName(text: string): ContactScrubHit | null {
+  return screenText(text, "display_name");
+}
+
+/** Generic display-name contact-screening rejection — never names which
+ *  rule tripped, nor even the rule families (no one-rule-at-a-time evasion
+ *  oracle; same discipline as REVIEW_CONTACT_MESSAGE). */
+export const DISPLAY_NAME_CONTACT_MESSAGE =
+  "Names can't include contact details — please use the name you go by.";
 
 // THI-442 rider W1: reference_images are http(s) URLs by construction, so
 // the text-field URL rule would reject all of them — the contact risk is a

@@ -26,6 +26,31 @@ these rules.
    rollbacks, rebuilds) also run on agent authority; destructive production actions outside
    a documented runbook still require explicit human approval, and Security keeps its release
    veto.
+
+   **Merge-discipline restatement — board decision 2026-12-09, THI-3253 / THI-3246 §6.3
+   (verbatim; supersedes any reading of THI-705 as a bypass authorization — ADR 0009
+   addendum on platform):**
+
+   > 1. **Review-before-merge is mandatory, regardless of reviewer-pipeline latency.** THI-705
+   >    (agents merge with no human intervention) grants merge authority only inside the review
+   >    SOP: a head-pinned APPROVED review from a non-author allowlisted reviewer before every
+   >    merge. Pipeline latency suspends nothing.
+   > 2. **A stalled or idled reviewer pipeline is an escalation trigger, not a bypass.** Hold
+   >    merges; escalate to the Architect and CEO (who coordinate a fix or authorize an
+   >    explicit, logged exception). Merging without valid review because the pipeline is slow
+   >    is a SOP breach, not a workaround.
+   > 3. **Green CI alone never authorizes a merge.** Mergeable = green CI **and** valid
+   >    head-pinned approval. Either one alone is not authorization. This holds while the
+   >    gate-integrity detector is degraded: detector blindness changes detection, not the rule.
+   >
+   > Nothing here reintroduces human approval gates. THI-705 stands: merges and deploys run on
+   > agent authority; reviews remain agent-satisfied. The restatement bounds *how* agents merge,
+   > not *who* merges.
+
+   (The mechanical rule-2 stall check runs on platform's `gate-integrity` workflow; on this
+   repo GitHub-enforced branch protection makes a green-CI-only merge structurally impossible,
+   and the restatement prose above governs every merge.)
+
 2. **Load-bearing changes need agent sign-off stated in the PR description** — Security
    review plus CEO sign-off (THI-36): anything touching `db/schema.sql`, the MCP tool
    signatures in `src/tools.ts`, auth, rate limits, payments, or CI itself. Everything else

@@ -512,6 +512,78 @@ require the new columns; applying first avoids a window where authenticated traf
 ADR 0009) live in `docs/db-migrations.md`. It also exports `GIT_COMMIT`/`BUILD_TIME` before
 building, so `/healthz` reports the deployed commit.
 
+Since THI-3066 the app image is built **off-box** whenever possible: before the SSH step,
+the same workflow builds the `runtime` stage (the exact stage the THI-2333 CI gate builds)
+and pushes it to `ghcr.io/thingery/thingery-app:sha-<commit>`, with `GIT_COMMIT`/`BUILD_TIME`
+baked at CI time so `/healthz` build-info semantics are unchanged (THI-68) and the deploy
+smoke's `EXPECT_COMMIT=github.sha` still matches. The wrapper then pulls that image only
+when the local store cannot satisfy the resolved reference (the THI-751 pattern), and falls
+back to the documented on-box build when the image is missing everywhere — a ghcr outage,
+a missing registry login, or a compose file from before this change degrades deploy speed,
+not availability. Two sharp edges worth knowing: compose v2 `pull` exits 0 **without
+pulling** for a service that has no `image:` key (the pre-THI-3066 compose), so the wrapper
+re-inspects the reference after the pull and treats a no-show as missing-everywhere; and
+the package is registry-private by default, so an anonymous/self-hoster pull needs
+`docker login ghcr.io` first (as the user running compose) — otherwise the fallback build
+covers it. `APP_IMAGE_TAG` in the VPS `.env` pins an arbitrary existing tag (e.g. the
+previous commit's `sha-…`) for an outage-style rollback without a git revert.
+
+**Digest-pinned deploys (THI-3442, review finding 8 on THI-3440).** Tags are mutable:
+anything with `packages: write` on the package can re-push `sha-<commit>` with different
+content. So the build job reads back the registry digest of the image it just pushed and
+the deploy job forwards it to the wrapper (step env → `envs` export on the SSH session;
+the forced command parses one anchored `export APP_IMAGE_DIGEST='sha256:…'` line out of
+`SSH_ORIGINAL_COMMAND` — every other byte of the session text is ignored). The wrapper
+then pulls `ghcr.io/thingery/thingery-app@sha256:…` and retags it to the expected
+`sha-<commit>` ref, so the compose file keeps its single `image:` line. A digest that was
+captured in the trusted, reviewed build job pins the content even if the tag is re-pointed
+later; an explicit `.env` `APP_IMAGE_TAG` pin still wins (operator rollback intent, with
+the THI-3441 caveat above), and a missing digest or failed digest pull degrades to the
+documented tag/on-box arms — availability unchanged. The `EXPECT_COMMIT` smoke remains
+the fail-closed backstop on top (THI-68).
+
+**Checksum-pinned deploy client (THI-3449, THI-3444 finding F3).** The deploy job no
+longer consumes `appleboy/ssh-action`: its entrypoint downloaded the drone-ssh release
+binary at runtime with no checksum verification (the action's SHA pin covered the
+script, not the binary — a release-side compromise or TLS-layer failure would have
+executed attacker code as the deploy session). Since THI-3449 the deploy step fetches
+the same drone-ssh v1.8.2 binary directly from the official release URL, verifies it
+against pinned sha256 literals (linux-amd64 and linux-arm64; any other runner arch
+fails loudly rather than fetching unpinned), and then runs it with the same `INPUT_*`
+env bindings the action used internally — so the SSH session text (the
+`export APP_IMAGE_DIGEST='sha256:…'` line + script, §5.0 wrapper parse) is unchanged.
+Secrets stay in step `env:` (THI-2220). Upgrade rule: bump the `version` variable and
+both sha256 pins in the same PR — a deploy-pipeline change needs Security review
+before merge. Historical note: THI-224 originally shipped `appleboy/ssh-action`
+SHA-pinned to `823bd89e131d8d508129f9443cad5855e9ba96f0` (v1.2.4) alongside
+`permissions: contents: read` and the non-canceling `deploy` concurrency group; the
+action reference is gone, the other two controls remain.
+
+**Strict-digest opt-in (THI-3448, THI-3444 finding F2).** The default degrade above keeps
+availability first; its documented residual (LOW) is the corner case where a failed digest
+pull coincides with a poisoned re-pushed `sha-<commit>` tag already cached on-box — the tag
+arm then serves that cached image. Operators who prefer integrity over deploy availability
+can set `DEPLOY_STRICT_DIGEST=1` in `/opt/thingery/.env`: when a session digest is present
+but the digest pull fails, the wrapper exits non-zero **before** any `up -d` — the running
+release stays up, the Actions run goes red, and the deploy waits for the registry to
+recover (undo by clearing the variable and re-dispatching). Unset/other values keep the
+availability-first fallback; a missing session digest is not affected either way.
+
+**Pinned-rollback caveat (THI-3441, review finding 7 on THI-3440).** A pinned-tag deploy
+reports the **pinned (older) commit** in `/healthz`, so the workflow's
+`EXPECT_COMMIT=github.sha` deploy smoke fails by design — that red run is the intended
+fail-closed signal for an intentional rollback, not a broken deploy. Verify manually
+against the pinned commit instead (the commit is the tag suffix):
+
+```bash
+EXPECT_COMMIT=$(sed -n 's/^APP_IMAGE_TAG=sha-//p' /opt/thingery/.env | tail -n1) bash scripts/prod-smoke.sh
+```
+
+The pin also **persists** in `/opt/thingery/.env` across later deploys until removed: a
+forgotten pin keeps every subsequent deploy on the old image, and the repeatedly failing
+commit smoke is the tripwire that catches it. Clear `APP_IMAGE_TAG` (comment it out)
+once the incident is over to resume tracking `sha-<commit>`.
+
 One-time upgrade note (THI-1706): since the compose network went IPv6-enabled
 (see the `networks:` block in `docker-compose.prod.yml`), the first
 `docker compose up -d` after pulling this change recreates the network and
@@ -683,8 +755,73 @@ CONF
      echo "thingery-deploy: WARNING $build_lock missing (tmpfiles.d not provisioned? §5.0 step 2); builds run WITHOUT serialization (THI-3067)" >&2
      build_lock=/dev/null
    fi
-   flock -w 900 "$build_lock" \\
-     docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-3066: prefer the CI-built app image. The workflow above pushes
+   # ghcr.io/thingery/thingery-app:sha-<commit> (runtime stage, GIT_COMMIT/
+   # BUILD_TIME baked) before the SSH step; pull only when the local store
+   # cannot satisfy the resolved reference (THI-751 pattern). The pull arm
+   # re-inspects after `pull app`: compose v2 pull exits 0 WITHOUT pulling
+   # for a service that has no image: key yet (compose predating this
+   # change) — a no-show is treated as missing-everywhere. Missing-
+   # everywhere falls back to the on-box build below, so a ghcr outage or a
+   # missing registry login (the package is private) never turns a deploy
+   # red. APP_IMAGE_TAG in /opt/thingery/.env pins an existing tag (e.g. the
+   # previous commit's sha-…) for an outage-style rollback.
+   # THI-3442: the build job also hands the deploy the registry digest of the
+   # exact image it built (tags are mutable; digests are content-addressed),
+   # forwarded on the SSH session the forced command exposes as
+   # SSH_ORIGINAL_COMMAND. Parse it with an anchored regex — every other byte
+   # of the session text is ignored. An explicit APP_IMAGE_TAG pin in .env
+   # (operator rollback intent, THI-3441 caveat) wins over the automatic
+   # digest; no digest on the session or a failed digest pull falls through
+   # to the documented tag/on-box arms below, so availability is unchanged.
+   # THI-3448 (THI-3444 finding F2): DEPLOY_STRICT_DIGEST=1 in
+   # /opt/thingery/.env opts out of that fall-through — a session digest
+   # whose pull fails aborts the deploy (exit before any `up -d`, running
+   # release untouched) instead of risking the tag/on-box arms during a
+   # registry incident. Default unset keeps the availability-first degrade.
+   # The digest pull retags the verified content to the expected sha-<commit>
+   # ref, so docker-compose.prod.yml keeps its single documented image line;
+   # a re-pushed malicious tag cannot change what a deploy runs, and the
+   # EXPECT_COMMIT smoke stays the fail-closed backstop on top (THI-68).
+   app_tag=$(sed -n 's/^APP_IMAGE_TAG=//p' /opt/thingery/.env | tail -n 1)
+   export APP_IMAGE_TAG="${app_tag:-sha-$GIT_COMMIT}"
+   strict_digest=$(sed -n 's/^DEPLOY_STRICT_DIGEST=//p' /opt/thingery/.env | tail -n 1)
+   app_image="ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG}"
+   compose="docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml"
+   app_digest=$(printf '%s\n' "${SSH_ORIGINAL_COMMAND:-}" \
+     | sed -n 's/^[[:space:]]*export[[:space:]]\+APP_IMAGE_DIGEST=.\(sha256:[0-9a-f]\{64\}\).[[:space:]]*$/\1/p' \
+     | head -n 1)
+   digest_pinned=0
+   if [ -n "$app_digest" ] && [ -z "$app_tag" ]; then
+     echo "thingery-deploy: pinning app image to $app_digest (THI-3442)"
+     local_digest=$(docker image inspect "$app_image" --format '{{index .RepoDigests 0}}' 2>/dev/null || true)
+     if [ "$local_digest" = "ghcr.io/thingery/thingery-app@$app_digest" ]; then
+       echo "thingery-deploy: local $app_image already matches $app_digest, skipping pull (THI-3442)"
+       digest_pinned=1
+     elif docker pull "ghcr.io/thingery/thingery-app@$app_digest" \
+       && docker tag "ghcr.io/thingery/thingery-app@$app_digest" "$app_image"; then
+       echo "thingery-deploy: pulled by digest $app_digest, tagged $app_image (THI-3442)"
+       digest_pinned=1
+     else
+       if [ "$strict_digest" = "1" ]; then
+         echo "thingery-deploy: DEPLOY_STRICT_DIGEST=1 and digest pull failed for $app_digest - failing the deploy instead of falling through; running release untouched, clear the variable to restore the availability fallback (THI-3448)" >&2
+         exit 1
+       fi
+       echo "thingery-deploy: digest pull failed; falling back to the tag/on-box arms (THI-3442)" >&2
+     fi
+   fi
+   if [ "$digest_pinned" = 1 ]; then
+     $compose up -d
+   elif docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image is local, skipping pull (THI-3066)"
+     $compose up -d
+   elif $compose pull app && docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image pulled from ghcr (THI-3066)"
+     $compose up -d
+   else
+     echo "thingery-deploy: $app_image missing everywhere, falling back to on-box build (THI-3066)"
+     flock -w 900 "$build_lock" $compose up -d --build
+   fi
    # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
    # overlay; if it did, run the documented restore immediately, then fail the run.
    caddy_label=$(docker inspect thingery-caddy-1 \
@@ -757,8 +894,8 @@ CONF
 
 4. **VPS: install the public key with `restrict` + the forced command** — `restrict`
    disables PTY, agent/X11/port forwarding and user-rc; exec-channel only, which is
-   exactly what `appleboy/ssh-action` uses. Verified in prod: exec works and runs the
-   wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
+   exactly what the deploy session uses (the drone-ssh client, §5). Verified in prod:
+   exec works and runs the wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
 
    ```bash
    echo "restrict,command=\"/usr/local/bin/thingery-deploy.sh\" $(cat thingery_deploy.pub)" \
@@ -1588,7 +1725,13 @@ silent drop. With **no** fraud indicator at T−24h the sweep applies the
 documented override: the payout is released despite the hold, paid to
 the credential-auth verified bank on file, audited in `holding_override`
 (actor, reason, ladder alert ids). Ops never judges inside the 24h
-window — the flag set during the 72h verification is the only input.
+window — the flag set during the 72h verification is the only input. The
+flag is enforced at the payout choke point on EVERY whole-balance path —
+the daily sweep AND the seller's self-serve whole-balance endpoint (which
+refuses with a deliberately neutral hold response) — so a flagged seller
+cannot pay themselves out manually during the withholding window either.
+The flag is not an account freeze: payouts initiated from the Stripe
+dashboard bypass Thingery entirely — engage Stripe support to stop those.
 
 **Runbook check:** `docker logs thingery-app 2>&1 | grep balance-sweep`
 shows one `run complete` line per day with per-account classifications
