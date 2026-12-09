@@ -542,6 +542,16 @@ the THI-3441 caveat above), and a missing digest or failed digest pull degrades 
 documented tag/on-box arms — availability unchanged. The `EXPECT_COMMIT` smoke remains
 the fail-closed backstop on top (THI-68).
 
+**Strict-digest opt-in (THI-3448, THI-3444 finding F2).** The default degrade above keeps
+availability first; its documented residual (LOW) is the corner case where a failed digest
+pull coincides with a poisoned re-pushed `sha-<commit>` tag already cached on-box — the tag
+arm then serves that cached image. Operators who prefer integrity over deploy availability
+can set `DEPLOY_STRICT_DIGEST=1` in `/opt/thingery/.env`: when a session digest is present
+but the digest pull fails, the wrapper exits non-zero **before** any `up -d` — the running
+release stays up, the Actions run goes red, and the deploy waits for the registry to
+recover (undo by clearing the variable and re-dispatching). Unset/other values keep the
+availability-first fallback; a missing session digest is not affected either way.
+
 **Pinned-rollback caveat (THI-3441, review finding 7 on THI-3440).** A pinned-tag deploy
 reports the **pinned (older) commit** in `/healthz`, so the workflow's
 `EXPECT_COMMIT=github.sha` deploy smoke fails by design — that red run is the intended
@@ -747,12 +757,18 @@ CONF
    # (operator rollback intent, THI-3441 caveat) wins over the automatic
    # digest; no digest on the session or a failed digest pull falls through
    # to the documented tag/on-box arms below, so availability is unchanged.
+   # THI-3448 (THI-3444 finding F2): DEPLOY_STRICT_DIGEST=1 in
+   # /opt/thingery/.env opts out of that fall-through — a session digest
+   # whose pull fails aborts the deploy (exit before any `up -d`, running
+   # release untouched) instead of risking the tag/on-box arms during a
+   # registry incident. Default unset keeps the availability-first degrade.
    # The digest pull retags the verified content to the expected sha-<commit>
    # ref, so docker-compose.prod.yml keeps its single documented image line;
    # a re-pushed malicious tag cannot change what a deploy runs, and the
    # EXPECT_COMMIT smoke stays the fail-closed backstop on top (THI-68).
    app_tag=$(sed -n 's/^APP_IMAGE_TAG=//p' /opt/thingery/.env | tail -n 1)
    export APP_IMAGE_TAG="${app_tag:-sha-$GIT_COMMIT}"
+   strict_digest=$(sed -n 's/^DEPLOY_STRICT_DIGEST=//p' /opt/thingery/.env | tail -n 1)
    app_image="ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG}"
    compose="docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml"
    app_digest=$(printf '%s\n' "${SSH_ORIGINAL_COMMAND:-}" \
@@ -770,6 +786,10 @@ CONF
        echo "thingery-deploy: pulled by digest $app_digest, tagged $app_image (THI-3442)"
        digest_pinned=1
      else
+       if [ "$strict_digest" = "1" ]; then
+         echo "thingery-deploy: DEPLOY_STRICT_DIGEST=1 and digest pull failed for $app_digest - failing the deploy instead of falling through; running release untouched, clear the variable to restore the availability fallback (THI-3448)" >&2
+         exit 1
+       fi
        echo "thingery-deploy: digest pull failed; falling back to the tag/on-box arms (THI-3442)" >&2
      fi
    fi
