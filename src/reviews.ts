@@ -49,7 +49,7 @@ import { pool } from "./db.js";
 import { RateLimiter } from "./rate-limit.js";
 import { logSecurityEvent } from "./security-events.js";
 import { screenReviewText } from "./contact-scrub.js";
-import { emailLocalPart, maskEmailDerivedHandle, MASKED_BUYER_FIRST_NAME } from "./display-names.js";
+import { emailLocalPart, maskPublicName, MASKED_BUYER_FIRST_NAME } from "./display-names.js";
 
 // The review-surface F1 constant lives with the shared mask rule in
 // src/display-names.ts (one rule, one home — sellerToPublic masks through
@@ -161,7 +161,11 @@ export function buyerFirstName(displayName: string): string {
 export function buyerFirstNameSnapshot(displayName: string, email: string | null): string {
   const trimmed = displayName.trim();
   const firstWord = trimmed ? trimmed.split(/\s+/)[0]! : "";
-  const masked = maskEmailDerivedHandle(firstWord, emailLocalPart(email), MASKED_BUYER_FIRST_NAME);
+  // F1 + THI-3462 (maskPublicName): an email-derived handle never snapshots,
+  // and neither does contact-channel content smuggled through a pre-THI-3462
+  // signup name. The read path re-masks (defense in depth), so both legacy
+  // and future rows stay covered even if a snapshot predates either rule.
+  const masked = maskPublicName(firstWord, emailLocalPart(email), MASKED_BUYER_FIRST_NAME);
   return masked === firstWord ? buyerFirstName(displayName) : masked;
 }
 
@@ -558,16 +562,18 @@ export async function listSellerReviews(input: ListSellerReviewsInput): Promise<
       id: r.id,
       rating: r.rating,
       text: r.text,
-      // Read-time F1 mask (THI-979): rows stored before the insert-path fix
-      // can carry an email-derived handle, so the public surface never
-      // trusts the stored snapshot alone. The stored snapshot is a first
-      // word capped at MAX_BUYER_FIRST_NAME_CHARS, hence a snapshot taken
-      // from a longer local-part is its prefix — compare in that projection
-      // space (a no-op slice, i.e. the plain exact match, for normal
-      // handles). Runs on every published row, so the invariant
-      // "public payloads never carry an email-derived first name" holds for
-      // both legacy and new rows.
-      first_name: maskEmailDerivedHandle(
+      // Read-time F1 + THI-3462 mask (maskPublicName): rows stored before
+      // the insert-path fix can carry an email-derived handle, and any row
+      // can carry contact-channel content smuggled through a pre-THI-3462
+      // signup name — so the public surface never trusts the stored snapshot
+      // alone. The stored snapshot is a first word capped at
+      // MAX_BUYER_FIRST_NAME_CHARS, hence a snapshot taken from a longer
+      // local-part is its prefix — compare in that projection space (a no-op
+      // slice, i.e. the plain exact match, for normal handles). Runs on
+      // every published row, so the invariant "public payloads never carry
+      // an email-derived or contact-bearing first name" holds for both
+      // legacy and new rows.
+      first_name: maskPublicName(
         r.buyer_first_name,
         emailLocalPart(r.buyer_email)?.slice(0, MAX_BUYER_FIRST_NAME_CHARS),
         MASKED_BUYER_FIRST_NAME,

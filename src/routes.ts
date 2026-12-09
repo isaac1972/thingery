@@ -38,6 +38,7 @@ import {
   type SignupRow,
 } from "./auth.js";
 import { sendMail, type MailMessage } from "./mailer.js";
+import { screenDisplayName, DISPLAY_NAME_CONTACT_MESSAGE } from "./contact-scrub.js";
 import { renderEmailVerification } from "./notify/templates.js";
 import { parseNotificationPrefs, sanitizePrefsUpdate } from "./notify/prefs.js";
 import { verifyDigestUnsubscribeToken } from "./notify/digest.js";
@@ -265,6 +266,16 @@ api.post("/signup", asyncHandler(async (req: Request, res: Response) => {
   const parsed = signupSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Valid email and a password of at least 8 characters are required." });
+    return;
+  }
+  // THI-3462 (L1, CEO-approved proposal on THI-980): a display name
+  // publishes on public surfaces, so contact-channel content is rejected at
+  // the write path — the same reject-never-rewrite posture as wanted
+  // listings and reviews (THI-439). The message is generic (never names the
+  // rule) so a hit cannot be used as an oracle to evade the screening.
+  // Legacy rows are covered by the read-time mask (maskPublicName).
+  if (parsed.data.name !== undefined && screenDisplayName(parsed.data.name) !== null) {
+    res.status(400).json({ error: DISPLAY_NAME_CONTACT_MESSAGE });
     return;
   }
   const email = parsed.data.email.toLowerCase();
