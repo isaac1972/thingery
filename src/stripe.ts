@@ -677,6 +677,42 @@ export class PayoutScheduleNotManualError extends Error {
   }
 }
 
+/** THI-2662 (THI-2659 F2): a whole-balance payout was refused by the
+ *  choke-point gate because the RA5 ops fraud withhold —
+ *  `metadata.payout_fraud_hold` on the connected account
+ *  (docs/deploy-vps.md §5.7) — is active. The gate runs inside
+ *  createWholeBalancePayout BEFORE any balance read or payouts.create, so
+ *  this error can never describe a partial state. Refusal mapping happens
+ *  at the caller: the manual endpoint maps it to a deliberately neutral
+ *  409 `payout_hold_active` (+ `payout_fraud_hold_block` security event);
+ *  the sweep classifies it as its withhold path (hold extension + alert).
+ *  Never surface the flag or its cause to the seller. */
+export class PayoutFraudHoldError extends Error {
+  constructor(readonly stripeAccountId: string) {
+    super(`payout withheld: ops fraud hold active for ${stripeAccountId}`);
+    this.name = "PayoutFraudHoldError";
+  }
+}
+
+/** Canonical parser for the RA5 ops fraud indicator (docs/deploy-vps.md
+ *  §5.7, THI-2662): ops sets `metadata.payout_fraud_hold` to exactly "1"
+ *  ("true" accepted for safety) during the T−72h out-of-band verification.
+ *  ONE parser, one truthiness rule — balance-sweep.ts imports this instead
+ *  of keeping a local copy. Case-sensitive allowlist: unset/"0"/"false"/
+ *  anything else is OFF. */
+export function fraudFlagFromMetadata(metadata: Record<string, string> | undefined | null): boolean {
+  return ["1", "true"].includes(String(metadata?.payout_fraud_hold ?? ""));
+}
+
+/** Decision-time fraud re-check (THI-2662 — THI-2659 F2): one fresh,
+ *  uncached accounts.retrieve immediately before money movement — the same
+ *  freshness standard the sweep's F1 fix set. Fail closed: a failed
+ *  retrieve propagates and no payout create has run. */
+async function freshFraudFlag(accountId: string, stripe: Stripe): Promise<boolean> {
+  const account = await stripe.accounts.retrieve(accountId);
+  return fraudFlagFromMetadata(account.metadata);
+}
+
 /** Set the payout schedule to manual via /v1/balance_settings (probe-accepted
  *  for `dashboard: none`; seller-balance spec §S1, SB-1). Confirms the
  *  RESPONSE reads interval=manual — an accepted-but-unapplied call must
@@ -1109,9 +1145,13 @@ async function readAvailableBalance(
  *  with available amount > 0, each carrying EXACTLY the read available amount
  *  as the API-required explicit `amount` (O1 — the amount is server-derived
  *  and can never be client-shaped). Serialized per account by the
- *  single-flight gate; re-asserts the manual schedule per call (§S5).
- *  Refusal mapping happens at the caller: PayoutScheduleNotManualError →
- *  `payout_schedule_not_manual`, PayoutBalanceConflictError →
+ *  single-flight gate; re-asserts the manual schedule per call (§S5), then
+ *  runs the fraud-hold choke-point gate on a fresh flag read (THI-2662 —
+ *  every whole-balance path crosses this one function, so the RA5 ops
+ *  withhold is enforced by construction). Refusal mapping happens at the
+ *  caller: PayoutScheduleNotManualError → `payout_schedule_not_manual`,
+ *  PayoutFraudHoldError → `payout_hold_active` (neutral; endpoint) or the
+ *  sweep's withhold classification, PayoutBalanceConflictError →
  *  `payout_balance_conflict`. */
 export async function createWholeBalancePayout(
   accountId: string,
@@ -1122,6 +1162,14 @@ export async function createWholeBalancePayout(
     // §S5: manual schedule re-asserted per request — a schedule drift back to
     // automatic must stop money movement here, not at Stripe's next sweep.
     await setManualPayoutSchedule(accountId, stripe);
+
+    // THI-2662 (THI-2659 F2): decision-time fraud re-check on a fresh,
+    // uncached read — inside the single-flight so a queued second call
+    // re-reads the flag after the first settles. Fail closed: a failed read
+    // throws here, before any balance read or payouts.create.
+    if (await freshFraudFlag(accountId, stripe)) {
+      throw new PayoutFraudHoldError(accountId);
+    }
 
     const minEurCents = options.manualMinEurCents ?? 0;
     let available = await readAvailableBalance(accountId, stripe);

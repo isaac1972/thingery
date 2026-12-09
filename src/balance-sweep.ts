@@ -18,7 +18,13 @@
 
 import { pool } from "./db.js";
 import { orderFlowConfig } from "./config.js";
-import { getStripe, createWholeBalancePayout, PayoutScheduleNotManualError } from "./stripe.js";
+import {
+  getStripe,
+  createWholeBalancePayout,
+  PayoutScheduleNotManualError,
+  PayoutFraudHoldError,
+  fraudFlagFromMetadata,
+} from "./stripe.js";
 import { planOperatorAlert } from "./notify/operator.js";
 import { planAccountNotification } from "./notify/items.js";
 import type Stripe from "stripe";
@@ -157,12 +163,6 @@ async function accountFacts(accountId: string, stripe: Stripe): Promise<AccountF
     bankCount: account.external_accounts?.data?.length ?? 0,
     fraudFlag: fraudFlagFromMetadata(account.metadata),
   };
-}
-
-/** RA5 fraud indicator (docs/deploy-vps.md §5.7): ops sets
- *  `metadata.payout_fraud_hold` during the T−72h out-of-band verification. */
-function fraudFlagFromMetadata(metadata: Record<string, string> | undefined | null): boolean {
-  return ["1", "true"].includes(String(metadata?.payout_fraud_hold ?? ""));
 }
 
 /** Decision-time fraud re-check (Security review THI-2659 F1): the
@@ -573,7 +573,18 @@ export async function runBalanceSweep(opts: BalanceSweepOptions = {}): Promise<S
         state.classification = "paid";
         await notifyAutoTransfer(candidate, payouts, now);
       } catch (err) {
-        if (err instanceof PayoutScheduleNotManualError) {
+        if (err instanceof PayoutFraudHoldError) {
+          // Choke-point race (THI-2662 PR-B): the flag landed between this
+          // path's decision-time re-check above and the gate's own fresh
+          // read inside createWholeBalancePayout. The gate refused before
+          // any money moved (fail closed) — classify as the RA5 withhold
+          // NOW (hold extension + deadline_withhold alert), not on the
+          // next daily run. Same flag ⇒ same handling on every path.
+          state.classification = "withheld_fraud";
+          state.deadlineTier = tier;
+          state.detail = "fraud flag raised at the payout gate (choke-point race)";
+          await withholdForFraud(candidate, alertRefs, now);
+        } else if (err instanceof PayoutScheduleNotManualError) {
           // Schedule drift (§S1): F3's flip gate + the endpoints assert
           // manual; the sweep re-asserts via createWholeBalancePayout and a
           // failure here means the repair path is broken — page once/day.
@@ -599,9 +610,24 @@ export async function runBalanceSweep(opts: BalanceSweepOptions = {}): Promise<S
         }
       }
     } catch (err) {
-      state.classification = "sweep_error";
-      state.detail = (err as Error).message;
-      console.error(`[balance-sweep] account ${candidate.accountId} failed:`, (err as Error).message);
+      if (err instanceof PayoutFraudHoldError) {
+        // Outer choke-point race (THI-2662 PR-B): covers the T−24h override
+        // path (payWholeBalance is not in the inner try) and any other
+        // PayoutFraudHoldError escaping this account's block — e.g. the
+        // flag landing between the override's decision-time re-check and
+        // the gate's fresh read. The gate refused before any money moved;
+        // withhold now (hold extension + deadline_withhold alert) instead
+        // of a bare sweep_error that would delay the re-arm a day.
+        // (tier/alertRefs are inner-try locals — the withhold alert simply
+        // reports "no ladder alert ids" from here; deadlineTier stays 0.)
+        state.classification = "withheld_fraud";
+        state.detail = "fraud flag raised at the payout gate (choke-point race)";
+        await withholdForFraud(candidate, [], now);
+      } else {
+        state.classification = "sweep_error";
+        state.detail = (err as Error).message;
+        console.error(`[balance-sweep] account ${candidate.accountId} failed:`, (err as Error).message);
+      }
     }
   }
 
