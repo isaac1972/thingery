@@ -1,0 +1,94 @@
+name: gate-coverage
+
+# Mechanical pre-merge approval-coverage gate (ADR 0007, appended 2026-12-04;
+# THI-2645, the THI-2644 remediation). Runs the standing SOP verification
+# (scripts/check-merge-gate.mjs --verify-pr, THI-2394) as a REQUIRED status
+# check on main, so a PR whose approvals do not cover the exact head about to
+# merge is refused by GitHub itself — the repaint-merge class (a stale
+# approval whose body pins a superseded head while reviewDecision reads
+# APPROVED) can no longer merge on agent discipline alone.
+#
+# Check name: `gate-coverage` (the job id/name below) — listed under required
+# status checks on main; nothing else in the protection baseline changes.
+#
+# Triggers: `opened`/`synchronize`/`reopened` cover every new or pushed head;
+# `pull_request_review` (submitted/dismissed) re-runs the gate when coverage
+# itself changes without a push — an approval never pushes a commit, so
+# without the review events a fresh approval at the head could never turn a
+# stale red check green; a dismissal re-runs and must go red (fail-closed).
+# pull_request_review has no branch filter, so the job self-guards to
+# PRs targeting main (non-main PRs get no check — main is the only
+# protected base).
+#
+# Exit contract (scripts/check-merge-gate.mjs --verify-pr): 0 = coverage
+# proven at the live head (job green); 3 = no approval covers the live head,
+# 5 = PR not open / not to main, 7 = S0 pull-ref desync, 2 = usage/API error
+# — any nonzero fails the check, with the script's verdict line (it names the
+# exact missing coverage) emitted as a ::error annotation. --verbose leaves
+# the full per-reviewer audit trail in the job log.
+#
+# Races are fail-closed: check runs key to the event's head SHA, every head
+# change (synchronize) triggers a fresh run, and dismiss_stale_reviews +
+# require_last_push_approval (already on) cover the approval side. A green
+# run at head A never licenses a merge of head B.
+#
+# Permissions are read-only; the script uses only the built-in GITHUB_TOKEN
+# (no secrets, no PATs). `actions: read` serves the rule-v2 path (rule v2 is
+# ACTIVATED, THI-3078: --verify-pr reads the check-runs on the tip for the
+# S1 freshness evidence, so the grant is load-bearing today).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read        # checkout + branch-ref reads (S0 desync guard)
+  pull-requests: read   # PR + review reads (coverage rules)
+  actions: read         # check-runs on the tip (rule v2, post-flip)
+
+concurrency:
+  group: gate-coverage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate-coverage:
+    if: github.event_name != 'pull_request_review' || github.event.pull_request.base.ref == 'main'
+    name: gate-coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify approval coverage at the live head
+        id: verify
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set +e
+          node scripts/check-merge-gate.mjs --verify-pr "$PR_NUMBER" --verbose > gate-coverage.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          cat gate-coverage.log
+          exit 0
+
+      - name: Refuse (annotate with the verdict line)
+        if: ${{ always() && steps.verify.outputs.exit != '0' }}
+        env:
+          EXIT: ${{ steps.verify.outputs.exit }}
+        run: |
+          verdict=""
+          if [ -f gate-coverage.log ]; then
+            verdict="$(tail -n 1 gate-coverage.log)"
+          fi
+          if [ -z "$verdict" ]; then
+            verdict="gate-coverage: verify step produced no verdict (see job log above)"
+          fi
+          echo "::error title=gate-coverage refused (exit ${EXIT})::${verdict}"
+          exit 1
