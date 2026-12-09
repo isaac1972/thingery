@@ -25,7 +25,23 @@ name: gate-coverage
 # 5 = PR not open / not to main, 7 = S0 pull-ref desync, 2 = usage/API error
 # — any nonzero fails the check, with the script's verdict line (it names the
 # exact missing coverage) emitted as a ::error annotation. --verbose leaves
-# the full per-reviewer audit trail in the job log.
+# the full per-reviewer audit trail in the job log, displayed with
+# annotation-shaped lines (leading `::`) stripped so attacker-controlled
+# review text cannot forge job-log annotations (THI-3485 R-L2; the raw log
+# file stays on disk and is what the refuse step reads).
+#
+# Self-integrity step (THI-3485 R-L1, defense in depth): `pull_request` runs
+# take the workflow definition from the merge ref, so a PR that edits THIS
+# file would otherwise execute its own tampered copy of the required check
+# (known GitHub required-checks limitation class). The first step therefore
+# refuses (nonzero exit) when the merge-ref copy of gate-coverage.yml differs
+# from both the event's base snapshot and the live base branch tip — both are
+# approved-on-main definitions; anything else is tampering. Bootstrap window:
+# until this file first lands on the base there is no baseline to compare
+# against, so the step passes (and says so) — the check activates at merge.
+# Known residual: a rewrite that ALSO deletes this step cannot self-detect;
+# that class stays covered by the required approving review and the
+# gate-integrity retrospective detector.
 #
 # Races are fail-closed: check runs key to the event's head SHA, every head
 # change (synchronize) triggers a fresh run, and dismiss_stale_reviews +
@@ -63,6 +79,30 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Gate workflow self-integrity (merge-ref copy must match base)
+        id: integrity
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -e
+          wf=".github/workflows/gate-coverage.yml"
+          git fetch --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:$wf" 2>/dev/null; then
+            echo "gate self-integrity: ${wf} is absent at base ${BASE_SHA:0:12} — this PR introduces the gate; nothing to compare against (bootstrap window ends at merge)"
+            exit 0
+          fi
+          git fetch --depth=1 origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          # Fail closed unless the definition actually running (the merge-ref
+          # copy) is byte-identical to the base snapshot or the live base tip.
+          if git diff --quiet HEAD "$BASE_SHA" -- "$wf" \
+            || git diff --quiet HEAD "refs/remotes/origin/${BASE_REF}" -- "$wf"; then
+            echo "gate self-integrity OK: merge-ref copy of ${wf} matches ${BASE_REF}"
+            exit 0
+          fi
+          echo "::error title=gate-coverage self-integrity failure::${wf} on the merge ref differs from ${BASE_REF} — a PR must not modify the gate definition that judges it"
+          exit 1
+
       - name: Verify approval coverage at the live head
         id: verify
         env:
@@ -75,11 +115,15 @@ jobs:
           code=$?
           set -e
           echo "exit=$code" >> "$GITHUB_OUTPUT"
-          cat gate-coverage.log
+          # THI-3485 R-L2: display the audit trail without annotation-shaped
+          # lines (leading `::`) so review-controlled text can never forge
+          # job-log annotations; the raw log file stays intact for the
+          # refuse step below.
+          grep -v '^::' gate-coverage.log || true
           exit 0
 
       - name: Refuse (annotate with the verdict line)
-        if: ${{ always() && steps.verify.outputs.exit != '0' }}
+        if: ${{ always() && (steps.integrity.outcome == 'failure' || steps.verify.outputs.exit != '0') }}
         env:
           EXIT: ${{ steps.verify.outputs.exit }}
         run: |
@@ -88,7 +132,7 @@ jobs:
             verdict="$(tail -n 1 gate-coverage.log)"
           fi
           if [ -z "$verdict" ]; then
-            verdict="gate-coverage: verify step produced no verdict (see job log above)"
+            verdict="gate-coverage: no verify verdict (workflow self-integrity failure or missing log; see job log above)"
           fi
-          echo "::error title=gate-coverage refused (exit ${EXIT})::${verdict}"
+          echo "::error title=gate-coverage refused (exit ${EXIT:-integrity})::${verdict}"
           exit 1
