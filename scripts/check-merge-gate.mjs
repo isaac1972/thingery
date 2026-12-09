@@ -970,6 +970,21 @@ function alertBody(window_, prs, violations, details, protection, drift, fp, cit
           : `unreadable (${protection.detail})`
     }`,
   );
+  if (protection.state !== "read" && protection.state !== "unprotected") {
+    // THI-2645: state the known limitation instead of a bare 403 — the
+    // Actions GITHUB_TOKEN cannot read protection config (`administration` is
+    // not a valid workflow permission scope; granting it startup-failed every
+    // run historically), so the detector cannot verify its own baseline. The
+    // baseline is verified owner-scope out-of-band (THI-1061 pattern).
+    out.push("");
+    out.push(
+      "> Limitation: the Actions GITHUB_TOKEN cannot read branch-protection config" +
+        " (`administration` is not a valid workflow permission scope — adding it to this" +
+        " workflow startup-failed every run historically), so this alert cannot verify its" +
+        " own protection baseline; the baseline is verified owner-scope out-of-band" +
+        " (required count 1, dismiss_stale_reviews, require_last_push_approval, enforce_admins).",
+    );
+  }
   if (violations.length) {
     out.push("");
     out.push(`### Merged to \`${BASE_BRANCH}\` with zero valid approvals`);
