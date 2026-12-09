@@ -528,6 +528,21 @@ the package is registry-private by default, so an anonymous/self-hoster pull nee
 covers it. `APP_IMAGE_TAG` in the VPS `.env` pins an arbitrary existing tag (e.g. the
 previous commit's `sha-…`) for an outage-style rollback without a git revert.
 
+**Pinned-rollback caveat (THI-3441, review finding 7 on THI-3440).** A pinned-tag deploy
+reports the **pinned (older) commit** in `/healthz`, so the workflow's
+`EXPECT_COMMIT=github.sha` deploy smoke fails by design — that red run is the intended
+fail-closed signal for an intentional rollback, not a broken deploy. Verify manually
+against the pinned commit instead (the commit is the tag suffix):
+
+```bash
+EXPECT_COMMIT=$(sed -n 's/^APP_IMAGE_TAG=sha-//p' /opt/thingery/.env | tail -n1) bash scripts/prod-smoke.sh
+```
+
+The pin also **persists** in `/opt/thingery/.env` across later deploys until removed: a
+forgotten pin keeps every subsequent deploy on the old image, and the repeatedly failing
+commit smoke is the tripwire that catches it. Clear `APP_IMAGE_TAG` (comment it out)
+once the incident is over to resume tracking `sha-<commit>`.
+
 One-time upgrade note (THI-1706): since the compose network went IPv6-enabled
 (see the `networks:` block in `docker-compose.prod.yml`), the first
 `docker compose up -d` after pulling this change recreates the network and
