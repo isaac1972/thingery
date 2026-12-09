@@ -1,9 +1,27 @@
 import { pool } from "../src/db.js";
-import { createSeller, newApiKey } from "../src/auth.js";
+import { apiKeyHash, apiKeyPrefix, newApiKey } from "../src/auth.js";
+import { screenDisplayName } from "../src/contact-scrub.js";
 import { createItem } from "../src/items.js";
 
+// THI-3481 R2: the exported unscreened display_name write path
+// (createSeller) is deleted from src/auth.ts — the only remaining app
+// write paths screen the name (signup screens in src/routes.ts before
+// createAccount; regenerating keys never touches display_name). The seed
+// keeps its demo insert but obeys the same invariant: screen before
+// insert, fail loudly rather than become a bypass.
+const DEMO_SELLER_NAME = "Demo Seller";
+if (screenDisplayName(DEMO_SELLER_NAME)) {
+  throw new Error(`seed display name "${DEMO_SELLER_NAME}" trips contact screening`);
+}
+
 const key = process.env.DEMO_SELLER_KEY || newApiKey();
-const seller = await createSeller("Demo Seller", key);
+const { rows } = await pool.query<{ id: string; display_name: string }>(
+  // THI-158 contract: hash-only insert — the plaintext column is gone.
+  `INSERT INTO sellers (api_key_hash, api_key_prefix, api_key_created_at, display_name)
+   VALUES ($1, $2, now(), $3) RETURNING id, display_name`,
+  [apiKeyHash(key), apiKeyPrefix(key), DEMO_SELLER_NAME],
+);
+const seller = rows[0];
 
 const seedItems = [
   {
