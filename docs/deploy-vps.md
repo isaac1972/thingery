@@ -512,6 +512,22 @@ require the new columns; applying first avoids a window where authenticated traf
 ADR 0009) live in `docs/db-migrations.md`. It also exports `GIT_COMMIT`/`BUILD_TIME` before
 building, so `/healthz` reports the deployed commit.
 
+Since THI-3066 the app image is built **off-box** whenever possible: before the SSH step,
+the same workflow builds the `runtime` stage (the exact stage the THI-2333 CI gate builds)
+and pushes it to `ghcr.io/thingery/thingery-app:sha-<commit>`, with `GIT_COMMIT`/`BUILD_TIME`
+baked at CI time so `/healthz` build-info semantics are unchanged (THI-68) and the deploy
+smoke's `EXPECT_COMMIT=github.sha` still matches. The wrapper then pulls that image only
+when the local store cannot satisfy the resolved reference (the THI-751 pattern), and falls
+back to the documented on-box build when the image is missing everywhere — a ghcr outage,
+a missing registry login, or a compose file from before this change degrades deploy speed,
+not availability. Two sharp edges worth knowing: compose v2 `pull` exits 0 **without
+pulling** for a service that has no `image:` key (the pre-THI-3066 compose), so the wrapper
+re-inspects the reference after the pull and treats a no-show as missing-everywhere; and
+the package is registry-private by default, so an anonymous/self-hoster pull needs
+`docker login ghcr.io` first (as the user running compose) — otherwise the fallback build
+covers it. `APP_IMAGE_TAG` in the VPS `.env` pins an arbitrary existing tag (e.g. the
+previous commit's `sha-…`) for an outage-style rollback without a git revert.
+
 One-time upgrade note (THI-1706): since the compose network went IPv6-enabled
 (see the `networks:` block in `docker-compose.prod.yml`), the first
 `docker compose up -d` after pulling this change recreates the network and
@@ -683,8 +699,31 @@ CONF
      echo "thingery-deploy: WARNING $build_lock missing (tmpfiles.d not provisioned? §5.0 step 2); builds run WITHOUT serialization (THI-3067)" >&2
      build_lock=/dev/null
    fi
-   flock -w 900 "$build_lock" \\
-     docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml up -d --build
+   # THI-3066: prefer the CI-built app image. The workflow above pushes
+   # ghcr.io/thingery/thingery-app:sha-<commit> (runtime stage, GIT_COMMIT/
+   # BUILD_TIME baked) before the SSH step; pull only when the local store
+   # cannot satisfy the resolved reference (THI-751 pattern). The pull arm
+   # re-inspects after `pull app`: compose v2 pull exits 0 WITHOUT pulling
+   # for a service that has no image: key yet (compose predating this
+   # change) — a no-show is treated as missing-everywhere. Missing-
+   # everywhere falls back to the on-box build below, so a ghcr outage or a
+   # missing registry login (the package is private) never turns a deploy
+   # red. APP_IMAGE_TAG in /opt/thingery/.env pins an existing tag (e.g. the
+   # previous commit's sha-…) for an outage-style rollback.
+   app_tag=$(sed -n 's/^APP_IMAGE_TAG=//p' /opt/thingery/.env | tail -n 1)
+   export APP_IMAGE_TAG="${app_tag:-sha-$GIT_COMMIT}"
+   app_image="ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG}"
+   compose="docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml"
+   if docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image is local, skipping pull (THI-3066)"
+     $compose up -d
+   elif $compose pull app && docker image inspect "$app_image" >/dev/null 2>&1; then
+     echo "thingery-deploy: app image $app_image pulled from ghcr (THI-3066)"
+     $compose up -d
+   else
+     echo "thingery-deploy: $app_image missing everywhere, falling back to on-box build (THI-3066)"
+     flock -w 900 "$build_lock" $compose up -d --build
+   fi
    # THI-1671 tripwire: verify the deploy did not recreate caddy without the web
    # overlay; if it did, run the documented restore immediately, then fail the run.
    caddy_label=$(docker inspect thingery-caddy-1 \
