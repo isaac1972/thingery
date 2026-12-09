@@ -27,6 +27,8 @@ import { mountApiRoutes } from "../src/routes.js";
 import { pool } from "../src/db.js";
 import {
   screenDisplayName,
+  screenContactInfo,
+  screenReviewText,
   DISPLAY_NAME_CONTACT_MESSAGE,
 } from "../src/contact-scrub.js";
 import {
@@ -67,6 +69,49 @@ describe("screenDisplayName: every rule family fires on a display name", () => {
     expect(screenDisplayName("Renée Dupont")).toBeNull();
     expect(screenDisplayName("José García Jr.")).toBeNull();
     expect(screenDisplayName("Anna")).toBeNull();
+  });
+});
+
+// THI-3481 R1 regression: the rules are ASCII-oriented, so compatibility
+// renderings (NFKC foldables) and zero-width injections used to evade every
+// screened field. Each expectation below FAILS against pre-fold code — the
+// inputs all screened clean there (verified on 63502b9).
+describe("screenText folds before matching (THI-3481 R1, fails on old code)", () => {
+  it("full-width service word hits in a display name", () => {
+    expect(screenDisplayName("ｗｈａｔｓａｐｐ")?.rule).toBe("service_word");
+    expect(screenDisplayName("ＷｈａｔｓＡｐｐ ｕｓｅｒ")?.rule).toBe("service_word");
+  });
+
+  it("zero-width-injected service word hits", () => {
+    expect(screenDisplayName("wha\u200Btsapp jane")?.rule).toBe("service_word");
+    expect(screenDisplayName("tele\u200Cgram me")?.rule).toBe("service_word");
+  });
+
+  it("full-width digits fold into a phone hit", () => {
+    expect(screenDisplayName("＋４４ ７７００ ９００１２３")?.rule).toBe("phone");
+  });
+
+  it("full-width @ folds into an email hit", () => {
+    expect(screenDisplayName("jane.doe＠proton.me")?.rule).toBe("email");
+  });
+
+  it("the fold applies at the shared choke point: title/notes/review too", () => {
+    expect(
+      screenContactInfo({ title: "Vintage camera", notes: "reply on ｗｈａｔｓａｐｐ" })?.field,
+    ).toBe("notes");
+    expect(screenReviewText("find me ｗｈａｔｓａｐｐ ｕｓｅｒ")?.rule).toBe("service_word");
+  });
+
+  it("FP guard: folding must not reject legit names (raw storage unchanged)", () => {
+    // Composed and decomposed accents NFKC to the same clean form.
+    expect(screenDisplayName("Renée Dupont")).toBeNull();
+    expect(screenDisplayName("Rene\u0301e Dupont")).toBeNull();
+    // Ligature ﬁ folds to "fi" — still no rule fires.
+    expect(screenDisplayName("ﬁne art ﬁlms")).toBeNull();
+    // Zero-width inside a clean name: stripped for screening, still clean.
+    expect(screenDisplayName("Ma\u200Bría")).toBeNull();
+    // Full-width ASCII letters that form no service word stay clean.
+    expect(screenDisplayName("Ａｎｎａ")).toBeNull();
   });
 });
 
@@ -258,6 +303,19 @@ describe("L1: POST /api/signup rejects a contact-bearing name (fails on old code
       const res = await signup(base, "203.0.113.13");
       expect(res.status).toBe(500);
       expect(await res.json()).toEqual({ error: "Something went wrong. Please try again." });
+    });
+  });
+
+  // THI-3481 R1 end-to-end: a compatibility rendering of a service word
+  // must reach the same L1 rejection (pre-fold code returned the generic
+  // 500 — the screen passed and the fault-injected data layer owned it).
+  it("full-width evasions hit the L1 signup reject too (fails on old code)", async () => {
+    querySpy.mockRejectedValue(new Error("no db in this test"));
+    await withServer(async (base) => {
+      const res = await signup(base, "203.0.113.13", "ｗｈａｔｓａｐｐ ｕｓｅｒ");
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: DISPLAY_NAME_CONTACT_MESSAGE });
+      expect(querySpy).not.toHaveBeenCalled();
     });
   });
 });

@@ -55,6 +55,27 @@ const HANDLE = /(?:^|[^@\w])@([A-Za-z0-9_]{2,30})\b/;
 // runs (dates, "size 43") never trip.
 const PHONE = /\+?[0-9][0-9\s().-]{5,}[0-9]/g;
 
+// THI-3481 R1: zero-width characters (ZWSP/ZWNJ/ZWJ, word joiner, BOM)
+// split a service word or digit run into pieces the ASCII rules never see
+// ("wha\u200Btsapp"). Stripped during screening only — never from stored
+// or published values. Over-blocking direction accepted, same posture as
+// every rule here: a legit ZWNJ-using name is rephraseable, a folded
+// contact string is a fraud vector.
+const ZERO_WIDTH = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
+
+/** Screening identity for every screened text field (THI-3481 R1): the
+ *  rules below are ASCII-oriented, so raw text is canonicalized first —
+ *  NFKC folds compatibility forms back to ASCII (full-width ｗｈａｔｓａｐｐ
+ *  → "whatsapp", ＠ → "@", full-width digits → ASCII digits), and the
+ *  zero-width family is dropped. Applied inside the ONE choke point so
+ *  title, notes, review and display_name all inherit it; stored values are
+ *  never rewritten (reject-never-rewrite). Known limit: NFKC does not fold
+ *  cross-script confusables (Cyrillic "а" in "whаtsapp" survives) — noted
+ *  residual, separate ticket if the fraud cost ever demands it. */
+function foldForScreening(text: string): string {
+  return text.normalize("NFKC").replace(ZERO_WIDTH, "");
+}
+
 const RULE_PATTERNS: Array<{ rule: ContactScrubRule; re: RegExp }> = [
   { rule: "url", re: URL },
   { rule: "email", re: EMAIL },
@@ -62,7 +83,11 @@ const RULE_PATTERNS: Array<{ rule: ContactScrubRule; re: RegExp }> = [
 ];
 
 /** Screens one field's text; returns the first hit or null. */
-function screenText(text: string, field: ScreenedField): ContactScrubHit | null {
+function screenText(rawText: string, field: ScreenedField): ContactScrubHit | null {
+  // THI-3481 R1: match on the folded form (foldForScreening above); the
+  // `match` substring may come from that form but is never logged or
+  // serialized — messages use only rule + field.
+  const text = foldForScreening(rawText);
   for (const { rule, re } of RULE_PATTERNS) {
     const m = text.match(re);
     if (m) return { rule, field, match: m[0] };
