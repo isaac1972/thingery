@@ -1,8 +1,8 @@
 # ADR 0007: Second reviewer identity (`thingery-review-bot`) and the 1-review merge gate
 
-- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage. Amended 2026-12-04 (THI-2649; origin: the PR #508 stale-approval treadmill, THI-2633/THI-2643; codified THI-2650): Consequences gain the **gated-PR-first merge-order rule** (default ordering for merges into `main`; an explicitly authorized freeze window supersedes) and the **BEHIND-is-blocking rule** — under strict up-to-date branch protection, `mergeStateStatus: BEHIND` blocks a merge attempt instead of being informational. Amended 2026-12-06 (THI-3078; trigger: incident THI-3057, public #556; Security review + CEO sign-off recorded on the change PR): rule v2 is **ACTIVATED** on the public repo — `RULE_V2_SINCE = 2026-12-06T12:00:00Z`, the platform THI-3071 declared instant — see the rule-v2-activation amendment at the end of this ADR
+- **Status:** Accepted, amended 2026-10-31 (board ruling THI-225; security review THI-224; implementation THI-446). Reviewer identity amended from GitHub App to machine user after live drill evidence — see Decision. Amended 2026-11-17 (THI-957): Decision 3 credential-delivery wording aligned with the implemented runtime-scoped env mechanism; approve-last rule added to Consequences (review-attachment race observed on PR #316). Amended 2026-11-19 (THI-1074; CEO decision from the THI-1054 sweep review THI-1057): Decision 6 adds a **named second reviewer for Security-authored PRs**, and Decision 3's "Security never authors PRs" assumption is corrected — see the exception record for PR #339. Amended 2026-11-21 (THI-836): a Security-owned scheduled sweep re-queues mechanical re-approval for approvals dismissed by a push. Amended 2026-11-24 (THI-1375; security review THI-1377): Decision 6 gains the **proven-pure update-merge carve-out** — a named second review survives a pure update-merge of `origin/main` when the executor sha256-proves the PR patch byte-identical in the PR thread; approve-last and void-on-any-other-push are unchanged (motivating case: PR #375). Amended 2026-11-26 (THI-1641; origin: THI-1634 verdict on PR #401): Decision 7 adds the **verdict-backed approval rule** — every bot approval must cite a verdict on the review issue submitted at or before the approval, review runs are single-flight per review issue, and an approval without a corresponding verdict is suspect — investigate, never auto-trusted. Amended 2026-11-29 (THI-1989; Security review THI-1991, R1–R3; implementation THI-1997): Decision 7 adds submission-integrity mandates — read-back citations, unconditional citation, pre-submit dedupe, helper-mandatory submissions, live-head pinning (R1), citation-copy binding (R2), verdict-record head-pin format — effective at the submission helper's merge date; the detection control gains body-pinned head coverage. Amended 2026-12-04 (THI-2649; origin: the PR #508 stale-approval treadmill, THI-2633/THI-2643; codified THI-2650): Consequences gain the **gated-PR-first merge-order rule** (default ordering for merges into `main`; an explicitly authorized freeze window supersedes) and the **BEHIND-is-blocking rule** — under strict up-to-date branch protection, `mergeStateStatus: BEHIND` blocks a merge attempt instead of being informational. Amended 2026-12-06 (THI-3078; trigger: incident THI-3057, public #556; Security review + CEO sign-off recorded on the change PR): rule v2 is **ACTIVATED** on the public repo — `RULE_V2_SINCE = 2026-12-06T12:00:00Z`, the platform THI-3071 declared instant — see the rule-v2-activation amendment at the end of this ADR. Amended 2026-12-09 (THI-2645, remediating THI-2644): the THI-2394 standing pre-merge SOP gains mechanical enforcement — the `--verify-pr` verdict additionally runs as the required `gate-coverage` status check on every PR to `main` (appended amendment at the end of this ADR)
 - **Date:** 2026-10
-- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR), THI-2385 (CTO Decision 1: public-repo scope ruling — raw `gh pr merge` + pre-merge coverage verification is the sanctioned public path; the driver stays platform-scoped), THI-2318 (platform rule v2: `scripts/approval-validity.mjs`, Security sign-off THI-2328), THI-2394 (rule-v2 companion + `--verify-pr` standing SOP; this amendment), THI-2627 (sweep checklist that mislabeled BEHIND informational), THI-2633 + PR #508 (stale-approval treadmill evidence: four proven-pure update-merge rounds), THI-2643 (one-shot freeze that landed it in one round), THI-2649 (standing-rule source), THI-2650 (this amendment); Amended 2026-12-04 (identity migration; THI-2214/THI-2216 plan, board direction THI-2758, security reviews THI-2601 + THI-2762): the independent approver migrates from `thingery-review-bot` to the machine user **`thingery-review-machine`** — see the identity-migration amendment at the end of this ADR; THI-3057 + public #556 (commit-id repaint accepted under v1 by the platform driver — the activation trigger), THI-3078 (rule-v2 activation on the public repo; this amendment; platform companion THI-3071 / platform PR #448)
+- **Related:** THI-36 (agents merge, no human in the loop), THI-224 (deploy-credential security review), THI-225 (merge-gate ruling), THI-449 (drill: bot approval submitted, not counted), THI-957 (approve-last rule; Decision 3 delivery wording), THI-1054 (PR sweep), THI-1057 (post-hoc review that surfaced the SoD exception), THI-1074 (named second reviewer for Security-authored PRs), THI-836 (merge-gate heal sweep), THI-1363 / PR #375 (motivating case for the update-merge carve-out), THI-1372 + THI-1374 (the observed void cycle), THI-1375 (update-merge carve-out amendment; this amendment), THI-1377 (security review of the carve-out: APPROVE, F1–F3 applied), THI-1634 (PR #401 review whose verdict surfaced the racing-duplicate anomaly), THI-1641 (verdict-backed approval rule), THI-1988 (suspect-approval audit: PRs #446/#450/#453), THI-1989 (merge-gate hardening spec; this amendment), THI-1991 (Security review of the THI-1989 spec: R1–R3), THI-1997 (amendment implementation PR), THI-2385 (CTO Decision 1: public-repo scope ruling — raw `gh pr merge` + pre-merge coverage verification is the sanctioned public path; the driver stays platform-scoped), THI-2318 (platform rule v2: `scripts/approval-validity.mjs`, Security sign-off THI-2328), THI-2394 (rule-v2 companion + `--verify-pr` standing SOP; this amendment), THI-2627 (sweep checklist that mislabeled BEHIND informational), THI-2633 + PR #508 (stale-approval treadmill evidence: four proven-pure update-merge rounds), THI-2643 (one-shot freeze that landed it in one round), THI-2649 (standing-rule source), THI-2650 (this amendment); Amended 2026-12-04 (identity migration; THI-2214/THI-2216 plan, board direction THI-2758, security reviews THI-2601 + THI-2762): the independent approver migrates from `thingery-review-bot` to the machine user **`thingery-review-machine`** — see the identity-migration amendment at the end of this ADR; THI-3057 + public #556 (commit-id repaint accepted under v1 by the platform driver — the activation trigger), THI-3078 (rule-v2 activation on the public repo; this amendment; platform companion THI-3071 / platform PR #448); THI-2644 (repaint-merge recurrence the gate closes), THI-2645 (the required `gate-coverage` check; this amendment)
 
 ## Context
 
@@ -658,3 +658,73 @@ CEO sign-off bar; v1 judging resumes for later merges; recorded history untouche
 - **(iii) Keeping the watermark dormant pending more drills.** Drills were complete
   (THI-2394) and THI-3057 demonstrated the v1 blind spot live; dormancy leaves the
   known-open class ungated on every future merge.
+
+## Amendment 2026-12-09 — mechanical pre-merge coverage gate, the required `gate-coverage` check (THI-2645)
+
+**Context.** The THI-2394 standing SOP ("run `--verify-pr <n>` before every merge") is
+agent discipline, and the repaint-merge incidents (an approval whose body pin names a
+superseded head while `reviewDecision` reads APPROVED; THI-2644 was the third
+recurrence in four days) showed discipline failing in practice. A verdict an agent
+must remember to run is not a control; Complete Mediation and Economy of Mechanism
+both point at making GitHub itself refuse the uncovered merge.
+
+**Decision.** The same verdict becomes a **required status check**:
+
+- `.github/workflows/gate-coverage.yml` runs `scripts/check-merge-gate.mjs --verify-pr
+  <n> --verbose` as a required check named `gate-coverage` on every PR to `main`.
+  Triggers: `opened`/`synchronize`/`reopened` on the PR, plus `pull_request_review`
+  `submitted`/`dismissed` — an approval never pushes a commit, so without the review
+  events a fresh approval at the head could never turn a stale red check green; a
+  dismissal re-runs the gate and must go red (fail-closed).
+- The job is green only on script exit 0 (coverage proven at the live head); any refusal
+  (exit 3 no coverage / 5 not open-to-main / 7 S0 pull-ref desync / 2 operational error)
+  fails the check with the script's verdict line as the annotation, naming the exact
+  missing coverage.
+- The verdict semantics are whatever `--verify-pr` enforces by default — since the
+  rule-v2 activation (2026-12-06 amendment) that is rule v2 (S0 desync, S1 freshness
+  from tip check-runs via `actions: read`, S2 body pin; retired identities never
+  satisfy a live gate). The check has no override flags: it cannot be weakened without
+  editing the workflow, and any workflow edit is itself a protected-path CI change.
+- **Merge SOP addition:** merges proceed only at a head where `gate-coverage` is green.
+  Until the required check is observed green in production, the merging agent
+  additionally quotes the `gate-integrity: PROVEN` line in the merge record (the
+  pre-merge check and the retrospective detector are independent controls; the quote
+  proves the agent looked at the same verdict the check saw).
+- Branch protection is unchanged apart from adding the required check: approving count
+  1, `dismiss_stale_reviews`, `require_last_push_approval`, and `enforce_admins` all
+  stand. The retrospective detector (`gate-integrity.yml`) remains the defense-in-depth
+  backstop: it audits merges after the fact and catches shapes the pre-merge check
+  cannot (admin overrides, protection flips between runs).
+- Races are fail-closed by construction: check runs key to the event's head SHA, every
+  head change triggers a fresh run, and a green run at head A never licenses a merge of
+  head B (any push voids the verdict — `dismiss_stale_reviews` plus
+  `require_last_push_approval` handle the approval side; the check re-runs at the new
+  head and must go green again).
+
+**Blast radius.** Registry-listed installs and npm self-hosters: none — repo-ops
+tooling only, no shipped-code change. Live merges: every PR to `main` now needs
+coverage mechanically proven at the exact head before GitHub accepts the merge;
+PRs already open gain the check on their next synchronize/review event. The `actions:
+read` grant is read-only and scoped to this repo's checks.
+
+**Rollback.** Remove `gate-coverage` from required status checks (owner-scope, out-of-band,
+recorded) — the standing THI-2394 SOP resumes as the sole pre-merge control; deleting the
+workflow file is a further, separately-reviewed CI change. No schema, no history rewrite.
+
+**Rejected alternatives.**
+
+- **(i) The status quo (SOP discipline alone)** — rejected: it failed three times in
+  four days (THI-2373, THI-2644, and the #508 treadmill); a rule agents must remember
+  is exactly the gap this closes.
+- **(ii) A re-run-on-merge wrapper around `gh pr merge`** — rejected: it binds only
+  agents that call the wrapper; a required status check is enforced by GitHub on every
+  merge path, including raw `gh pr merge` and any future tooling.
+- **(iii) Enforcing in the review driver only (platform-side)** — rejected: the public
+  repo accepts merges from multiple identities and paths; enforcement must live where
+  the merge happens, on the repo itself (Complete Mediation).
+
+**Detector note (same change).** When branch protection is unreadable, the
+`gate-integrity` alert body now states the known limitation instead of a bare 403: the
+Actions `GITHUB_TOKEN` cannot hold the `administration` scope, so the detector cannot
+verify its own protection baseline — the baseline is verified owner-scope out-of-band
+(THI-1061 pattern). Unit-tested.
