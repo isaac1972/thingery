@@ -149,6 +149,20 @@ describe("L2 publishing surfaces", () => {
     expect(partyDisplayName("tg @best_deals", "buyer@t.dev")).toBe(MASKED_DISPLAY_NAME);
     expect(partyDisplayName("Alice", "buyer@t.dev")).toBe("Alice");
   });
+
+  // Regression (CI-caught on PR #597): getOrderView feeds partyDisplayName
+  // from a JOINed row typed `string` in TS but null at runtime when the
+  // account row is missing (deleted/absent seller or buyer). The pre-fix
+  // mask called screenDisplayName(undefined) and crashed the whole
+  // order-view surface (TypeError in tests/shipping-address-consent). An
+  // absent name must pass through untouched — nothing to mask, nothing to
+  // screen. Fails against the unfixed choke point with a TypeError.
+  it("partyDisplayName passes an absent (null/undefined) joined name through without crashing", () => {
+    const u = undefined as unknown as string;
+    const n = null as unknown as string;
+    expect(partyDisplayName(u, null)).toBe(u);
+    expect(partyDisplayName(n, "buyer@t.dev")).toBe(n);
+  });
 });
 
 describe("L1: POST /api/signup rejects a contact-bearing name (fails on old code)", () => {

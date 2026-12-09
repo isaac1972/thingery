@@ -60,6 +60,12 @@ export function maskPublicName(
   handle: string | undefined,
   masked: string,
 ): string {
+  // Row joins can hand us null/undefined despite the TS string type (a
+  // deleted/missing account row behind a LEFT JOIN — the caller's declared
+  // type lies). Pass the absent name through untouched, exactly like
+  // maskEmailDerivedHandle did: there is nothing to mask and nothing to
+  // screen, and a crash here would 500 the whole order-view surface.
+  if (!name) return name;
   if (handle !== undefined && name === handle) return masked;
   return screenDisplayName(name) !== null ? masked : name;
 }
