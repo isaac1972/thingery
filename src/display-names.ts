@@ -12,6 +12,11 @@
 // This module imports nothing from the app on purpose: src/orders.ts
 // imports src/reviews.ts and src/sellers.ts imports src/orders.ts, so a
 // helper parked on either side of that chain would sit on an import cycle.
+// Exception (THI-3462): src/contact-scrub.ts imports nothing itself, so it
+// is cycle-safe here and gives every public-name mask the contact-content
+// backstop from one choke point.
+
+import { screenDisplayName } from "./contact-scrub.js";
 
 /** Seller-surface constant (THI-923): what a signup-default display_name
  *  renders as on seller profiles and the item-page seller card. */
@@ -44,8 +49,24 @@ export function maskEmailDerivedHandle(
   return handle !== undefined && name === handle ? masked : name;
 }
 
+/** F1 + THI-3462 combined public-name mask, used by every surface that
+ *  publishes an account name. Masks to `masked` when the name IS the
+ *  email-derived handle (F1, exact match) OR contains any contact-channel
+ *  content (THI-3462 read-time backstop — legacy rows and future write
+ *  paths that forget validation fail closed at the publishing boundary).
+ *  The stored value is never rewritten: masking is a read-time decision. */
+export function maskPublicName(
+  name: string,
+  handle: string | undefined,
+  masked: string,
+): string {
+  if (handle !== undefined && name === handle) return masked;
+  return screenDisplayName(name) !== null ? masked : name;
+}
+
 /** An order party's name as the other party may see it. The email is mask
- *  input only. */
+ *  input only. THI-3462 rider: routes through the combined mask, so a
+ *  contact-smuggling name is masked on the counterparty surface too. */
 export function partyDisplayName(name: string, email: string | null): string {
-  return maskEmailDerivedHandle(name, emailLocalPart(email), MASKED_DISPLAY_NAME);
+  return maskPublicName(name, emailLocalPart(email), MASKED_DISPLAY_NAME);
 }
