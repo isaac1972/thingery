@@ -1722,7 +1722,13 @@ silent drop. With **no** fraud indicator at T−24h the sweep applies the
 documented override: the payout is released despite the hold, paid to
 the credential-auth verified bank on file, audited in `holding_override`
 (actor, reason, ladder alert ids). Ops never judges inside the 24h
-window — the flag set during the 72h verification is the only input.
+window — the flag set during the 72h verification is the only input. The
+flag is enforced at the payout choke point on EVERY whole-balance path —
+the daily sweep AND the seller's self-serve whole-balance endpoint (which
+refuses with a deliberately neutral hold response) — so a flagged seller
+cannot pay themselves out manually during the withholding window either.
+The flag is not an account freeze: payouts initiated from the Stripe
+dashboard bypass Thingery entirely — engage Stripe support to stop those.
 
 **Runbook check:** `docker logs thingery-app 2>&1 | grep balance-sweep`
 shows one `run complete` line per day with per-account classifications
