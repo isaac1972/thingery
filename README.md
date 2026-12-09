@@ -129,7 +129,7 @@ Machine discovery: [`llms.txt`](public/llms.txt) · [`agents.json`](public/.well
 
 ## Roadmap
 
-1. ~~**Order state machine**~~ — **shipped in code; payments not live yet**: orders with Stripe Connect payouts, carrier webhooks, disputes, and deadline sweeps ([ADR 0003](docs/adr/0003-order-state-machine.md)). thingery.dev runs orders off-platform only — no Stripe keys are configured in production — until legal/ToS sign-off flips payments on.
+1. ~~**Order state machine**~~ — **shipped; card-only checkout is live on thingery.dev**: orders with Stripe Connect payouts, carrier webhooks, disputes, and deadline sweeps ([ADR 0003](docs/adr/0003-order-state-machine.md)). thingery.dev runs card-only checkout (buyers pay through platform Checkout; new off-platform orders are refused) — checkout still runs on Stripe test mode, so no real charges move yet — while full live mode (live payment keys, buyer-paid shipping labels) stays pending. Payment credentials are injected per deployment via environment variables and never stored in this repo.
 2. **Seller skill upgrade** — **photo capture shipped**: frictionless item-page capture, placeholder art, and photo-gated publishing ([ADR 0005](docs/adr/0005-photo-gated-visibility.md)). Comparable-based pricing is deferred until listings are numerous enough to be real comparables.
 3. **Buyer alerts** — **next up**: "new match for your intent" event stream.
 4. **Federation protocol** — instance-to-instance sync so anyone can host a node of the Item Graph. **Deferred**.
