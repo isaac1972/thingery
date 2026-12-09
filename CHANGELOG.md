@@ -26,6 +26,16 @@ may change without a major version bump.
   deliberately neutral 409 `payout_hold_active` (no hold expiry, no cause),
   and each refused attempt logs a `payout_fraud_hold_block` security event
   for incident response. No schema, config or MCP surface change.
+- **The sweep now treats a payout-gate fraud refusal as the RA5 withhold,
+  not a generic error (THI-2662 PR-B).** If the flag lands between the
+  sweep's decision-time re-check and the choke-point gate's own fresh read,
+  the sweep previously parked the account as `sweep_error` until the next
+  daily run. Both catch sites (regular trigger and the T−24h override path)
+  now classify it `withheld_fraud` immediately — hold extended,
+  `deadline_withhold` alert, no payout. The sweep also imports the one
+  canonical `fraudFlagFromMetadata` parser from `src/stripe.ts` instead of
+  keeping a local copy, so the sweep and the gate can never disagree on
+  what "flag on" means.
 
 ### Added
 
@@ -172,6 +182,8 @@ may change without a major version bump.
 - **Limits:** new accounts start with a lower listing allowance for their
   first 7 days.
 - **Card-only mode** (`CARD_ONLY_MODE`, off by default).
+
+### Fixed
 
 - **Carrier address verification actually calls the carrier (Shippo v2
   param/response names).** `validateShippoAddressRaw` sent the v1 query

@@ -440,6 +440,64 @@ describe.skipIf(!available)("SB-6 holding-limit sweep", () => {
     expect((await outboxRows(`opalert:deadline_withhold:${s.accountId}:${DAY}`)).rows.length).toBe(1);
   });
 
+  // THI-2662 PR-B (Security THI-3466 finding + carried PR-B gap): the
+  // choke-point gate inside createWholeBalancePayout re-reads the flag on
+  // its own fresh retrieve. A flag landing BETWEEN the sweep's decision-time
+  // re-check and that gate read throws PayoutFraudHoldError AFTER the sweep
+  // already classified the account as clean — it must be handled as the RA5
+  // withhold (hold extension + deadline_withhold alert) at BOTH catch sites
+  // (regular trigger path, T−24h override path), not parked as sweep_error
+  // until the next daily run.
+  it("choke-point race, regular trigger: flag lands at the gate read → withheld_fraud now, never sweep_error", async () => {
+    const s = await mkSeller();
+    const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 80, available: [{ currency: "eur", amount: 9000 }] } });
+    // Own retrieve sequence for this seller: (1) ordering-phase cached
+    // facts — clean; (2) the sweep's decision-time re-check — clean; (3) the
+    // gate's fresh read inside createWholeBalancePayout — flag present.
+    let ownRetrieves = 0;
+    const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
+    (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
+      const res = await inner(arg, opts);
+      if (arg === s.accountId) ownRetrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata =
+        arg === s.accountId && ownRetrieves >= 3 ? { payout_fraud_hold: "1" } : {};
+      return res;
+    };
+    const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
+    const st = states.find((x) => x.accountId === s.accountId);
+    expect(st?.classification).toBe("withheld_fraud"); // NOT sweep_error
+    expect(st?.detail).toMatch(/payout gate/);
+    expect(fake.of("payouts.create").length).toBe(0); // gate refused before any money moved
+    expect((await outboxRows(`opalert:deadline_withhold:${s.accountId}:${DAY}`)).rows.length).toBe(1);
+    expect((await holdOf(s.id))!.getTime()).toBeGreaterThanOrEqual(NOW + 7 * 86400_000);
+  });
+
+  it("choke-point race, T−24h override: flag lands at the gate read → withheld_fraud, override audit absent", async () => {
+    const s = await mkSeller({ hold: new Date(hoursFromNowMs(72)) });
+    const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 89.5, bankCount: 1, available: [{ currency: "eur", amount: 9000 }] } });
+    // Same three-call sequence: ordering facts, T−24h decision-time
+    // re-check (clean), then the gate read inside the override's
+    // payWholeBalance — flag present → PayoutFraudHoldError reaches the
+    // OUTER per-account catch (the override path has no inner try).
+    let ownRetrieves = 0;
+    const inner = (fake.client.accounts.retrieve as any).bind(fake.client.accounts);
+    (fake.client.accounts as any).retrieve = async (arg: unknown, opts?: unknown) => {
+      const res = await inner(arg, opts);
+      if (arg === s.accountId) ownRetrieves += 1;
+      (res as { metadata: Record<string, string> }).metadata =
+        arg === s.accountId && ownRetrieves >= 3 ? { payout_fraud_hold: "1" } : {};
+      return res;
+    };
+    const states = await runBalanceSweep({ now: NOW, stripe: fake.client });
+    const st = states.find((x) => x.accountId === s.accountId);
+    expect(st?.classification).toBe("withheld_fraud"); // NOT released_under_override, NOT sweep_error
+    expect(st?.detail).toMatch(/payout gate/);
+    expect(fake.of("payouts.create").length).toBe(0);
+    expect((await outboxRows(`opalert:holding_override:${s.accountId}:%`)).rows.length).toBe(0);
+    expect((await outboxRows(`opalert:deadline_withhold:${s.accountId}:${DAY}`)).rows.length).toBe(1);
+    expect((await holdOf(s.id))!.getTime()).toBeGreaterThanOrEqual(NOW + 7 * 86400_000);
+  });
+
   it("nothing to transfer → skip silently (no alert, no payout)", async () => {
     const s = await mkSeller();
     const fake = sweepFake({ [s.accountId]: { paidPayoutDaysAgo: 80, available: [] } });
