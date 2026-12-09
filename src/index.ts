@@ -207,9 +207,15 @@ function runHttp(): void {
   app.use("/img", express.static(uploadsDir(), { maxAge: "30d", immutable: true }));
 
   // Account page, its scripts and assets + discovery files (llms.txt,
-  // robots.txt, .well-known/)
+  // robots.txt, .well-known/). GH #588 (THI-3419): serve-static's default
+  // dotfiles policy drops dot-directory segments, which 404'd the agent
+  // manifest at /.well-known/agents.json on the hosted service. "allow" is
+  // the correct semantics for this tree: public/ is repo-committed and its
+  // only dotfile content is .well-known/ (inventory-pinned in
+  // tests/website-static-dotfiles.test.ts, together with serving behavior
+  // and this wiring).
   const publicDir = path.resolve(__dirname, "..", "public");
-  app.use(express.static(publicDir, { extensions: ["html"] }));
+  app.use(express.static(publicDir, { extensions: ["html"], dotfiles: "allow" }));
 
   // THI-54: terminal error middleware for the website surface, mounted last.
   // Errors from every earlier surface that its own middleware passed through
