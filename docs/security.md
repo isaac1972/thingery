@@ -1115,7 +1115,9 @@ anyone can run it anytime.
 4. **Supply-chain hygiene (standing rules):** lockfile-only installs (`npm ci` in CI,
    already the case), no new runtime dependency without a Security review comment,
    watch for typosquats when adding packages, and pin GitHub Actions to full SHAs
-   (currently `appleboy/ssh-action@v1` is tag-pinned — tighten when touching deploy).
+   (deploy.yml carries no third-party action since THI-3449 — its deploy client is a
+   directly fetched drone-ssh binary verified against a pinned sha256; every remaining
+   `uses:` is a full-SHA pin).
 
 **Automated detection — the weekly sweep (`deps-audit-sweep.yml`):** cadence item 2's
 manual weekly look is backed by a scheduled workflow that re-runs the exact CI gate
