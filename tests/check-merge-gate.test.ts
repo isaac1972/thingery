@@ -566,3 +566,46 @@ describe("alertBody — malformed findings render without throwing", () => {
     expect(body).toContain("will not raise a second alert");
   });
 });
+
+describe("alertBody — protection-unavailable limitation note (THI-2645)", () => {
+  const baseArgs = [
+    { from: EFFECTIVE_ISO, to: postEffectiveIso(120), source: "explicit" },
+    [450],
+    [],
+    [],
+    { state: "unavailable", detail: "HTTP 403" },
+    [],
+    "",
+    [],
+  ] as const;
+
+  it("notes the baseline limitation when protection is unreadable", () => {
+    const body = alertBody(
+      baseArgs[0],
+      baseArgs[1],
+      baseArgs[2],
+      baseArgs[3],
+      baseArgs[4],
+      baseArgs[5],
+      baseArgs[6],
+      baseArgs[7],
+    );
+    expect(body).toContain("unreadable (HTTP 403)");
+    expect(body).toContain("cannot read branch-protection config");
+    expect(body).toContain("owner-scope out-of-band");
+  });
+
+  it("adds no note when protection was read", () => {
+    const body = alertBody(
+      baseArgs[0],
+      baseArgs[1],
+      baseArgs[2],
+      baseArgs[3],
+      { state: "read", actual: {} },
+      baseArgs[5],
+      baseArgs[6],
+      baseArgs[7],
+    );
+    expect(body).not.toContain("cannot read branch-protection config");
+  });
+});
