@@ -18,7 +18,11 @@ these rules.
    hold until it lands (an explicitly authorized freeze window, e.g. THI-2643, supersedes this
    ordering); and **`mergeStateStatus: BEHIND` is blocking under strict up-to-date branch
    protection** — not informational: the merge will be refused, so run the update-merge first
-   and re-verify at the refreshed head. The
+   and re-verify at the refreshed head. The same verdict is enforced mechanically as the
+   required `gate-coverage` status check on every PR to `main` (ADR 0007 / THI-2645): merge
+   only at a head where `gate-coverage` is green; until the check is observed green in
+   production, the merging agent additionally quotes the `gate-integrity: PROVEN` line in
+   the merge record. The
    independent approver is `thingery-review-machine`,
    operated by Security (ADR 0007); the retired identity `thingery-review-bot` counts only
    for merges before 2026-12-04T20:10:14Z (historical-approval grandfather, ADR 0007
