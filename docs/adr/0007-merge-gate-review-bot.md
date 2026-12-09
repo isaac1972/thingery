@@ -692,13 +692,24 @@ two message shapes. The hypothesis is refuted; there is no state of ours to re-k
   12:37:06Z) was dismissed too, at 12:47:51Z. Zero head or `main` movement in either
   window. Re-submissions do not stick until the branch is updated onto the new base —
   which also refutes the finding's state-refresh-on-processing inference.
-- **`mergeable_state` blind spot.** The PR reported `blocked` (branch-protection
-  precedence) the whole time it was stale — `behind` never surfaced. Our tooling must key
-  on the compare endpoint (`behind_by`), never on `mergeable_state`, to detect this state.
+- **`mergeable_state` blind spot (REST only).** The PR's REST `mergeable_state` reported
+  `blocked` (branch-protection precedence) the whole time it was stale — `behind` never
+  surfaced there. The GraphQL `mergeStateStatus` field is less blind: during the THI-3459
+  live-fire replay it read `BEHIND` for exactly the stale window. It stays a blunt signal
+  (`BLOCKED` is overloaded by failed checks and missing reviews), so our tooling keys on
+  the compare endpoint (`behind_by`), which also names the remediation target.
 - **Futility under the full baseline.** With strict up-to-date status checks, an approval
   submitted while behind cannot merge anyway; the required branch update is a push, and
   `require_last_push_approval` dismisses the approval again. Under the Decision 2 baseline
   such submissions are void by construction.
+- **Live-fire confirmation (THI-3459, same day).** The SOP was replayed under production
+  load: a machine review re-submitted at the pinned stale head `cfdc0598` was dismissed in
+  105 s; a parallel submission on the same head died in 3 s; four dismissals total with
+  shrinking kill-latency — dismissals continue until the branch is updated. Executing the
+  SOP (head-guarded update-branch onto the new base `75274c8`, patch-id byte-identity
+  check on the moved diff, CI green, fresh verdict record) yielded an approval at the
+  post-update head that stood clean through the next sweep with zero dismissals. The
+  update-branch step is gate-mandatory under strict up-to-date checks, not advisory.
 
 **Decision (intended-behavior documentation, per the THI-3455 fork).** The gate config is
 unchanged: `dismiss_stale_reviews` stays (weakening it is a Decision 2 contract change,
