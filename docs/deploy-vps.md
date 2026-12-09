@@ -542,6 +542,23 @@ the THI-3441 caveat above), and a missing digest or failed digest pull degrades 
 documented tag/on-box arms — availability unchanged. The `EXPECT_COMMIT` smoke remains
 the fail-closed backstop on top (THI-68).
 
+**Checksum-pinned deploy client (THI-3449, THI-3444 finding F3).** The deploy job no
+longer consumes `appleboy/ssh-action`: its entrypoint downloaded the drone-ssh release
+binary at runtime with no checksum verification (the action's SHA pin covered the
+script, not the binary — a release-side compromise or TLS-layer failure would have
+executed attacker code as the deploy session). Since THI-3449 the deploy step fetches
+the same drone-ssh v1.8.2 binary directly from the official release URL, verifies it
+against pinned sha256 literals (linux-amd64 and linux-arm64; any other runner arch
+fails loudly rather than fetching unpinned), and then runs it with the same `INPUT_*`
+env bindings the action used internally — so the SSH session text (the
+`export APP_IMAGE_DIGEST='sha256:…'` line + script, §5.0 wrapper parse) is unchanged.
+Secrets stay in step `env:` (THI-2220). Upgrade rule: bump the `version` variable and
+both sha256 pins in the same PR — a deploy-pipeline change needs Security review
+before merge. Historical note: THI-224 originally shipped `appleboy/ssh-action`
+SHA-pinned to `823bd89e131d8d508129f9443cad5855e9ba96f0` (v1.2.4) alongside
+`permissions: contents: read` and the non-canceling `deploy` concurrency group; the
+action reference is gone, the other two controls remain.
+
 **Strict-digest opt-in (THI-3448, THI-3444 finding F2).** The default degrade above keeps
 availability first; its documented residual (LOW) is the corner case where a failed digest
 pull coincides with a poisoned re-pushed `sha-<commit>` tag already cached on-box — the tag
@@ -874,8 +891,8 @@ CONF
 
 4. **VPS: install the public key with `restrict` + the forced command** — `restrict`
    disables PTY, agent/X11/port forwarding and user-rc; exec-channel only, which is
-   exactly what `appleboy/ssh-action` uses. Verified in prod: exec works and runs the
-   wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
+   exactly what the deploy session uses (the drone-ssh client, §5). Verified in prod:
+   exec works and runs the wrapper; `ssh -tt` is refused (`PTY allocation request failed`).
 
    ```bash
    echo "restrict,command=\"/usr/local/bin/thingery-deploy.sh\" $(cat thingery_deploy.pub)" \
