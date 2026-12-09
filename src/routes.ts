@@ -274,11 +274,21 @@ api.post("/signup", asyncHandler(async (req: Request, res: Response) => {
   // listings and reviews (THI-439). The message is generic (never names the
   // rule) so a hit cannot be used as an oracle to evade the screening.
   // Legacy rows are covered by the read-time mask (maskPublicName).
-  if (parsed.data.name !== undefined && screenDisplayName(parsed.data.name) !== null) {
+  // THI-3492: screen the FINAL composed display_name, not the raw field.
+  // When `name` is omitted, createAccount derives display_name from the
+  // email local-part — a value the raw-field check never saw, so a
+  // phone-shaped local-part (a run of ≥7 digits is a valid local-part)
+  // could previously land contact digits on a public surface and bypass
+  // the THI-3462 invariant that every display_name writer screens. The
+  // local-part charset makes the other rules (url/email/handle/service
+  // words) unreachable there; screening the composed value is the class
+  // fix — one mediation point, no second bypass path to forget.
+  const email = parsed.data.email.toLowerCase();
+  const displayName = parsed.data.name ?? email.split("@")[0];
+  if (screenDisplayName(displayName) !== null) {
     res.status(400).json({ error: DISPLAY_NAME_CONTACT_MESSAGE });
     return;
   }
-  const email = parsed.data.email.toLowerCase();
   if (await accountByEmail(email)) {
     res.status(409).json({ error: "An account with this email already exists." });
     return;
@@ -291,7 +301,7 @@ api.post("/signup", asyncHandler(async (req: Request, res: Response) => {
   // as the pre-check. Any other fault rethrows — generic 500, no detail.
   let account: SignupRow;
   try {
-    account = await createAccount(email, parsed.data.password, parsed.data.name ?? email.split("@")[0]);
+    account = await createAccount(email, parsed.data.password, displayName);
   } catch (err) {
     if ((err as { code?: string }).code === "23505") {
       res.status(409).json({ error: "An account with this email already exists." });
