@@ -528,6 +528,20 @@ the package is registry-private by default, so an anonymous/self-hoster pull nee
 covers it. `APP_IMAGE_TAG` in the VPS `.env` pins an arbitrary existing tag (e.g. the
 previous commit's `sha-…`) for an outage-style rollback without a git revert.
 
+**Digest-pinned deploys (THI-3442, review finding 8 on THI-3440).** Tags are mutable:
+anything with `packages: write` on the package can re-push `sha-<commit>` with different
+content. So the build job reads back the registry digest of the image it just pushed and
+the deploy job forwards it to the wrapper (step env → `envs` export on the SSH session;
+the forced command parses one anchored `export APP_IMAGE_DIGEST='sha256:…'` line out of
+`SSH_ORIGINAL_COMMAND` — every other byte of the session text is ignored). The wrapper
+then pulls `ghcr.io/thingery/thingery-app@sha256:…` and retags it to the expected
+`sha-<commit>` ref, so the compose file keeps its single `image:` line. A digest that was
+captured in the trusted, reviewed build job pins the content even if the tag is re-pointed
+later; an explicit `.env` `APP_IMAGE_TAG` pin still wins (operator rollback intent, with
+the THI-3441 caveat above), and a missing digest or failed digest pull degrades to the
+documented tag/on-box arms — availability unchanged. The `EXPECT_COMMIT` smoke remains
+the fail-closed backstop on top (THI-68).
+
 **Pinned-rollback caveat (THI-3441, review finding 7 on THI-3440).** A pinned-tag deploy
 reports the **pinned (older) commit** in `/healthz`, so the workflow's
 `EXPECT_COMMIT=github.sha` deploy smoke fails by design — that red run is the intended
@@ -725,11 +739,43 @@ CONF
    # missing registry login (the package is private) never turns a deploy
    # red. APP_IMAGE_TAG in /opt/thingery/.env pins an existing tag (e.g. the
    # previous commit's sha-…) for an outage-style rollback.
+   # THI-3442: the build job also hands the deploy the registry digest of the
+   # exact image it built (tags are mutable; digests are content-addressed),
+   # forwarded on the SSH session the forced command exposes as
+   # SSH_ORIGINAL_COMMAND. Parse it with an anchored regex — every other byte
+   # of the session text is ignored. An explicit APP_IMAGE_TAG pin in .env
+   # (operator rollback intent, THI-3441 caveat) wins over the automatic
+   # digest; no digest on the session or a failed digest pull falls through
+   # to the documented tag/on-box arms below, so availability is unchanged.
+   # The digest pull retags the verified content to the expected sha-<commit>
+   # ref, so docker-compose.prod.yml keeps its single documented image line;
+   # a re-pushed malicious tag cannot change what a deploy runs, and the
+   # EXPECT_COMMIT smoke stays the fail-closed backstop on top (THI-68).
    app_tag=$(sed -n 's/^APP_IMAGE_TAG=//p' /opt/thingery/.env | tail -n 1)
    export APP_IMAGE_TAG="${app_tag:-sha-$GIT_COMMIT}"
    app_image="ghcr.io/thingery/thingery-app:${APP_IMAGE_TAG}"
    compose="docker compose -f docker-compose.prod.yml -f /opt/thingery-web/docker-compose.web.yml"
-   if docker image inspect "$app_image" >/dev/null 2>&1; then
+   app_digest=$(printf '%s\n' "${SSH_ORIGINAL_COMMAND:-}" \
+     | sed -n 's/^[[:space:]]*export[[:space:]]\+APP_IMAGE_DIGEST=.\(sha256:[0-9a-f]\{64\}\).[[:space:]]*$/\1/p' \
+     | head -n 1)
+   digest_pinned=0
+   if [ -n "$app_digest" ] && [ -z "$app_tag" ]; then
+     echo "thingery-deploy: pinning app image to $app_digest (THI-3442)"
+     local_digest=$(docker image inspect "$app_image" --format '{{index .RepoDigests 0}}' 2>/dev/null || true)
+     if [ "$local_digest" = "ghcr.io/thingery/thingery-app@$app_digest" ]; then
+       echo "thingery-deploy: local $app_image already matches $app_digest, skipping pull (THI-3442)"
+       digest_pinned=1
+     elif docker pull "ghcr.io/thingery/thingery-app@$app_digest" \
+       && docker tag "ghcr.io/thingery/thingery-app@$app_digest" "$app_image"; then
+       echo "thingery-deploy: pulled by digest $app_digest, tagged $app_image (THI-3442)"
+       digest_pinned=1
+     else
+       echo "thingery-deploy: digest pull failed; falling back to the tag/on-box arms (THI-3442)" >&2
+     fi
+   fi
+   if [ "$digest_pinned" = 1 ]; then
+     $compose up -d
+   elif docker image inspect "$app_image" >/dev/null 2>&1; then
      echo "thingery-deploy: app image $app_image is local, skipping pull (THI-3066)"
      $compose up -d
    elif $compose pull app && docker image inspect "$app_image" >/dev/null 2>&1; then
