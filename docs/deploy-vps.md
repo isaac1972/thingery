@@ -835,10 +835,13 @@ CONF
      exit 1
    fi
    docker image prune -f
-   # §6d count-based retention: keep the 7 newest sha- pins, delete older ones.
-   # Safe even before the post-deploy smoke: in-use images are exempt and the
-   # keep set always covers the running release plus rollback depth.
-   /usr/local/bin/thingery-web-image-retention.sh 7
+   # §6d count-based retention, once per repo: keep the 7 newest sha- pins
+   # (web since THI-3065; app since THI-3439 — the pull path's rollback
+   # targets), delete older ones. Safe even before the post-deploy smoke:
+   # in-use images are exempt and the keep set always covers the running
+   # release plus rollback depth. A repo with no sha- pins exits 0.
+   /usr/local/bin/thingery-web-image-retention.sh 7 ghcr.io/thingery/platform-web
+   /usr/local/bin/thingery-web-image-retention.sh 7 ghcr.io/thingery/thingery-app
    echo "thingery-deploy: done at $GIT_COMMIT"
    ```
 
@@ -1974,19 +1977,31 @@ the `:main` tag ≈ **3.3GB whatever the deploy rate**. The age filter above
 stays as a **backstop** for images the count-guard does not name (old app
 images etc.) — it just can no longer grow the web-pin set without bound.
 
+**App pins too (THI-3439).** The deploy wrapper's app pull path leaves the
+same class of rollback pins on the box (`ghcr.io/thingery/thingery-app:sha-<commit>`;
+~477MB gross per pin, though consecutive pins share base/npm-ci layers by
+digest, so marginal growth per deploy is smaller). The retention script
+therefore takes the repository as its **second argument** (default: the web
+repo, so existing cron lines and wrappers keep working unchanged) and the
+wrapper invokes it once per repo; the same 7-pin, in-use-exempt ceiling then
+applies to the app set (≈3.3GB worst case), and the daily backstop below
+gains a second cron line for the app repo.
+
 ### Install (on the VPS, one-time)
 
 ```bash
 sudo tee /usr/local/bin/thingery-web-image-retention.sh >/dev/null <<'SCRIPT'
 #!/bin/sh
-# thingery-web-image-retention.sh — count-based retention for sha-pinned web
-# images (docs/deploy-vps.md §6d). Keeps the KEEP_N newest sha- pins of the web
-# repo; older pins are removed. Containers (running or stopped) referencing an
-# image win: the in-use check runs even in apply mode. REPORT_ONLY=1 prints the
-# plan and deletes nothing. Re-running after an apply is a no-op (idempotent).
+# thingery-web-image-retention.sh — count-based retention for sha-pinned
+# images (docs/deploy-vps.md §6d). Keeps the KEEP_N newest sha- pins of REPO
+# (arg 2; default = the web repo, so existing cron lines and wrappers keep
+# working); older pins are removed. Containers (running or stopped)
+# referencing an image win: the in-use check runs even in apply mode.
+# REPORT_ONLY=1 prints the plan and deletes nothing. Re-running after an
+# apply is a no-op (idempotent).
 set -eu
 KEEP_N="${1:-7}"
-REPO='ghcr.io/thingery/platform-web'
+REPO="${2:-ghcr.io/thingery/platform-web}"
 DRY="${REPORT_ONLY:-0}"
 
 # newest-first list of sha-pinned images (CreatedAt sorts lexically; all rows
@@ -2023,22 +2038,27 @@ sudo tee -a /etc/cron.d/thingery-docker-prune >/dev/null <<'CRON'
 # (~3.3GB ceiling), delete older pins. The until=168h line above stays
 # as the backstop for images this guard does not name.
 37 5 * * * deploy /usr/local/bin/thingery-web-image-retention.sh 7 >> /var/log/thingery-docker-prune.log 2>&1
+# count-based app image retention (THI-3439): same guard for the
+# thingery-app pins the deploy pull path leaves behind (~3.3GB ceiling)
+37 5 * * * deploy /usr/local/bin/thingery-web-image-retention.sh 7 ghcr.io/thingery/thingery-app >> /var/log/thingery-docker-prune.log 2>&1
 CRON
 ```
 
 **Post-deploy invocation (the burst fix):** a daily cron lets a deploy burst
 grow the pin set between runs — the 82% spike was 9 deploys in one day. Run
-the script right after the deploy completes (§5/§5.0 wrapper, next to
-`docker image prune -f`); peak web-image disk is then bounded at ceiling + 1
-in-flight image. It is safe even if the new release later fails its smoke:
-in-use images are exempt and the keep set covers rollback depth.
+the script right after the deploy completes (§5/§5.0 wrapper, next to `docker image prune -f`; once
+per repo since THI-3439); peak image disk is then bounded at ceiling + 1
+in-flight image per repo. It is safe even if the new release later fails its
+smoke: in-use images are exempt and the keep set covers rollback depth.
 
 ### Verify / drill (any time; dry-run first)
 
 ```bash
 REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # plan: would-rmi lines
+REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7 ghcr.io/thingery/thingery-app  # app pins: plan
 df -h / && docker system df                                     # before
 /usr/local/bin/thingery-web-image-retention.sh 7                # apply
+/usr/local/bin/thingery-web-image-retention.sh 7 ghcr.io/thingery/thingery-app  # apply (app pins)
 docker images ghcr.io/thingery/platform-web --format '{{.Repository}}:{{.Tag}}' | wc -l
 REPORT_ONLY=1 /usr/local/bin/thingery-web-image-retention.sh 7  # "nothing to do" — idempotent
 docker ps --format '{{.Names}} {{.Image}}'                      # running set unchanged
@@ -2048,8 +2068,8 @@ The in-use check and the newest-first ordering make the apply safe to re-run at
 any time; a container exited but still referencing a pin (e.g. a staging stack)
 skips instead of deleting.
 
-**Rollback:** remove the cron line (`sudo sed -i '/thingery-web-image-retention/d' /etc/cron.d/thingery-docker-prune`)
-and the §5.0 wrapper line; the script without wiring is inert. Deleted pins are
+**Rollback:** remove the cron lines (`sudo sed -i '/thingery-web-image-retention/d' /etc/cron.d/thingery-docker-prune`)
+and the §5.0 wrapper retention lines; the script without wiring is inert. Deleted pins are
 recoverable by re-pull from the registry (while the registry retains them —
 keep registry retention ≥ local keep depth) or rebuild from the git SHA.
 
