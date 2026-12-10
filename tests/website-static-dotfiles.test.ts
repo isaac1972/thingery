@@ -2,7 +2,7 @@
 // returned 404 on the hosted service — the account-page static mount
 // (src/index.ts) ran with serve-static's default dotfiles policy, and with
 // serve-static 2.x / send 1.x the default drops every dot-directory segment
-// (repro on the exact repo public/ tree: /llms.txt → 200,
+// (repro on the exact repo public/ tree: /robots.txt → 200,
 // /.well-known/agents.json → 404). The mount now pins dotfiles: "allow",
 // which is safe on this surface: public/ is repo-committed and its only
 // dotfile content is .well-known/agents.json — the inventory pin below fails
@@ -54,7 +54,13 @@ describe("well-known agents.json serving (THI-3419, GH #588)", () => {
 
   it("does not change non-dotfile serving and never lists dot-directories", async () => {
     await withServer(async (base) => {
-      expect((await fetch(`${base}/llms.txt`)).status).toBe(200);
+      // robots.txt stands in for the plain statics (THI-2384 SB-10: /llms.txt
+      // moved to the flag-selected route in src/llms-txt.ts, registered before
+      // this mount; the variant files llms.txt.express/.balance remain plain
+      // statics here, pinned byte-identical in tests/llms-txt-serving.test.ts).
+      expect((await fetch(`${base}/robots.txt`)).status).toBe(200);
+      expect((await fetch(`${base}/llms.txt.express`)).status).toBe(200);
+      expect((await fetch(`${base}/llms.txt.balance`)).status).toBe(200);
       // "allow" serves what exists in public/ — it invents nothing.
       expect((await fetch(`${base}/.secret`)).status).toBe(404);
       // Directory requests stay unlistable (serve-static has no index here).

@@ -351,6 +351,16 @@ function stripeModeFor(key: string | undefined): StripeMode | null {
   return "test";
 }
 
+/** THI-2294 SB-10 (spec §S7): runtime flag read for the payout COPY surfaces
+ *  (order emails, chat guidance, /llms.txt variant) — same CARD_ONLY_MODE-
+ *  pattern parse as orderFlowConfig().sellerManualPayouts, without building
+ *  the whole config. Each copy surface selects its text by this value at
+ *  boot/request time, so both deployment modes are truthful at any commit
+ *  (O5) and the code default never flips. */
+export function sellerManualPayoutsEnabled(): boolean {
+  return ["1", "true"].includes((envValue("SELLER_MANUAL_PAYOUTS") ?? "").toLowerCase());
+}
+
 export function orderFlowConfig(): OrderFlowConfig {
   const stripeKey = envValue("STRIPE_SECRET_KEY");
   const stripeMode = stripeModeFor(stripeKey);
@@ -371,8 +381,10 @@ export function orderFlowConfig(): OrderFlowConfig {
   const cardOnlyMode = ["1", "true"].includes((envValue("CARD_ONLY_MODE") ?? "").toLowerCase());
   // THI-2294 SB-1: SELLER_MANUAL_PAYOUTS follows the CARD_ONLY_MODE pattern
   // (spec §S10, O5): 1/true case-insensitive, everything else — including
-  // unset and empty (F1) — is OFF. The code default never flips.
-  const sellerManualPayouts = ["1", "true"].includes((envValue("SELLER_MANUAL_PAYOUTS") ?? "").toLowerCase());
+  // unset and empty (F1) — is OFF. The code default never flips. The parse
+  // lives in sellerManualPayoutsEnabled() so the SB-10 copy surfaces read the
+  // exact same flag semantics.
+  const sellerManualPayouts = sellerManualPayoutsEnabled();
   // SELLER_COUNTRY_ALLOWLIST (D4): comma-separated ISO 3166-1 alpha-2 payout
   // countries allowed to sell natively under card-only mode; unset/empty ⇒
   // no country restriction. Fail-closed parsing: entries are normalized

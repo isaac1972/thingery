@@ -4,12 +4,13 @@
 // assert no address-like or contact-like content can appear, and that HTML
 // escapes user-controlled values (item title). Pure functions — no DB.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach } from "vitest";
 import {
   ORDER_EMAIL_KEYS,
   formatMoney,
   formatDeadlineUtc,
   templateKeyFor,
+  orderStatusText,
   renderBuyerOrderPlaced,
   renderBuyerPaymentDeadlineReminder,
   renderBuyerOrderCancelled,
@@ -391,5 +392,80 @@ describe("ops.seller_notice.v1 — generic seller ops notice (THI-3342 PR 3)", (
     // the text twin is plain text — raw copy is fine there, it renders as text
     expect(subject).not.toContain("<");
     expect(text).toContain('<script>alert("x")</script>');
+  });
+});
+
+// THI-2294 §S7 (SB-10): the payout copy surfaces select their text by the
+// deployment's SELLER_MANUAL_PAYOUTS flag at render time — flag on says the
+// money is on the Thingery balance (bank move from the balance page or
+// automatically at the holding period); flag off keeps today's wording. Env
+// is toggled per test and always restored so the flag-off pins above and in
+// other suites stay exact.
+describe("SB-10 flag-selected payout copy (render-time selection)", () => {
+  const FLAG = "SELLER_MANUAL_PAYOUTS";
+
+  afterEach(() => {
+    delete process.env[FLAG];
+  });
+
+  it("flag off (default): status text keeps today's wording", () => {
+    delete process.env[FLAG];
+    expect(orderStatusText("paid_out")).toBe("Seller paid");
+    expect(orderStatusText("payout_pending")).toBe("Seller payout scheduled");
+    expect(orderStatusText("sold")).toBe("Paid — awaiting shipment");
+  });
+
+  it("flag on: the two balance-mode states select the balance wording", () => {
+    process.env[FLAG] = "1";
+    expect(orderStatusText("paid_out")).toBe("Paid to seller's Thingery balance");
+    expect(orderStatusText("payout_pending")).toBe("Transfer to seller's balance pending");
+    // Every other state is untouched in both modes.
+    expect(orderStatusText("sold")).toBe("Paid — awaiting shipment");
+    expect(orderStatusText("delivered")).toBe("Delivered — dispute window open");
+  });
+
+  it("flag on: seller.payout_paid email points at the balance page, not the connected account", () => {
+    process.env[FLAG] = "1";
+    const mail = renderSellerPayoutPaid(facts);
+    expect(mail.subject).toBe(`Balance credited: ${facts.itemTitle} — Thingery`);
+    expect(mail.text).toContain("on your Thingery balance");
+    expect(mail.text).toContain("holding period");
+    expect(mail.text).toContain(`${BASE}/account/balance`);
+    expect(mail.html).toContain(`${BASE}/account/balance`);
+    const everything = `${mail.subject}\n${mail.text}\n${mail.html}`;
+    expect(everything).not.toContain("connected account");
+    // The registry routes the payout_paid key through the same selection
+    // (payload shape like the fan-out stores it).
+    const routed = renderOrderEmail(
+      "seller.payout_paid",
+      {
+        item_title: facts.itemTitle,
+        amount_cents: facts.amountCents,
+        currency: facts.currency,
+        order_status: "paid_out",
+        order_id: "00000000-0000-0000-0000-000000000001",
+        item_id: "00000000-0000-0000-0000-000000000002",
+      },
+      BASE,
+    );
+    expect(routed.subject).toBe(mail.subject);
+    expect(routed.text).toContain("on your Thingery balance");
+  });
+
+  it("flag off: seller.payout_paid email keeps today's payout-sent wording", () => {
+    delete process.env[FLAG];
+    const mail = renderSellerPayoutPaid(facts);
+    expect(mail.subject).toBe(`Payout sent: ${facts.itemTitle} — Thingery`);
+    expect(mail.text).toContain("sent to your connected account");
+    expect(mail.text).not.toContain("/account/balance");
+  });
+
+  it("flag parsing matches the CARD_ONLY_MODE pattern (1/true case-insensitive, junk off)", () => {
+    process.env[FLAG] = "TRUE";
+    expect(orderStatusText("paid_out")).toBe("Paid to seller's Thingery balance");
+    process.env[FLAG] = "yes";
+    expect(orderStatusText("paid_out")).toBe("Seller paid");
+    process.env[FLAG] = "0";
+    expect(orderStatusText("paid_out")).toBe("Seller paid");
   });
 });

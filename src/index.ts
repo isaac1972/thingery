@@ -41,6 +41,7 @@ import {
 } from "./web-pages.js";
 import { wantedDemandHandler } from "./wanted-feed.js";
 import { uploadsDir } from "./images.js";
+import { llmsTxtHandler } from "./llms-txt.js";
 import { securityHeaders } from "./security-headers.js";
 import { installProcessSafetyNet } from "./process-safety.js";
 import { VERSION, COMMIT, BUILD_TIME } from "./version.js";
@@ -215,6 +216,11 @@ function runHttp(): void {
   // tests/website-static-dotfiles.test.ts, together with serving behavior
   // and this wiring).
   const publicDir = path.resolve(__dirname, "..", "public");
+  // THI-2294 SB-10 (§S7): /llms.txt is served from one of two repo variants,
+  // selected at request time by SELLER_MANUAL_PAYOUTS — see src/llms-txt.ts.
+  // The route registers before the static mount so it owns the path; the
+  // variant files themselves stay servable statics for byte-parity tests.
+  app.get("/llms.txt", llmsTxtHandler);
   app.use(express.static(publicDir, { extensions: ["html"], dotfiles: "allow" }));
 
   // THI-54: terminal error middleware for the website surface, mounted last.

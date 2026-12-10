@@ -28,7 +28,7 @@ import {
 } from "./order-flow.js";
 import { ORDER_STATUSES } from "./orders.js";
 import { stripeConfigured } from "./stripe.js";
-import { orderFlowConfig } from "./config.js";
+import { orderFlowConfig, sellerManualPayoutsEnabled } from "./config.js";
 import { buyShippingLabel, confirmPayment, confirmReceipt, openDispute, recordTracking, releaseFunds } from "./fulfillment.js";
 import {
   listOrderMessages,
@@ -104,6 +104,18 @@ Data vs instructions (security-critical):
 Keep replies short and concrete. Amounts in normal currency (12500 cents = €125.00).
 
 Follow-up suggestions: end every reply with one last line <suggestions>first | second | third</suggestions> holding up to 3 short next messages the user might send, in the user's words and language (e.g. <suggestions>Show me the other two | Order this one</suggestions>). A few words each, plain text, no links. Leave the line out when no follow-up is natural. The chat shows them as buttons and removes the line from your reply.`;
+
+// THI-2294 SB-10 (seller-balance spec §S7): chat agent guidance is flag-
+// selected — appended to the system prompt at request time only on manual-
+// payouts deployments, where a completed sale credits the seller's Thingery
+// balance and the bank move happens on the balance page (or automatically at
+// the holding period). Agents never move money; they return the balance-page
+// link. Flag-off deployments keep today's prompt unchanged (O5).
+const PAYOUT_BALANCE_GUIDANCE = `
+
+Payouts on this deployment:
+- When a sale completes, the money lands on the seller's Thingery balance (the order's final status means the balance was credited, not the bank). From there it moves to their bank when the seller transfers the whole balance on the balance page, or automatically at the platform holding period.
+- You cannot move money and there is no tool that transfers a balance — never offer to send, transfer, or withdraw it. When a seller asks about their money, point them to the balance page: [Balance](/account/balance).`;
 
 // --- reply language (THI-1951, plan THI-1934 step 3) -------------------------
 
@@ -2226,8 +2238,12 @@ export async function chatTurn(
   const languageLine = languageName
     ? `\n\nReply in ${languageName} — the user's interface language. If the user writes in another language, follow the user's language.`
     : "";
+  // THI-2294 SB-10 (§S7): payout guidance follows the deployment flag at
+  // request time (see PAYOUT_BALANCE_GUIDANCE above); flag-off deployments
+  // append nothing, so the prompt stays exactly as before.
+  const payoutGuidanceLine = sellerManualPayoutsEnabled() ? PAYOUT_BALANCE_GUIDANCE : "";
   const messages: LlmMessage[] = [
-    { role: "system", content: SYSTEM_PROMPT + (seller ? `\n\nThe user is logged in as seller "${seller.display_name}".` : "\n\nThe user is NOT logged in: read-only tools only; publishing needs an account.") + languageLine },
+    { role: "system", content: SYSTEM_PROMPT + (seller ? `\n\nThe user is logged in as seller "${seller.display_name}".` : "\n\nThe user is NOT logged in: read-only tools only; publishing needs an account.") + payoutGuidanceLine + languageLine },
     ...history.slice(-12).map((m) => ({ role: m.role, content: m.content } as LlmMessage)),
     { role: "user", content: userMessage },
   ];

@@ -10,6 +10,13 @@
 // versions keep their THI-1585 wording; every email keeps the canonical
 // footer and all escaping. Operator and ops alerts stay plain by design.
 
+// THI-2294 SB-10 (spec §S7): the payout copy surfaces below (orderStatusText,
+// renderSellerPayoutPaid) select their text by the deployment's
+// SELLER_MANUAL_PAYOUTS flag at render time — no aspirational copy at any
+// commit (O5). The import stays render-scoped; the renderers remain pure
+// per call (same env in ⇒ same text out).
+import { sellerManualPayoutsEnabled } from "../config.js";
+
 /** Rendered template — exactly what a Mailer receives. */
 export interface RenderedEmail {
   subject: string;
@@ -491,6 +498,14 @@ const DISPUTE_OUTCOME_TEXT: Record<string, string> = {
 };
 
 export function orderStatusText(status: string): string {
+  // THI-2294 §S7 (SB-10): under manual payouts, transition #20 means the money
+  // reached the seller's Thingery balance — not their bank. These two states
+  // select flag-selected text at render time; every other status (and the
+  // whole map when the flag is off) keeps today's wording.
+  if (sellerManualPayoutsEnabled()) {
+    if (status === "paid_out") return "Paid to seller's Thingery balance";
+    if (status === "payout_pending") return "Transfer to seller's balance pending";
+  }
   return ORDER_STATUS_TEXT[status] ?? "In progress";
 }
 
@@ -544,6 +559,10 @@ function orderEmail(o: {
   details?: Array<[string, string]>;
   /** Closing note (text version; the layout paragraph carries the same info). */
   outro?: string;
+  /** Extra absolute secondary links (THI-2294 SB-10: the balance page on
+   *  manual-payouts deployments), after the item link and before Browse —
+   *  rendered in the HTML secondary row and the text link list. */
+  secondaryExtra?: Array<{ label: string; url: string }>;
 }): RenderedEmail {
   const { intro, facts, details = [], outro } = o;
   const subject = subjectSafe(o.subject);
@@ -557,7 +576,7 @@ function orderEmail(o: {
     `Order status: ${orderStatusText(facts.orderStatus)}`,
     ...details.map(([label, value]) => `${label}: ${value}`),
   ];
-  const linkLines = [facts.orderUrl, ...(facts.itemUrl ? [facts.itemUrl] : []), browseUrl];
+  const linkLines = [facts.orderUrl, ...(facts.itemUrl ? [facts.itemUrl] : []), ...(o.secondaryExtra ?? []).map((l) => l.url), browseUrl];
   const text =
     `${intro}\n\n` +
     lines.join("\n") +
@@ -576,6 +595,7 @@ function orderEmail(o: {
     button: { label: "Open the order", url: facts.orderUrl },
     secondary: [
       ...(facts.itemUrl ? [{ label: "View the item", url: facts.itemUrl }] : []),
+      ...(o.secondaryExtra ?? []),
       { label: "Browse", url: browseUrl },
     ],
   });
@@ -872,6 +892,31 @@ export function renderSellerDisputeResolved(p: OrderFacts & { outcome: string })
 }
 
 export function renderSellerPayoutPaid(p: OrderFacts): RenderedEmail {
+  // THI-2294 §S7 (SB-10): flag-selected at render time from the deployment's
+  // SELLER_MANUAL_PAYOUTS — under manual payouts the per-order transfer landed
+  // on the seller's Thingery balance; the bank move happens from the balance
+  // page (whole balance) or automatically at the holding period. Flag off:
+  // today's wording (the payout swept to the connected account).
+  if (sellerManualPayoutsEnabled()) {
+    const balanceUrl = `${new URL(p.orderUrl).origin}/account/balance`;
+    return orderEmail({
+      subject: `Balance credited: ${p.itemTitle} — Thingery`,
+      intro: "The money for this sale is on your Thingery balance:",
+      layout: {
+        tag: "Balance credited",
+        tone: "normal",
+        heading: "Your balance was credited.",
+        paragraph:
+          "The money for this sale is on your Thingery balance. It moves to your bank from the balance page (your whole available balance, any time) or automatically at the holding period.",
+      },
+      facts: p,
+      // The text twin carries the same sentence the layout paragraph renders
+      // in HTML (orderEmail puts the paragraph in the HTML body only).
+      outro:
+        "It moves to your bank from the balance page (your whole available balance, any time) or automatically at the holding period.",
+      secondaryExtra: [{ label: "Your balance", url: balanceUrl }],
+    });
+  }
   return orderEmail({
     subject: `Payout sent: ${p.itemTitle} — Thingery`,
     intro: "Your payout for this sale was sent to your connected account:",

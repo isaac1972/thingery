@@ -1,6 +1,7 @@
-// THI-842: discoverability drift pins. public/llms.txt and
-// public/.well-known/agents.json are hand-maintained — nothing regenerates
-// them (`docs:tools` only rebuilds the docs site), so a new MCP tool can ship
+// THI-842: discoverability drift pins. public/llms.txt (now the two SB-10
+// variants llms.txt.express / llms.txt.balance — served flag-selected from
+// src/llms-txt.ts) and public/.well-known/agents.json are hand-maintained —
+// nothing regenerates them (`docs:tools` only rebuilds the docs site), so a new MCP tool can ship
 // invisible to every discoverability surface. That was THI-814 finding F1
 // (draft_listing shipped missing from both; buy_shipping_label and several
 // later tools drifted the same way until this test landed). Both files are
@@ -20,13 +21,19 @@
 // so the pin is file-wide: every discoverable tool exactly once, with an
 // auth label matching the src lane — (public) for the anonymous lane,
 // (auth)/(auth, buyer)/(seller auth) for the 401-challenge lane.
+// THI-2294 SB-10 (§S7): llms.txt is served at runtime from TWO repo
+// variants (llms.txt.express / llms.txt.balance, selected by the
+// SELLER_MANUAL_PAYOUTS flag in src/llms-txt.ts) — both are pinned here:
+// express covers the flag-off discoverable set, balance covers it plus the
+// flag-conditional tools (get_seller_balance).
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { TOOL_NAMES } from "../src/mcp-gate.js";
 import { FLAG_CONDITIONAL_TOOLS, PROTECTED_TOOLS, SESSION_ONLY_TOOLS, registerTools } from "../src/tools.js";
 
-const llmsTxt = readFileSync(new URL("../public/llms.txt", import.meta.url), "utf8");
+const llmsExpress = readFileSync(new URL("../public/llms.txt.express", import.meta.url), "utf8");
+const llmsBalance = readFileSync(new URL("../public/llms.txt.balance", import.meta.url), "utf8");
 const agentsJson = JSON.parse(
   readFileSync(new URL("../public/.well-known/agents.json", import.meta.url), "utf8"),
 ) as {
@@ -81,8 +88,8 @@ const DISCOVERABLE_TOOLS = new Set(
 );
 
 /** llms.txt tool bullets: `- `name` (auth label): …` in every section. */
-function llmsToolBullets(): Array<{ name: string; label: string }> {
-  return [...llmsTxt.matchAll(/^- `([a-z_]+)` \(([^)]*)\):/gm)].map((m) => ({ name: m[1], label: m[2] }));
+function llmsToolBullets(txt: string): Array<{ name: string; label: string }> {
+  return [...txt.matchAll(/^- `([a-z_]+)` \(([^)]*)\):/gm)].map((m) => ({ name: m[1], label: m[2] }));
 }
 
 function mcpCapability() {
@@ -114,21 +121,21 @@ describe("registry lanes (src/mcp-gate.ts + src/tools.ts pins)", () => {
   });
 });
 
-describe("public/llms.txt vs the registered tool set", () => {
+describe("public/llms.txt.express (flag-off variant, SB-10) vs the registered tool set", () => {
   it("documents every discoverable tool exactly once, with no stale entries", () => {
-    const names = llmsToolBullets().map((b) => b.name);
-    expect(new Set(names).size, "duplicate tool bullet in llms.txt").toBe(names.length);
+    const names = llmsToolBullets(llmsExpress).map((b) => b.name);
+    expect(new Set(names).size, "duplicate tool bullet in llms.txt.express").toBe(names.length);
     const unknown = names.filter((n) => !DISCOVERABLE_TOOLS.has(n));
-    expect(unknown, "llms.txt lists tools that are not registered").toEqual([]);
+    expect(unknown, "llms.txt.express lists tools that are not registered").toEqual([]);
     // Missing coverage fails here with a sorted diff — e.g. a new tool that
     // never got an llms.txt bullet (the THI-814 F1 failure mode).
-    expect(sorted(names), "llms.txt tool bullets vs the discoverable registered set").toBe(
+    expect(sorted(names), "llms.txt.express tool bullets vs the discoverable registered set").toBe(
       sorted(DISCOVERABLE_TOOLS),
     );
   });
 
   it("labels auth posture per bullet exactly as pinned in src/tools.ts", () => {
-    for (const { name, label } of llmsToolBullets()) {
+    for (const { name, label } of llmsToolBullets(llmsExpress)) {
       if (ANONYMOUS_TOOLS.has(name)) {
         expect(label, `${name} is anonymous in src/tools.ts and must be labelled (public)`).toBe("public");
       } else {
@@ -139,8 +146,52 @@ describe("public/llms.txt vs the registered tool set", () => {
     }
   });
 
-  it("keeps the ## MCP tools section", () => {
-    expect(llmsTxt).toMatch(/^## MCP tools$/m);
+  it("keeps the ## MCP tools section and the express-mode payout wording", () => {
+    expect(llmsExpress).toMatch(/^## MCP tools$/m);
+    // Mode truthfulness (§S7/O5): the flag-off variant describes the Stripe
+    // Express surface and has no balance page/tool to advertise.
+    expect(llmsExpress).toContain("a Stripe Express onboarding URL");
+    expect(llmsExpress).toContain("single-use link");
+    expect(llmsExpress).not.toContain("get_seller_balance");
+    expect(llmsExpress).not.toContain("/account/balance");
+  });
+});
+
+describe("public/llms.txt.balance (manual-payouts variant, SB-10 §S7) vs the registered tool set", () => {
+  it("documents every discoverable tool plus the flag-conditional balance tool, exactly once", () => {
+    const names = llmsToolBullets(llmsBalance).map((b) => b.name);
+    expect(new Set(names).size, "duplicate tool bullet in llms.txt.balance").toBe(names.length);
+    const expected = new Set([...DISCOVERABLE_TOOLS, ...FLAG_CONDITIONAL_TOOLS]);
+    const unknown = names.filter((n) => !expected.has(n));
+    expect(unknown, "llms.txt.balance lists tools that are not registered").toEqual([]);
+    expect(sorted(names), "llms.txt.balance tool bullets vs the flag-on discoverable set").toBe(
+      sorted(expected),
+    );
+  });
+
+  it("labels auth posture per bullet exactly as pinned in src/tools.ts", () => {
+    for (const { name, label } of llmsToolBullets(llmsBalance)) {
+      if (ANONYMOUS_TOOLS.has(name)) {
+        expect(label, `${name} is anonymous in src/tools.ts and must be labelled (public)`).toBe("public");
+      } else {
+        // Flag-conditional tools (get_seller_balance) self-challenge at the
+        // handler like the 401 lane — the (auth) label is their posture.
+        expect(label, `${name} is 401-challenged in src/tools.ts and must carry an (auth…)/(seller auth) label`).toMatch(
+          /^(auth|seller auth)/,
+        );
+      }
+    }
+  });
+
+  it("keeps the ## MCP tools section and the balance-mode payout wording", () => {
+    expect(llmsBalance).toMatch(/^## MCP tools$/m);
+    // Mode truthfulness (§S7/O5): the flag-on variant describes the payout
+    // activation page + balance page, never a minted single-use Stripe link.
+    expect(llmsBalance).toContain("payout activation page");
+    expect(llmsBalance).toContain("get_seller_balance");
+    expect(llmsBalance).toContain("agents cannot move money");
+    expect(llmsBalance).not.toContain("single-use link");
+    expect(llmsBalance).not.toContain("a Stripe Express onboarding URL");
   });
 });
 

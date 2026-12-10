@@ -365,6 +365,52 @@ describe.skipIf(!available)("/api/chat hard limits (DB + HTTP)", () => {
     expect(system).toContain("Reply in Italian");
   });
 
+  // THI-2294 SB-10 (§S7): payout guidance is flag-selected at request time —
+  // flag-on deployments tell the agent money lands on the Thingery balance,
+  // that it cannot be moved by the agent, and to return the balance-page
+  // link. Flag-off deployments keep the prompt exactly as before (O5).
+  it("SB-10: flag on appends the balance payout guidance (no money movement, balance link)", async () => {
+    const saved = process.env.SELLER_MANUAL_PAYOUTS;
+    process.env.SELLER_MANUAL_PAYOUTS = "1";
+    try {
+      const calls = stubLlmCapture(
+        () => new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "Ok" } }] }), { status: 200 }),
+      );
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const res = await post({ message: "hello" }, null);
+      expect(res.status).toBe(200);
+      const body = calls[0]?.body as { messages: Array<{ role: string; content: string }> };
+      const system = body.messages.find((m) => m.role === "system")?.content ?? "";
+      expect(system).toContain("Payouts on this deployment:");
+      expect(system).toContain("Thingery balance");
+      expect(system).toContain("holding period");
+      expect(system).toContain("[Balance](/account/balance)");
+      expect(system).toContain("cannot move money");
+    } finally {
+      if (saved === undefined) delete process.env.SELLER_MANUAL_PAYOUTS;
+      else process.env.SELLER_MANUAL_PAYOUTS = saved;
+    }
+  });
+
+  it("SB-10: flag off keeps the system prompt without the payout guidance", async () => {
+    const saved = process.env.SELLER_MANUAL_PAYOUTS;
+    delete process.env.SELLER_MANUAL_PAYOUTS;
+    try {
+      const calls = stubLlmCapture(
+        () => new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "Ok" } }] }), { status: 200 }),
+      );
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const res = await post({ message: "hello" }, null);
+      expect(res.status).toBe(200);
+      const body = calls[0]?.body as { messages: Array<{ role: string; content: string }> };
+      const system = body.messages.find((m) => m.role === "system")?.content ?? "";
+      expect(system).not.toContain("Payouts on this deployment");
+      expect(system).not.toContain("/account/balance");
+    } finally {
+      if (saved !== undefined) process.env.SELLER_MANUAL_PAYOUTS = saved;
+    }
+  });
+
   it("THI-1951: a locale carrying prompt text fails validation with the shared 400", async () => {
     const realFetch = globalThis.fetch;
     vi.stubGlobal(

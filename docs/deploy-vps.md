@@ -1740,6 +1740,64 @@ shows one `run complete` line per day with per-account classifications
 daily lines for a flag-on deployment means the timer died with the
 process — redeploy (the boot run self-heals).
 
+### 5.7a Activating manual payouts on thingery.dev (THI-2294 §S10; SB-10 runbook)
+
+Activation is **env-only** — no code change, no default flip (O5). The code
+ships inert with the flag off everywhere; flipping the deployment env is the
+whole activation. **Authority:** DevOps executes on agent authority (THI-705),
+**inside the THI-358 live-payments gates** — never before the live gates pass.
+
+1. Set the env in `/opt/thingery/.env` (values per the §5.7 table and the
+   per-country holding-period table in THI-358's live checklist):
+
+   ```
+   SELLER_MANUAL_PAYOUTS=1
+   PAYOUT_HOLDING_LIMIT_DAYS=<per country table>
+   PAYOUT_AUTO_TRANSFER_DAYS=<per country table>
+   PAYOUT_LIMIT_WARN_DAYS=<per country table>
+   PAYOUT_SETTLE_BUFFER_DAYS=2
+   PAYOUT_BANK_CHANGE_HOLD_HOURS=72
+   PAYOUT_REAUTH_WINDOW_MINUTES=15
+   PAYOUT_MANUAL_MIN_EUR=0
+   PAYOUT_ESCALATION_DAYS=7
+   ```
+
+2. Redeploy via the standard workflow trigger (§5.0). Verify at boot:
+   the F5 boot validation logged NO `payout` violations
+   (`docker logs thingery-app 2>&1 | grep -i '\[config\]'` — any
+   `Holding-limit sweep DISABLED` line means fix the values, never loosen a
+   limit), `/healthz` reports the new commit, and the runtime-selected copy
+   is live: `curl -s https://thingery.dev/llms.txt | grep -i balance` shows
+   the balance variant (`get_seller_balance` bullet present). The payout
+   emails, status text and chat guidance select themselves from the same
+   flag — nothing else to switch.
+3. Confirm the MCP registry flipped: `/mcp` now lists `get_seller_balance`
+   and `get_payout_setup` describes the activation page (SB-7/SB-8 are
+   flag-selected at registration).
+4. Post the activation evidence (env keys set — never values that are
+   secret, boot log lines, healthz commit, llms.txt grep) on THI-358.
+
+### 5.7b Reverting manual payouts (rollback, §S10 honest limit)
+
+First-line rollback — **env revert**: set `SELLER_MANUAL_PAYOUTS=0` (or
+remove the `PAYOUT_*` values) in `/opt/thingery/.env` and redeploy (§5.0).
+Flag-off paths are always present and tested; the runtime-selected copy
+(emails, status text, chat guidance, `/llms.txt` → the express variant)
+reverts with the flag automatically. The sweep self-gates off.
+
+**Honest rollback limit (§S10, F2-corrected):** once real `none`
+(manual-payouts) accounts exist, the env revert is NOT a policy-clean
+rollback: a flag-off deployment mints Stripe-hosted onboarding links for
+those accounts again (Stripe accepts them — spike evidence), which returns
+the Stripe-hosted UX and stops the requirements chase, violating decision 1.
+Hosted activation links also go policy-dead for `none` accounts on a
+flag-off deployment. The **true rollback for a broken new path is a code
+revert** (to the last commit before the seller-balance work, then the
+standard redeploy; schema changes in the seller-balance series are additive
+columns — the reverted app ignores them). In test mode this is moot: no
+real accounts exist and accounts wipe before live. Stated plainly so nobody
+mistakes the env var for a full escape hatch.
+
 ## 6. LLM guard: provider balance/failure detection
 
 If the LLM provider account balance hits zero, chat fails SILENTLY without a
